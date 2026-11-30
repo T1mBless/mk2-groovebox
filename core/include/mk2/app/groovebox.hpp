@@ -40,8 +40,8 @@ std::int64_t nowNs();
 const char* controlsHelp();
 
 // --- Modelo de paginas (como una MPC): cada modo es una pagina con campos y un foco ---
-enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings };
-constexpr int kModeCount = 13;
+enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings, Machine };
+constexpr int kModeCount = 14;
 const char* modeId(Mode m);     // "main", "sample", "recin", "browse", "program", "seq", "step", "song", ...
 const char* modeTitle(Mode m);  // "MAIN", "SAMPLE", ...
 bool modeFromId(const std::string& id, Mode& out);
@@ -132,6 +132,20 @@ struct ProjectInfo {
     bool autosave = false;
 };
 
+// Maquina de muestreo GLOBAL (ver engine/machine.hpp): lo que muestra la pagina MACHINE.
+struct MachineStatus {
+    std::string preset = "clean";  // id: clean v1226 v1240 v1644 lofi32 lofi16 lofi8 custom
+    std::string name = "CLEAN";    // nombre generico del LCD ("12/26", "LOFI8", "CUSTOM"...)
+    float rate = 44100.0f;
+    int bits = 0;                  // 0 = OFF
+    std::string interp = "herm";   // drop lin herm
+    bool aa = false;
+    float outlp = 0.0f;            // 0 = OFF
+    float drive = 0.0f;            // 0..100 %
+    int res = 960;                 // 960 o 96
+    bool dither = false;
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -184,6 +198,7 @@ struct GrooveboxStatus {
     std::vector<std::string> levels16Labels;
     int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
+    MachineStatus machine;
     BrowseStatus browse;
     ProjectStatus project;
 };

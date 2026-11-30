@@ -238,6 +238,29 @@ object FakeData {
          "stripMode":"focus","levels16":false,"lcdPalette":0}
     """.trimIndent()
 
+    /** Entradas de la carpeta padre de [browseStatusJson] (para la vista de columnas): "Breaks" es la carpeta actual. */
+    val browseParentEntries = listOf(
+        BrowseEntry("Cajas", true, false, 0),BrowseEntry("Breaks", true, false, 0),
+        BrowseEntry("Texturas_ambiente_largas", true, false, 0), BrowseEntry("notas.txt.wav", false, false, 12_000),
+    )
+
+    /** statusJson en la página MACHINE (preset 12 de 26) para previews. */
+    val machineStatusJson = """
+        {"initialized":true,"transport":"stopped","bpm":92.0,"bank":0,
+         "page":{"mode":"machine","title":"MACHINE","focus":2,"modeMenu":false,"fields":[
+           {"id":"mach","label":"Mach","value":"12 LO-FI SP12","editable":true},
+           {"id":"rate","label":"Rate","value":"26040","editable":true},
+           {"id":"bits","label":"Bits","value":"12","editable":true},
+           {"id":"interp","label":"Interp","value":"NEAREST","editable":true},
+           {"id":"aa","label":"AA","value":"OFF","editable":true},
+           {"id":"outlp","label":"OutLP","value":"9.0k","editable":true},
+           {"id":"drive","label":"Drive","value":"20","editable":true},
+           {"id":"res","label":"Res","value":"0","editable":true},
+           {"id":"dither","label":"Dither","value":"ON","editable":true}]},
+         "machine":{"preset":"v1226","name":"12/26"},
+         "selectedSlot":5,"stripMode":"focus","levels16":false,"lcdPalette":0}
+    """.trimIndent()
+
     val kit = listOf(
         "kick", "snare", "clap", "rim", "hat_closed", "hat_open", "tom_hi", "tom_mid",
         "tom_lo", "cowbell", "shaker", "crash", "bass_C2", "bass_Eb2", "bass_F2", "bass_G2",

@@ -57,6 +57,8 @@ data class UiStatus(
     val redoAvailable: Boolean = false,
     /** 0 verde, 1 ámbar, 2 azul, -1 si no se informa. */
     val lcdPalette: Int = -1,
+    /** Bloque `machine` (preset del modo MACHINE); null si el núcleo no lo informa. */
+    val machine: MachineInfo? = null,
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -66,6 +68,21 @@ data class UiStatus(
     /** Profundidad de undo para mostrar: la informada o, si no, 1/0 según undoAvailable. */
     val undoShown: Int get() = if (undoDepth >= 0) undoDepth else if (undoAvailable) 1 else 0
 }
+
+/**
+ * Bloque `machine` de statusJson: [preset] es un id de texto ("clean", "v1226", "lofi8", "custom"...) y [name] el
+ * nombre mostrable ("12/26", "CUSTOM"). La cabecera muestra "MACH: <name>" cuando no es CLEAN.
+ */
+data class MachineInfo(val preset: String = "", val name: String = "") {
+    val isClean: Boolean get() = preset.equals("clean", ignoreCase = true) || name.equals("CLEAN", ignoreCase = true)
+
+    val showInHeader: Boolean get() = !isClean && (name.isNotEmpty() || preset.isNotEmpty())
+
+    fun headerText(): String = "MACH: " + name.ifEmpty { preset.uppercase() }
+}
+
+private fun parseMachine(m: JSONObject?): MachineInfo? =
+    if (m == null) null else MachineInfo(preset = m.optString("preset"), name = m.optString("name"))
 
 /** Campo de una página (Tempo, Start...). [value] llega ya formateado por el núcleo. */
 data class PageField(val id: String, val label: String, val value: String, val editable: Boolean = true)
@@ -264,6 +281,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             redoDepth = o.optInt("redoDepth", 0).coerceAtLeast(0),
             redoAvailable = o.optBoolean("redoAvailable"),
             lcdPalette = o.optInt("lcdPalette", -1),
+            machine = parseMachine(o.optJSONObject("machine")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,

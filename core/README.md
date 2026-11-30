@@ -21,6 +21,7 @@ pantalla LCD de 160x80. El protocolo está descrito en `docs/protocol.md`.
 | `demo/mk2play.cpp` | Envoltorio fino de Windows (argumentos, WinMM, WASAPI, Ctrl+C) sobre `Groovebox` |
 | `tests/test_groovebox.cpp` | Pruebas de `Groovebox` con transporte falso y sin audio real (`mk2_groovebox_tests`) |
 | `include/mk2/engine/sampler.hpp` | Sampler de 128 slots y 32 voces (cola SPSC; API de audio `noteOnNow`/`renderPart`) |
+| `include/mk2/engine/machine.hpp` | "Máquinas" de muestreo (caracter de samplers vintage): tabla de presets (`machinePreset`), `MachineParams`, `machineClamp`. La cadena la aplica el `Sampler` por voz (ver "Máquinas de muestreo") |
 | `include/mk2/engine/svf.hpp` | Filtro de estado variable TPT (Simper/Zavalishin) de 12 dB: LP, HP y BP (lo usa el `Sampler`, una instancia por voz) |
 | `include/mk2/engine/sequence.hpp`, `engine.hpp` | Secuenciador estilo MPC exacto a nivel de muestra (`Sequence`, `Grid`, `Engine`) |
 | `include/mk2/app/media_library.hpp` | `MediaLibrary`: abstraccion de la biblioteca de audio (raices, listar, leer, decodificar, carpeta de proyectos); la implementa `FsMediaLibrary` en escritorio y Android por JNI |
@@ -138,7 +139,7 @@ Los LEDs de botón usan 0 apagado, 1 tenue, 2 encendido.
 | QUANTIZE | Un toque alterna el quantize de grabación. Si mientras está pulsado se toca el strip, solo elige el grid y NO alterna | Encendido si activo |
 | NOTE REPEAT (mantenido) | Repite los pads mantenidos al grid actual. SHIFT + NOTE REPEAT lo deja fijo o lo libera | Encendido mientras está activo |
 | Touch strip | Con QUANTIZE o NOTE REPEAT mantenido: elige el grid (8 zonas: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T; vale para quantize y repeat). Sin ellos, según el modo del strip (botón del strip): TUNE afina el pad seleccionado de -12 a +12 semitonos (punto muerto de ±0,3 en el centro), VOL el master o FOCO el campo con foco | LEDs 103-110: el grid actual a 127 si quantize o repeat están activos o se mantienen sus botones. LEDs 57-65: avance del loop al reproducir (uno encendido con estela tenue); 1 s tras tocar el strip, la afinación |
-| MODE (mantenido) + pad | Cambia de página: 1 MAIN, 2 SAMPLE, 3 REC IN, 4 BROWSE, 5 PROGRAM, 6 SEQ, 7 STEP, 8 SONG, 9 MIXER, 10 PAD MUTE, 11 TRACK MUTE, 12 NEXT SEQ, 16 AJUSTES (13-15 sin uso). El LCD muestra el mapa y los pads se iluminan como mapa; mientras tanto los pads no suenan ni graban. Soltar MODE sin pad deja la página como estaba | MODE encendido mientras se mantiene |
+| MODE (mantenido) + pad | Cambia de página: 1 MAIN, 2 SAMPLE, 3 REC IN, 4 BROWSE, 5 PROGRAM, 6 SEQ, 7 STEP, 8 SONG, 9 MIXER, 10 PAD MUTE, 11 TRACK MUTE, 12 NEXT SEQ, 13 MACH (máquina de muestreo), 16 AJUSTES (14-15 sin uso). El LCD muestra el mapa y los pads se iluminan como mapa; mientras tanto los pads no suenan ni graban. Soltar MODE sin pad deja la página como estaba | MODE encendido mientras se mantiene |
 | MAIN · BROWSE · PROGRAM SELECT | Van a su página (BROWSE es el browser real, ver abajo) | Encendido en su página |
 | BROWSE (página) | **Jog**: mueve la selección (SHIFT = ±8). **Pulsar el jog**: carpeta = entra; audio = lo carga en el pad seleccionado; proyecto = pide `LOAD? JOG=OK` y una segunda pulsación lo carga (moverse o cualquier tecla cancela). **SHIFT + pulsar el jog**: preescucha automática on/off (`PREVIEW OFF`). **NUDGE <**: carpeta padre (en una raíz no hace nada); **NUDGE >**: entra si es carpeta. **PLUS / MINUS**: cambian de raíz (las de la biblioteca y `PROYECTOS`, circular). **Golpear un pad**: carga el archivo seleccionado en ESE pad (lo selecciona y suena una vez al terminar; no se graba); con una carpeta o un proyecto seleccionado el pad suena normal. **SHIFT + BROWSE**: carpeta padre (como NUDGE <; aviso `UP`, o `ROOT` si ya estás en una raíz). **SHIFT + MAIN**: guardar proyecto desde cualquier página, también BROWSE (`SAVE PROJ_003? JOG=OK`; pulsar el jog guarda y avisa `SAVED`; cualquier otra tecla cancela); SHIFT + BROWSE fuera de la página BROWSE también guarda. Mensajes: `LOADED A06`, `ERROR: ...` | |
 | PAD MUTE | Alterna el modo PAD MUTE (si ya estás, vuelve a la página anterior). En él cada golpe de pad silencia/activa ese slot (no suena ni en vivo ni en la secuencia ni con repeat, ni se graba); el LED del pad se apaga casi del todo si está silenciado | Encendido en PAD MUTE |
@@ -196,7 +197,7 @@ Sin necesidad de MK2 conectado (cualquier hilo salvo el de audio; mutex corto): 
 `hostPadUp(slot)` (slot absoluto 0..127; mismo camino que un pad del MK2: FULL LEVEL, grabación, repeat,
 erase, último pad/nombre/velocity en `status()`), `hostPlayFromStart`, `hostToggleFullLevel`,
 `hostSetNoteRepeat(active, Grid)` (latch; activo si lo pide la UI o el NOTE REPEAT del MK2),
-`hostTapTempo`, `hostSetQuantize(on, Grid)`, `hostSetLengthBars(1/2/4/8)` (solo parado). Páginas (el MK2 y la tablet llegan al mismo estado): `page()` (`PageView`: modo, título, foco, `modeMenu` y campos id/etiqueta/valor/editable), `setMode`/`setModeById`, `focusField`, `adjustField(index, delta, fine)` (enfoca), `fieldDefault`, `pressEnter`, `toggleSlotMute(slot)`, `selectSlot(slot)` (sin sonar) y `setLcdPalette(0..2)`. `GrooveboxStatus` añade `selectedSlot`, `stripMode` (`tune vol focus filter pitch`), `levels16`, `levels16Type` (`vel tune filter decay`), `scale` (índice), `root`, `oct`, `levels16Labels` (16 etiquetas "D3", "E3"... con 16 LEVELS en TUNE, octava base 3 con el tune 0 = C3; vacío si no aplica), `undoDepth`, `redoDepth`, `redoAvailable`, `lcdPalette` y `padMutes` (banco visible). Con 16 LEVELS activo, `hostPadDown` del pad k aplica en el núcleo el slot y el tipo activo (VEL: velocity (k+1)·8−1; TUNE/FILTER/DECAY: modificadores del golpe con la velocity recibida). `hostUndo` (un nivel), `hostRedo`, `hostClearSequence`, `hostToggleLevels16`, `hostSetLevels16Type(id)`, `hostSetScale(id)` (`scaleId`: `chromatic major minor harmonic_minor melodic_minor dorian phrygian lydian mixolydian locrian penta_major penta_minor blues hirajoshi whole_tone`), `hostSetRoot`, `hostSetOct`, `noteName(k)` (más las funciones libres `scaleTune`, `scaleOffset`, `noteLabel`...) y `hostPadDownMod(slot, vel, tune, cutoff, length)` (modificadores explícitos, recortados al rango; no reinterpreta el pad con 16 LEVELS). Ids de campos: MAIN `tempo loop tc swing click vol pad l16 scale root oct`; PROGRAM `pad sample len tune vol pan mode poly choke atk dec sus rel start end velsens ftype cutoff reso fenv fdecay` (`sample` y `len` no editables; start/end/len en segundos). Los grids de
+`hostTapTempo`, `hostSetQuantize(on, Grid)`, `hostSetLengthBars(1/2/4/8)` (solo parado). Páginas (el MK2 y la tablet llegan al mismo estado): `page()` (`PageView`: modo, título, foco, `modeMenu` y campos id/etiqueta/valor/editable), `setMode`/`setModeById`, `focusField`, `adjustField(index, delta, fine)` (enfoca), `fieldDefault`, `pressEnter`, `toggleSlotMute(slot)`, `selectSlot(slot)` (sin sonar) y `setLcdPalette(0..2)`. `GrooveboxStatus` añade `selectedSlot`, `stripMode` (`tune vol focus filter pitch`), `levels16`, `levels16Type` (`vel tune filter decay`), `scale` (índice), `root`, `oct`, `levels16Labels` (16 etiquetas "D3", "E3"... con 16 LEVELS en TUNE, octava base 3 con el tune 0 = C3; vacío si no aplica), `undoDepth`, `redoDepth`, `redoAvailable`, `lcdPalette` y `padMutes` (banco visible). Con 16 LEVELS activo, `hostPadDown` del pad k aplica en el núcleo el slot y el tipo activo (VEL: velocity (k+1)·8−1; TUNE/FILTER/DECAY: modificadores del golpe con la velocity recibida). `hostUndo` (un nivel), `hostRedo`, `hostClearSequence`, `hostToggleLevels16`, `hostSetLevels16Type(id)`, `hostSetScale(id)` (`scaleId`: `chromatic major minor harmonic_minor melodic_minor dorian phrygian lydian mixolydian locrian penta_major penta_minor blues hirajoshi whole_tone`), `hostSetRoot`, `hostSetOct`, `noteName(k)` (más las funciones libres `scaleTune`, `scaleOffset`, `noteLabel`...) y `hostPadDownMod(slot, vel, tune, cutoff, length)` (modificadores explícitos, recortados al rango; no reinterpreta el pad con 16 LEVELS). Ids de campos: MAIN `tempo loop tc swing click vol pad l16 scale root oct mach`; PROGRAM `pad sample len tune vol pan mode poly choke atk dec sus rel start end velsens ftype cutoff reso fenv fdecay mach` (`sample` y `len` no editables; start/end/len en segundos); MACHINE `mach rate bits interp aa outlp drive res dither` (ver "Máquinas de muestreo"). Los grids de
 quantize y repeat son independientes salvo con el strip del MK2, que fija ambos.
 Info de samples: `slotName(slot)`, `slotInfo(slot)` (`SlotSampleInfo`: frames, sampleRate, channels,
 seconds), `slotPeaks(slot, buckets, out)` (pico 0..1 por bloque; 512 buckets en ~0,02 ms) y
@@ -266,7 +267,7 @@ gb.setModeById("browse");          // la preescucha solo suena con la página BR
 - `message` también lleva la confirmación pendiente del MK2 (`SAVE PROJ_003? JOG=OK`, `LOAD? JOG=OK`).
 - `browseFooter()` devuelve el pie que muestra el MK2.
 
-Formato de `project.json` (versión 1; la escritura es indentada, `swing` y los parámetros son floats exactos):
+Formato de `project.json` (versión 2; la versión 1 se sigue leyendo y deja la máquina en CLEAN con Res 960; la escritura es indentada, `swing` y los parámetros son floats exactos):
 
 ```json
 {
@@ -275,17 +276,19 @@ Formato de `project.json` (versión 1; la escritura es indentada, `swing` y los 
   "quantize": { "on": true, "grid": 2 },
   "loopBars": 4, "clickMode": 2,
   "scale": 5, "root": 2, "oct": 1, "levels16Type": 1, "volumeDb": -6,
+  "machine": { "preset": "v1226", "rate": 26040, "bits": 12, "interp": "drop", "aa": false, "outlp": 13000,
+               "drive": 15, "res": 960, "dither": false },
   "slots": [ { "slot": 5, "file": "samples/005_kick.wav", "name": "kick", "source": "<id de origen>",
                "params": { "gainDb": 0, "pan": 0, "tuneSemis": 3, "mode": "oneshot", "poly": true, "chokeGroup": 0,
                            "attackMs": 0, "decayMs": 0, "sustain": 1, "releaseMs": 30, "velSens": 1,
                            "sampleStart": 0, "sampleEnd": 0, "filterType": 0, "cutoffHz": 20000, "reso": 0,
-                           "filterEnvAmt": 0, "filterEnvDecayMs": 200 } } ],
+                           "filterEnvAmt": 0, "filterEnvDecayMs": 200, "machine": "global" } } ],
   "mutes": [3, 7],
   "sequence": [ { "tick": 100, "slot": 5, "vel": 100, "durTicks": 0, "tune": 0, "cutoff": 0, "length": 0 } ]
 }
 ```
 
-`clickMode` 0 off / 1 rec / 2 on; `levels16Type` 0 vel / 1 tune / 2 filter / 3 decay; `grid` es el índice de `Grid` (0 = 1/4 ... 7 = 1/32T). `file` debe empezar por `samples/` y no puede contener `..`, `\` ni `:`. Parser: máx. 16 MB, profundidad 32, 262144 valores; hasta 8192 eventos y 128 slots; los números fuera de rango se recortan y los enteros inválidos (slot, vel, tick...) rechazan el proyecto.
+`machine` (global): `preset` = id (`clean v1226 v1240 v1644 lofi32 lofi16 lofi8 custom`); con un preset fijo manda la tabla y los campos son el punto de partida de CUSTOM; `params.machine` por pad = `"global"` o un id. `clickMode` 0 off / 1 rec / 2 on; `levels16Type` 0 vel / 1 tune / 2 filter / 3 decay; `grid` es el índice de `Grid` (0 = 1/4 ... 7 = 1/32T). `file` debe empezar por `samples/` y no puede contener `..`, `\` ni `:`. Parser: máx. 16 MB, profundidad 32, 262144 valores; hasta 8192 eventos y 128 slots; los números fuera de rango se recortan y los enteros inválidos (slot, vel, tick...) rechazan el proyecto.
 
 ## Engine (secuenciador)
 
@@ -319,6 +322,7 @@ const mk2::EngineStatus st = eng.snapshotStatus(); // transporte, bar:beat:tick,
 | `prepare(rate, maxBlock)` | Con el audio parado; reinicia todo |
 | `padDown/padUp/padPressure` | `padDown` suena en el siguiente `process` (ver abajo) |
 | `play()`, `playFromStart()`, `stop()`, `stopAndRewind()`, `setRecordArmed(b)` | Armado + play = cuenta previa (si está activa) y luego overdub. `stopAndRewind`: parado vuelve al inicio y corta las notas. Armar/desarmar en marcha alterna Playing/Recording |
+| `setTimingRes(960 \| 96)` | Resolución de timing: con 96 (estilo MPC60) los golpes grabados en vivo se redondean a la rejilla de 10 ticks (960/96) tras la cuantización. Es la resolución interna, no cuantización musical; lo ya grabado no cambia; `prepare` la devuelve a 960 |
 | `setTempo`, `tapTempo(ns)`, `setLengthBars(1/2/4/8)` | Tap: media de los últimos 4 intervalos (4 taps a 500 ms = 120 BPM); se reinicia si pasan más de 2 s. Longitud solo con el transporte parado |
 | `setQuantize(on, Grid)`, `setSwing(50..75)` | Redondea a la rejilla más cercana; swing retrasa los pasos impares de 1/8 y 1/16 en `(swing-50)/50*grid` |
 | `setNoteRepeat(on, Grid)` | Cada pad mantenido se redispara en cada múltiplo del grid. En marcha: alineado al tick del loop (primer golpe en la siguiente línea de rejilla); parado/cuenta previa: reloj libre que empieza en el primer pad (golpe inmediato). Velocity = última `padPressure` posterior al `padDown`, si no la inicial. Se graban si se graba (no se les aplica swing) |
@@ -355,6 +359,36 @@ los genera el repeat; con erase mantenido el pad no suena.
 un bloque aunque esté troceado. La rampa de ganancia master pasó a pendiente fija por muestra
 (~5 ms por unidad) para que la salida no dependa del troceo. Llamar a `render()` varias veces por
 callback también es válido, pero cada llamada cuenta como un callback en las estadísticas.
+
+## Máquinas de muestreo (carácter de samplers vintage)
+
+`Sampler::setMachine(MachineParams)` fija la máquina GLOBAL (por defecto CLEAN); `PadParams::machine` elige por pad: `-1` = GLOBAL, `0..7` = preset (0 CLEAN … 7 CUSTOM). Un pad con un preset fijo usa los valores de la tabla; un pad CUSTOM usa los campos de la máquina global. Se recrea el **carácter**, no el circuito: los presets son aproximaciones razonables, no medidas.
+
+Cadena por VOZ, aplicada a la lectura del sample antes de filtro de pad, envolvente y ganancia (con CLEAN no se aplica nada y el coste es cero: es el camino de siempre, bit a bit):
+
+1. **Lectura a la frecuencia virtual R**: una muestra nueva por cada tick de R (acumulador de fase frente a la frecuencia del motor) y sample & hold entre ticks. El avance de fase por tick es `srcRate/R * 2^(tune/12)`. Sin AA la lectura se hace en la posición exacta de cada tick (`pos + step*s`), sin jitter de muestra.
+2. **Interpolación**: DROP (el piso, sin interpolar), LIN o HERM.
+3. **Anti-alias** (AA ON): LP de 4 polos (2 biquads Butterworth, SVF TPT) a 0,45·R sobre la lectura a la frecuencia del motor; los ticks de R toman la señal filtrada (interpolación lineal entre dos muestras). AA OFF = sin filtro (más sucio).
+4. **Bits** 4..16 (0 = sin cuantizar), con dither TPDF opcional (OFF por defecto): `2^bits` códigos `-L..L-1`.
+5. **Filtro de salida** (reconstrucción): LP de 2 polos (Q = 0,707) sobre el valor mantenido (0 = sin filtro).
+6. **Drive** 0..100 %: `tanh(k·x)` racional con `k = 5·drive`, compensado por `1/sqrt(k·tanh k)` (ganancia de pequeña señal ~1 con drive → 0, sin pasar de ±1).
+
+Todo el estado y los coeficientes viven en la voz (preasignados). Las voces que ya suenan leen la máquina del pad en vivo cada 16 muestras: corte del filtro de salida y drive suavizados (~2 ms), y al activar/desactivar la máquina en una voz que suena hay un crossfade de ~4 ms; una voz nueva entra ya por la máquina. La preescucha del browser NO pasa por la máquina.
+
+| id | LCD | Inspiración (solo orientativa) | R (Hz) | Bits | Interp | AA | OutLP (Hz) | Drive | Res |
+|---|---|---|---|---|---|---|---|---|---|
+| clean | CLEAN | — | — | — | HERM | — | — | 0 | 960 |
+| v1226 | 12/26 | inspirado en SP-1200 | 26040 | 12 | DROP | OFF | 13000 | 15 | 960 |
+| v1240 | 12/40 | inspirado en MPC60 | 40000 | 12 | LIN | ON | 16000 | 10 | 96 |
+| v1644 | 16/44W | inspirado en MPC3000 | 44100 | 16 | HERM | ON | 18000 | 20 | 960 |
+| lofi32 | LOFI32 | inspirado en SP-202 (Hi-Fi) | 32000 | 16 | LIN | ON | 14000 | 5 | 960 |
+| lofi16 | LOFI16 | inspirado en SP-202 (Std) | 16000 | 16 | LIN | ON | 7000 | 5 | 960 |
+| lofi8 | LOFI8 | inspirado en SP-202 (Lo-Fi) | 8000 | 12 | DROP | OFF | 3800 | 10 | 960 |
+| custom | CUSTOM | — | los campos | | | | | | |
+
+**Res** (resolución de timing del secuenciador, 960 o 96): cada preset trae la suya (96 solo en 12/40) y se puede cambiar a mano sin cambiar de preset (`Engine::setTimingRes`). **Páginas** (`Groovebox`): MODE + pad 13 abre MACHINE (`"machine"`) con los campos `mach` (preset), `rate` (4000..48000 Hz, paso 10, fino 1), `bits` (OFF, 4..16), `interp` (DROP, LIN, HERM), `aa` (ON, OFF), `outlp` (OFF, 1000..20000; paso 250, fino 25), `drive` (0..100 %; paso 5, fino 1), `res` (960, 96) y `dither` (ON, OFF). Elegir un preset copia sus valores a los campos; editar `rate`, `bits`, `interp`, `aa`, `outlp` o `drive` con un preset fijo pasa a CUSTOM conservando los valores (aviso `MACH: CUSTOM`); `res` y `dither` no cambian el preset (`RES: 96`). MAIN y PROGRAM tienen el campo `mach` (en PROGRAM: GLOBAL, CLEAN, 12/26… CUSTOM). El título del LCD de MAIN muestra la máquina si no es CLEAN (`MAIN 12/26`). `GrooveboxStatus::machine` y el bloque `"machine"` de `statusJson`: `{"preset":"v1226","name":"12/26","rate":26040,"bits":12,"interp":"drop","aa":false,"outlp":13000,"drive":15,"res":960,"dither":false}`.
+
+Medido (PC, Release, 32 voces con filtro de pad, 10 s de audio a 48 kHz): sin máquina ≈ 6 %; con 12/26 ≈ 10 % (global y por pad; test con tope del 15 %); con 12/40 (AA + LIN) ≈ 15,7 % y una CUSTOM completa con AA, HERM y dither ≈ 17,4 % (tope del test 25 %). Sin reservas en `process` con todo activo (tests de cero reservas del Sampler y del Engine).
 
 ## LCD: compresión y límite de tamaño
 

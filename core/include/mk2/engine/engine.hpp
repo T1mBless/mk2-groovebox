@@ -125,6 +125,10 @@ public:
 
     void setQuantize(bool on, Grid grid);
     void setSwing(float percent);  // 50..75
+    // Resolucion de timing del secuenciador: 960 (normal) o 96 (estilo MPC60): los golpes grabados en vivo se
+    // redondean a la rejilla de 10 ticks (960/96) tras la cuantizacion. Es la resolucion interna, no una
+    // cuantizacion musical; no afecta a lo ya grabado. `prepare` la devuelve a 960.
+    void setTimingRes(int res);
     void setNoteRepeat(bool active, Grid grid);
     void setMetronome(ClickMode mode, bool countIn);
     void setMetronome(bool clickOn, bool countIn) {  // compatibilidad: true = Always
@@ -205,7 +209,7 @@ public:
 private:
     enum class CmdType : uint8_t {
         PadDown, PadUp, PadPressure, Play, PlayFromStart, Stop, StopRewind, Arm, Tempo, Length,
-        Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot
+        Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -345,6 +349,7 @@ private:
     bool quantOn_ = false;
     Grid quantGrid_ = Grid::Q16;
     float swing_ = 50.0f;
+    int resStep_ = 1;  // ticks por paso de grabacion (1 = Res 960, 10 = Res 96)
     bool repeatOn_ = false;
     Grid repGrid_ = Grid::Q16;
     bool erase_ = false;

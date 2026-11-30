@@ -72,6 +72,7 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
     quantOn_ = false;
     quantGrid_ = Grid::Q16;
     swing_ = 50.0f;
+    resStep_ = 1;
     repeatOn_ = false;
     repGrid_ = Grid::Q16;
     erase_ = false;
@@ -229,6 +230,13 @@ void Engine::setSwing(float percent) {
     Cmd c;
     c.type = CmdType::Swing;
     c.d = static_cast<double>(percent);
+    push(c);
+}
+
+void Engine::setTimingRes(int res) {
+    Cmd c;
+    c.type = CmdType::Res;
+    c.i = res == 96 ? 96 : 960;
     push(c);
 }
 
@@ -558,6 +566,10 @@ uint32_t Engine::quantizeTick(double raw) const {
             }
         }
     }
+    if (resStep_ > 1) {  // Res 96: la resolucion interna es de 10 ticks (960/96), no cuantizacion musical
+        const double q = static_cast<double>(resStep_);
+        best = std::floor(best / q + 0.5) * q;
+    }
     long long p = std::llround(best) % static_cast<long long>(loopTicks());
     if (p < 0) p += loopTicks();
     return static_cast<uint32_t>(p);
@@ -780,6 +792,7 @@ void Engine::exec(const BlockCmd& bc) {
         case CmdType::Swing:
             swing_ = static_cast<float>(std::max(50.0, std::min(75.0, c.d)));
             break;
+        case CmdType::Res: resStep_ = c.i == 96 ? static_cast<int>(kPpq) / 96 : 1; break;
         case CmdType::Repeat:
             repeatOn_ = c.b;
             repGrid_ = c.g;

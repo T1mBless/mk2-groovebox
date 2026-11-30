@@ -188,7 +188,13 @@ private fun RowScope.AudioStatus(ui: Mk2Ui) {
     val strip = when (ui.core.stripMode) { "tune" -> "TUNE"; "vol" -> "VOL"; "focus" -> "FOCO"; "filter" -> "FILTER"; "pitch" -> "PITCH"; else -> "" }
     Column(horizontalAlignment = Alignment.End) {
         Text(text, color = Mk2Colors.TextDim, style = chassisStyle(11.sp, spacing = 2.sp))
-        if (strip.isNotEmpty()) Text("STRIP: $strip", color = Mk2Colors.TextDim, style = chassisStyle(10.sp, spacing = 1.5.sp))
+        val mach = ui.core.machine?.takeIf { it.showInHeader }?.headerText().orEmpty()
+        if (strip.isNotEmpty() || mach.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (mach.isNotEmpty()) Text(mach, color = Mk2Colors.TextDim, style = chassisStyle(10.sp, spacing = 1.5.sp))
+                if (strip.isNotEmpty()) Text("STRIP: $strip", color = Mk2Colors.TextDim, style = chassisStyle(10.sp, spacing = 1.5.sp))
+            }
+        }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Led(on = a.midiConnected, color = Mk2Colors.LedGreen)

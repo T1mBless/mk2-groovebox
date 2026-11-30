@@ -36,7 +36,7 @@ std::int64_t nowNs() {
 const char* controlsHelp() {
     return "Controles (MK2, canal 1):\n"
            "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
-           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 16 AJUSTES); el LCD muestra el mapa\n"
+           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 13 MACH .. 16 AJUSTES); el LCD muestra el mapa\n"
            "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
            "  BROWSE          jog = mueve (SHIFT +-8); pulsar jog = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
            "                  carga el proyecto); SHIFT + pulsar jog = preescucha on/off; < > = carpeta padre / entra;\n"
@@ -66,13 +66,13 @@ const char* controlsHelp() {
 
 const char* modeId(Mode m) {
     static const char* const n[kModeCount] = {"main",  "sample", "recin",     "browse",   "program", "seq",     "step",
-                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings"};
+                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings", "machine"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "main";
 }
 const char* modeTitle(Mode m) {
     static const char* const n[kModeCount] = {"MAIN", "SAMPLE", "REC IN",   "BROWSE",     "PROGRAM",  "SEQ EDIT", "STEP SEQ",
-                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS"};
+                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS", "MACHINE"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "MAIN";
 }
@@ -426,13 +426,14 @@ struct Ctl {
     int volDb = 0;
     // Paginas y pads
     Mode mode = Mode::Main, prevMode = Mode::Main;
-    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune)
+    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune)
     int selectedSlot = 0;
     StripMode strip = StripMode::Tune;
     bool levels16 = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int levelsSlot = 0;
     int scale = 0, root = 0, oct = 0;  // escala de 16 LEVELS TUNE (indice, C..B = 0..11, -2..+2)
+    MachineParams mach;                // maquina de muestreo GLOBAL (preset + campos CUSTOM + Res + dither)
     // Strip: PITCH relativo al primer contacto y mensaje de corte
     bool stripTouch = false, pitchRefValid = false;
     double pitchRef = 0.0;
@@ -547,6 +548,7 @@ struct Groovebox::Impl {
     void applyEngineDefaults() {
         if (opt.bpm > 0.0) engine.setTempo(opt.bpm);
         engine.setMetronome(ClickMode::RecOnly, true);  // como la MPC: click al grabar y en la cuenta previa
+        applyMachineDefaults();
     }
 
     // ---- Audio ----
@@ -947,6 +949,55 @@ struct Groovebox::Impl {
         ctl.click = i == 0 ? ClickMode::Off : i == 1 ? ClickMode::RecOnly : ClickMode::Always;
         engine.setMetronome(ctl.click, true);
     }
+    // ---- Maquina de muestreo (ctlMu) ----
+    void applyMachine() {
+        engine.sampler().setMachine(ctl.mach);
+        engine.setTimingRes(ctl.mach.res);
+    }
+    // Estado de arranque (constructor y prepareAudio: el Engine se reinicia y vuelve a Res 960).
+    void applyMachineDefaults() {
+        MachineParams m;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            m = ctl.mach;
+        }
+        engine.sampler().setMachine(m);
+        engine.setTimingRes(m.res);
+    }
+    // Preset de la maquina GLOBAL. Un preset fijo copia sus valores a los campos (punto de partida de CUSTOM) y
+    // su Res; CUSTOM conserva los campos actuales. El dither es una opcion aparte y no cambia.
+    void selectMachinePreset(int i) {
+        i = std::min(std::max(i, 0), kMachineCount - 1);
+        if (i != ctl.mach.preset) {
+            if (i == kMachineCustom) {
+                ctl.mach.preset = kMachineCustom;
+            } else {
+                const bool dith = ctl.mach.dither;
+                ctl.mach = machinePreset(i).p;
+                ctl.mach.dither = dith;
+            }
+        }
+        applyMachine();
+        say(std::string("MACH: ") + machinePreset(ctl.mach.preset).name);
+    }
+    // Edita un campo de la maquina; con un preset fijo la maquina pasa a CUSTOM conservando los valores.
+    template <class F>
+    void editMachine(F f, bool toCustom = true) {
+        f(ctl.mach);
+        if (toCustom && ctl.mach.preset != kMachineCustom) {
+            ctl.mach.preset = kMachineCustom;
+            say("MACH: CUSTOM");
+        }
+        ctl.mach = machineClamp(ctl.mach);
+        applyMachine();
+    }
+    void setMachineRes(int res) {
+        const int r = res == 96 ? 96 : 960;
+        ctl.mach.res = r;
+        applyMachine();
+        say("RES: " + std::to_string(r));
+    }
+
     void setLoopBars(int bars) {
         if (bars == ctl.bars) return;
         if (isRunning()) {
@@ -1070,6 +1121,127 @@ struct Groovebox::Impl {
             x.adjust = [this](int d, bool) { setOct(ctl.oct + d); };
             x.setDefault = [this] { setOct(0); };
             x.norm = [this](double v) { setOct(std::min(2, static_cast<int>(v * 5)) - 2); };
+            f.push_back(std::move(x));
+        }
+        {  // maquina de muestreo global
+            f.push_back(machPresetField());
+        }
+    }
+
+    Field machPresetField() {
+        Field x = mk("mach", "Mach", machinePreset(ctl.mach.preset).name);
+        x.adjust = [this](int d, bool) { selectMachinePreset(ctl.mach.preset + d); };
+        x.setDefault = [this] { selectMachinePreset(kMachineClean); };
+        x.norm = [this](double v) { selectMachinePreset(std::min(kMachineCount - 1, static_cast<int>(v * kMachineCount))); };
+        return x;
+    }
+
+    // Pagina MACHINE: maquina global con todos sus parametros (editar uno con un preset fijo pasa a CUSTOM).
+    void machineFields(std::vector<Field>& f) {
+        const MachineParams m = ctl.mach;
+        f.push_back(machPresetField());
+        {
+            Field x = mk("rate", "Rate", fmt("%.0fHz", m.rate));
+            x.adjust = [this](int d, bool fine) {
+                editMachine([&](MachineParams& q) {
+                    q.rate = static_cast<float>(std::round(static_cast<double>(q.rate) + d * (fine ? 1.0 : 10.0)));
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.rate = 44100.0f; }); };
+            x.norm = [this](double v) {
+                editMachine([&](MachineParams& q) {
+                    q.rate = static_cast<float>(
+                        std::round((kMachineMinRate + v * (kMachineMaxRate - kMachineMinRate)) / 10.0) * 10.0);
+                });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("bits", "Bits", m.bits == 0 ? std::string("OFF") : std::to_string(m.bits));
+            x.adjust = [this](int d, bool) {
+                editMachine([&](MachineParams& q) {
+                    const int idx = q.bits == 0 ? 0 : q.bits - 3;  // 0 = OFF, 1..13 = 4..16 bits
+                    const int n = std::min(std::max(idx + d, 0), 13);
+                    q.bits = n == 0 ? 0 : n + 3;
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.bits = 0; }); };
+            x.norm = [this](double v) {
+                editMachine([&](MachineParams& q) {
+                    const int n = std::min(13, static_cast<int>(v * 14));
+                    q.bits = n == 0 ? 0 : n + 3;
+                });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            static const char* const n[3] = {"DROP", "LIN", "HERM"};
+            Field x = mk("interp", "Interp", n[std::min(2, static_cast<int>(m.interp))]);
+            x.adjust = [this](int d, bool) {
+                editMachine([&](MachineParams& q) {
+                    q.interp = static_cast<MachineInterp>(std::min(2, std::max(0, static_cast<int>(q.interp) + d)));
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.interp = MachineInterp::Herm; }); };
+            x.norm = [this](double v) {
+                editMachine([&](MachineParams& q) { q.interp = static_cast<MachineInterp>(std::min(2, static_cast<int>(v * 3))); });
+            };
+            f.push_back(std::move(x));
+        }
+        {  // lista (ON, OFF): +1 avanza hacia OFF
+            Field x = mk("aa", "AA", m.aa ? "ON" : "OFF");
+            x.adjust = [this](int d, bool) { editMachine([&](MachineParams& q) { q.aa = d < 0; }); };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.aa = false; }); };
+            x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.aa = v < 0.5; }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("outlp", "OutLP", m.outLpHz <= 0.0f ? std::string("OFF") : fmt("%.0fHz", m.outLpHz));
+            x.adjust = [this](int d, bool fine) {
+                editMachine([&](MachineParams& q) {
+                    const double step = fine ? 25.0 : 250.0;
+                    if (q.outLpHz <= 0.0f) {
+                        if (d > 0) q.outLpHz = kMachineMinOutLp;
+                        return;
+                    }
+                    const double v = std::round(static_cast<double>(q.outLpHz) / step) * step + d * step;
+                    if (v < static_cast<double>(kMachineMinOutLp)) q.outLpHz = d < 0 ? 0.0f : kMachineMinOutLp;
+                    else q.outLpHz = static_cast<float>(std::min(v, static_cast<double>(kMachineMaxOutLp)));
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.outLpHz = 0.0f; }); };
+            x.norm = [this](double v) {
+                editMachine([&](MachineParams& q) {
+                    q.outLpHz = v < 0.05 ? 0.0f
+                                         : static_cast<float>(std::round((kMachineMinOutLp + v * (kMachineMaxOutLp - kMachineMinOutLp)) / 100.0) * 100.0);
+                });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("drive", "Drive", fmt("%.0f%%", m.drive));
+            x.adjust = [this](int d, bool fine) {
+                editMachine([&](MachineParams& q) {
+                    q.drive = static_cast<float>(
+                        std::min(100.0, std::max(0.0, std::round(static_cast<double>(q.drive)) + d * (fine ? 1.0 : 5.0))));
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.drive = 0.0f; }); };
+            x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.drive = static_cast<float>(std::round(v * 100.0)); }); };
+            f.push_back(std::move(x));
+        }
+        {  // lista (960, 96); no cambia el preset
+            Field x = mk("res", "Res", std::to_string(m.res));
+            x.adjust = [this](int d, bool) { setMachineRes(d > 0 ? 96 : 960); };
+            x.setDefault = [this] { setMachineRes(960); };
+            x.norm = [this](double v) { setMachineRes(v < 0.5 ? 960 : 96); };
+            f.push_back(std::move(x));
+        }
+        {  // lista (ON, OFF); no cambia el preset
+            Field x = mk("dither", "Dither", m.dither ? "ON" : "OFF");
+            x.adjust = [this](int d, bool) { editMachine([&](MachineParams& q) { q.dither = d < 0; }, false); };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.dither = false; }, false); };
+            x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.dither = v < 0.5; }, false); };
             f.push_back(std::move(x));
         }
     }
@@ -1301,12 +1473,25 @@ struct Groovebox::Impl {
             static const EnvDef kFdec = {"fdecay", "FDec", &PadParams::filterEnvDecayMs, 5000.0, 10.0, 200.0};
             f.push_back(msField(kFdec));
         }
+        {  // maquina del pad: GLOBAL (-1) o un preset (CUSTOM usa los parametros CUSTOM globales)
+            Field x = mk("mach", "Mach", p.machine < 0 ? std::string("GLOBAL") : std::string(machinePreset(p.machine).name));
+            auto setM = [this, s](int v) {
+                editPad(s, [&](PadParams& q) { q.machine = std::min(std::max(v, kMachineGlobal), kMachineCount - 1); });
+                const int m = padParams[static_cast<size_t>(s)].machine;
+                say(std::string("MACH: ") + (m < 0 ? "GLOBAL" : machinePreset(m).name));
+            };
+            x.adjust = [this, s, setM](int d, bool) { setM(padParams[static_cast<size_t>(s)].machine + d); };
+            x.setDefault = [setM] { setM(kMachineGlobal); };
+            x.norm = [setM](double v) { setM(std::min(kMachineCount, static_cast<int>(v * (kMachineCount + 1))) - 1); };
+            f.push_back(std::move(x));
+        }
     }
 
     std::vector<Field> buildFields(Mode m) {
         std::vector<Field> f;
         if (m == Mode::Main) mainFields(f);
         else if (m == Mode::Program) programFields(f);
+        else if (m == Mode::Machine) machineFields(f);
         return f;
     }
 
@@ -2361,6 +2546,19 @@ struct Groovebox::Impl {
             if (ctl.levels16 && ctl.lv16 == Levels16Type::Tune)
                 for (int k = 0; k < 16; ++k) s.levels16Labels.push_back(noteNameLocked(k));
             s.lcdPalette = ctl.palette;
+            {
+                const MachineParams& m = ctl.mach;
+                s.machine.preset = machinePreset(m.preset).id;
+                s.machine.name = machinePreset(m.preset).name;
+                s.machine.rate = m.rate;
+                s.machine.bits = m.bits;
+                s.machine.interp = machineInterpId(m.interp);
+                s.machine.aa = m.aa;
+                s.machine.outlp = m.outLpHz;
+                s.machine.drive = m.drive;
+                s.machine.res = m.res;
+                s.machine.dither = m.dither;
+            }
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
@@ -2824,6 +3022,15 @@ struct Groovebox::Impl {
         f.u(static_cast<std::uint64_t>(clickIdx(ctl.click)));
         f.u(static_cast<std::uint64_t>(ctl.scale + 100 * ctl.root + 10000 * (ctl.oct + 2) + 100000 * static_cast<int>(ctl.lv16)));
         f.u(static_cast<std::uint64_t>(ctl.volDb + 100));
+        f.u(static_cast<std::uint64_t>(ctl.mach.preset));
+        f.d(ctl.mach.rate);
+        f.u(static_cast<std::uint64_t>(ctl.mach.bits));
+        f.u(static_cast<std::uint64_t>(ctl.mach.interp));
+        f.u(ctl.mach.aa ? 1 : 0);
+        f.d(ctl.mach.outLpHz);
+        f.d(ctl.mach.drive);
+        f.u(static_cast<std::uint64_t>(ctl.mach.res));
+        f.u(ctl.mach.dither ? 1 : 0);
         for (size_t i = 0; i < ctl.muted.size(); ++i) f.u(ctl.muted[i] ? i + 1 : 0);
         f.u(est.seqRevision);
         f.u(est.eventCount);
@@ -2850,6 +3057,7 @@ struct Groovebox::Impl {
             f.d(p.reso);
             f.d(p.filterEnvAmt);
             f.d(p.filterEnvDecayMs);
+            f.u(static_cast<std::uint64_t>(p.machine + 1));
         }
         return f.h;
     }
@@ -2869,6 +3077,7 @@ struct Groovebox::Impl {
         d.oct = ctl.oct;
         d.levels16Type = static_cast<int>(ctl.lv16);
         d.volumeDb = ctl.volDb;
+        d.machine = ctl.mach;
         {
             std::lock_guard<std::mutex> lk(smpMu);
             for (int i = 0; i < kSlots; ++i) {
@@ -2956,6 +3165,18 @@ struct Groovebox::Impl {
         ctl.oct = d.oct;
         ctl.lv16 = static_cast<Levels16Type>(d.levels16Type);
         setVolDb(d.volumeDb);
+        {
+            MachineParams m = machineClamp(d.machine);
+            if (m.preset != kMachineCustom) {  // un preset fijo manda sobre los campos del archivo
+                const bool dith = m.dither;
+                const int res = m.res;
+                m = machinePreset(m.preset).p;
+                m.dither = dith;
+                m.res = res;
+            }
+            ctl.mach = m;
+            applyMachine();
+        }
         std::array<const ProjectSlot*, kSlots> by{};
         for (const ProjectSlot& s : d.slots) by[static_cast<size_t>(s.slot)] = &s;
         Sampler& sm = engine.sampler();

@@ -13,7 +13,8 @@
 
 namespace mk2::app {
 
-constexpr int kProjectVersion = 1;
+// Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. La version 1 se sigue leyendo (CLEAN).
+constexpr int kProjectVersion = 2;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {
@@ -37,6 +38,7 @@ struct ProjectData {
     int scale = 0, root = 0, oct = 0;
     int levels16Type = 0;    // 0 vel, 1 tune, 2 filter, 3 decay
     int volumeDb = 0;
+    MachineParams machine;   // maquina GLOBAL (preset, campos CUSTOM, Res y dither); por defecto CLEAN
     std::vector<ProjectSlot> slots;
     std::vector<int> mutes;  // slots silenciados
     std::vector<SeqEvent> events;

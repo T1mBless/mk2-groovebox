@@ -147,6 +147,7 @@ void writeParams(json::Writer& w, const PadParams& p) {
     w.kvF("velSens", p.velSens).kvInt("sampleStart", p.sampleStart).kvInt("sampleEnd", p.sampleEnd);
     w.kvInt("filterType", static_cast<int>(p.filterType)).kvF("cutoffHz", p.cutoffHz).kvF("reso", p.reso);
     w.kvF("filterEnvAmt", p.filterEnvAmt).kvF("filterEnvDecayMs", p.filterEnvDecayMs);
+    w.kv("machine", p.machine < 0 ? "global" : machinePreset(p.machine).id);
     w.endObject();
 }
 
@@ -178,6 +179,12 @@ PadParams readParams(Reader& r, const Value& o) {
     p.reso = static_cast<float>(r.num(o, "reso", p.reso, 0, 1));
     p.filterEnvAmt = static_cast<float>(r.num(o, "filterEnvAmt", p.filterEnvAmt, -4, 4));
     p.filterEnvDecayMs = static_cast<float>(r.num(o, "filterEnvDecayMs", p.filterEnvDecayMs, 1, 60000));
+    if (const Value* mv = o.get("machine")) {  // ausente (version 1) = GLOBAL
+        int idx = kMachineGlobal;
+        if (!mv->isString() || (mv->s != "global" && !machinePresetFromId(mv->s.c_str(), idx)))
+            r.fail("params.machine no valido");
+        p.machine = idx;
+    }
     return p;
 }
 
@@ -234,6 +241,14 @@ std::string projectToJson(const ProjectData& d) {
     w.kvInt("loopBars", d.loopBars).kvInt("clickMode", d.clickMode);
     w.kvInt("scale", d.scale).kvInt("root", d.root).kvInt("oct", d.oct);
     w.kvInt("levels16Type", d.levels16Type).kvInt("volumeDb", d.volumeDb);
+    {
+        const MachineParams m = machineClamp(d.machine);
+        w.key("machine").beginObject();
+        w.kv("preset", machinePreset(m.preset).id).kvF("rate", m.rate).kvInt("bits", m.bits);
+        w.kv("interp", machineInterpId(m.interp)).kvBool("aa", m.aa).kvF("outlp", m.outLpHz).kvF("drive", m.drive);
+        w.kvInt("res", m.res).kvBool("dither", m.dither);
+        w.endObject();
+    }
     w.key("slots").beginArray();
     for (const ProjectSlot& s : d.slots) {
         w.beginObject();
@@ -293,6 +308,32 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
     d.oct = static_cast<int>(std::lround(r.num(root, "oct", 0, -2, 2)));
     d.levels16Type = static_cast<int>(std::lround(r.num(root, "levels16Type", 0, 0, 3)));
     d.volumeDb = static_cast<int>(std::lround(r.num(root, "volumeDb", 0, -40, 6)));
+    if (const Value* mo = root.get("machine")) {  // ausente (version 1) = CLEAN
+        if (!mo->isObject()) {
+            r.fail("machine no es un objeto");
+        } else {
+            MachineParams m;
+            const Value* pv = mo->get("preset");
+            if (pv) {
+                if (!pv->isString() || !machinePresetFromId(pv->s.c_str(), m.preset)) r.fail("machine.preset no valido");
+            }
+            m.rate = static_cast<float>(r.num(*mo, "rate", m.rate, kMachineMinRate, kMachineMaxRate));
+            m.bits = static_cast<int>(std::lround(r.num(*mo, "bits", 0, 0, 16)));
+            if (const Value* iv = mo->get("interp")) {
+                if (!iv->isString()) r.fail("machine.interp no valido");
+                else if (iv->s == "drop") m.interp = MachineInterp::Drop;
+                else if (iv->s == "lin") m.interp = MachineInterp::Lin;
+                else if (iv->s == "herm") m.interp = MachineInterp::Herm;
+                else r.fail("machine.interp no valido");
+            }
+            m.aa = r.boolean(*mo, "aa", false);
+            m.outLpHz = static_cast<float>(r.num(*mo, "outlp", 0, 0, kMachineMaxOutLp));
+            m.drive = static_cast<float>(r.num(*mo, "drive", 0, 0, 100));
+            m.res = static_cast<int>(std::lround(r.num(*mo, "res", 960, 96, 960)));
+            m.dither = r.boolean(*mo, "dither", false);
+            d.machine = machineClamp(m);
+        }
+    }
 
     if (const Value* sl = root.get("slots")) {
         if (!sl->isArray() || sl->items.size() > static_cast<size_t>(kSlots)) r.fail("slots no valido");

@@ -189,7 +189,10 @@ private fun BrowseLcdContent(ui: Mk2Ui) {
         LcdTitleBarPath(
             "== BROWSE ==", crumbs(b), if (b.busy) "LOADING…" else b.total.toString(),
         )
-        if (b.roots.isNotEmpty()) RootTabs(ui, b.roots, b.root)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { if (b.roots.isNotEmpty()) RootTabs(ui, b.roots, b.root) }
+            ViewKey(ui, Modifier.padding(end = 8.dp))
+        }
         SearchField(ui, b.filter)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
@@ -199,6 +202,7 @@ private fun BrowseLcdContent(ui: Mk2Ui) {
                         LcdText(if (b.filter.isNotEmpty()) "SIN RESULTADOS" else "VACÍO", size = 32.sp)
                     }
                 }
+                ui.browseColumns -> BrowseColumns(ui, b)
                 else -> BrowseList(ui, b)
             }
         }
@@ -211,6 +215,20 @@ private fun crumbs(b: BrowseState): String {
     val parts = b.path.ifEmpty { listOf(b.rootName).filter { it.isNotEmpty() } }
     val shown = if (parts.size > 3) listOf("…") + parts.takeLast(3) else parts
     return "/" + shown.joinToString("/")
+}
+
+/** Tecla "VISTA: LISTA/COLUM" (se guarda en SharedPreferences). */
+@Composable
+private fun ViewKey(ui: Mk2Ui, modifier: Modifier = Modifier) {
+    val p = LocalLcdPalette.current
+    Box(
+        modifier
+            .height(44.dp)
+            .border(2.dp, p.ink)
+            .pointerInput(Unit) { detectTapGestures { ui.toggleBrowseView() } }
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) { LcdText(if (ui.browseColumns) "VISTA: COLUM" else "VISTA: LISTA", size = 26.sp) }
 }
 
 @Composable
@@ -306,7 +324,7 @@ private fun NeedFolderPanel(ui: Mk2Ui, available: Boolean) {
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun BrowseList(ui: Mk2Ui, b: BrowseState) {
+private fun BrowseList(ui: Mk2Ui, b: BrowseState, compact: Boolean = false) {
     val p = LocalLcdPalette.current
     val listState = rememberLazyListState()
     val latest by rememberUpdatedState(b)
@@ -365,10 +383,10 @@ private fun BrowseList(ui: Mk2Ui, b: BrowseState) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 8.dp), state = listState) {
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = if (compact) 2.dp else 8.dp), state = listState) {
             items(count = b.entries.size, key = { b.offset + it }) { i ->
                 val g = b.offset + i
-                BrowseRow(g, b.entries[i], g == b.sel, onTap)
+                BrowseRow(g, b.entries[i], g == b.sel, onTap, compact)
             }
         }
         // Posición dentro de la lista completa (se lee al dibujar: no recompone).
@@ -385,7 +403,7 @@ private fun BrowseList(ui: Mk2Ui, b: BrowseState) {
 }
 
 @Composable
-private fun BrowseRow(index: Int, e: BrowseEntry, selected: Boolean, onTap: (Int) -> Unit) {
+private fun BrowseRow(index: Int, e: BrowseEntry, selected: Boolean, onTap: (Int) -> Unit, compact: Boolean = false) {
     val p = LocalLcdPalette.current
     Row(
         Modifier
@@ -395,20 +413,130 @@ private fun BrowseRow(index: Int, e: BrowseEntry, selected: Boolean, onTap: (Int
             .pointerInput(index) { detectTapGestures { onTap(index) } },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RowText(if (e.isDir) "[D]" else if (e.isProject) "[P]" else "", selected, Modifier.width(58.dp))
-        RowText(e.name, selected, Modifier.weight(1f))
-        RowText(if (e.isDir || e.isProject) "" else formatSize(e.size), selected, Modifier.width(120.dp), TextAlign.End)
+        if (compact) {
+            RowText(e.name, selected, Modifier.weight(1f), size = 26.sp, prefix = marker(e))
+        } else {
+            RowText(marker(e), selected, Modifier.width(58.dp))
+            RowText(e.name, selected, Modifier.weight(1f))
+            RowText(if (e.isDir || e.isProject) "" else formatSize(e.size), selected, Modifier.width(120.dp), TextAlign.End)
+        }
     }
 }
 
+private fun marker(e: BrowseEntry) = if (e.isDir) "[D]" else if (e.isProject) "[P]" else ""
+
 /** Texto de fila: en vídeo inverso si está seleccionada, con el mismo sangrado seleccionada o no. */
 @Composable
-private fun RowText(text: String, selected: Boolean, modifier: Modifier, align: TextAlign = TextAlign.Start) {
+private fun RowText(
+    text: String, selected: Boolean, modifier: Modifier, align: TextAlign = TextAlign.Start,
+    size: androidx.compose.ui.unit.TextUnit = 28.sp, prefix: String = "",
+) {
     LcdText(
-        text, modifier.padding(horizontal = if (selected) 0.dp else 6.dp),
-        inverse = selected, size = 28.sp, textAlign = align, overflow = TextOverflow.Ellipsis,
+        if (prefix.isEmpty()) text else "$prefix $text", modifier.padding(horizontal = if (selected) 0.dp else 6.dp),
+        inverse = selected, size = size, textAlign = align, overflow = TextOverflow.Ellipsis,
     )
 }
+
+// ---------------------------------------------------------------------------------------------
+// Vista de columnas (estilo Finder): padre | actual | información
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Elegida la variante "padre | actual | info": con el contrato actual el núcleo solo da la carpeta actual y `path`, así
+ * que la abuela rara vez estaría disponible; en cambio el panel de información (nombre completo, tipo y tamaño) siempre
+ * es útil. La columna padre sale de [dev.mk2.groovebox.ui.state.BrowseCache] (lo que esta UI vio al bajar); sin caché
+ * (se navegó desde el MK2) solo muestra el nombre de la carpeta padre resaltado; en la raíz muestra la lista de raíces.
+ * La columna actual es la misma lista virtualizada de la vista LISTA (misma ventana, selección y recentrado).
+ */
+@Composable
+private fun BrowseColumns(ui: Mk2Ui, b: BrowseState) {
+    val p = LocalLcdPalette.current
+    Row(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(0.9f).fillMaxHeight()) { ParentColumn(ui, b) }
+        Box(Modifier.width(2.dp).fillMaxHeight().background(p.ink))
+        Box(Modifier.weight(1.35f).fillMaxHeight()) { BrowseList(ui, b, compact = true) }
+        Box(Modifier.width(2.dp).fillMaxHeight().background(p.ink))
+        Box(Modifier.weight(1f).fillMaxHeight()) { InfoColumn(b) }
+    }
+}
+
+@Composable
+private fun ParentColumn(ui: Mk2Ui, b: BrowseState) {
+    if (b.path.isEmpty()) {
+        // Raíz: la columna de la izquierda son las raíces (tocar una = browseSetRoot).
+        Column(Modifier.fillMaxSize().padding(horizontal = 2.dp).verticalScroll(rememberScrollState())) {
+            b.roots.forEachIndexed { i, name ->
+                ColumnRow(name, i == b.root, "[D]") { ui.cmd { browseSetRoot(i) } }
+            }
+        }
+        return
+    }
+    val level = remember(b.listingKey, b.entries.size, b.sel) { ui.browseCache.parentOf(b) }
+    val cur = b.path.last()
+    if (level == null) {
+        // Sin caché: solo el nombre de la carpeta padre, resaltado (tocar = subir).
+        val parentName = if (b.path.size >= 2) b.path[b.path.size - 2] else b.rootName
+        Column(Modifier.fillMaxSize().padding(horizontal = 2.dp)) {
+            ColumnRow(parentName.ifEmpty { "/" }, true, "[D]") { ui.browseJump(1, -1, false) }
+        }
+        return
+    }
+    val mark = level.indexOfName(cur)
+    val state = rememberLazyListState()
+    LaunchedEffect(b.listingKey) { state.scrollToItem((mark - 2).coerceAtLeast(0)) }
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 2.dp), state = state) {
+        items(count = level.entries.size, key = { level.offset + it }) { i ->
+            val e = level.entries[i]
+            ColumnRow(e.name, i == mark, marker(e)) {
+                // Entrada marcada = la carpeta actual: sin abrir de nuevo, solo (ups - 1) = 0 subidas.
+                if (i != mark) ui.browseJump(1, level.offset + i, open = e.isDir)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnRow(name: String, marked: Boolean, prefix: String, onTap: () -> Unit) {
+    val p = LocalLcdPalette.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(RowHeight)
+            .background(if (marked) p.ink else Color.Transparent)
+            .pointerInput(name, marked) { detectTapGestures { onTap() } },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RowText(name, marked, Modifier.weight(1f), size = 26.sp, prefix = prefix)
+    }
+}
+
+/** Panel de información de la entrada seleccionada: nombre completo (en varias líneas), tipo y tamaño. */
+@Composable
+private fun InfoColumn(b: BrowseState) {
+    val e = b.selected
+    Column(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (e == null) {
+            LcdText("—", size = 26.sp)
+            return@Column
+        }
+        val lines = e.name.chunked(INFO_CHARS)
+        lines.take(INFO_LINES).forEachIndexed { i, s ->
+            val last = i == INFO_LINES - 1 && lines.size > INFO_LINES
+            LcdText(if (last) s.dropLast(1) + "…" else s, size = 26.sp, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+        }
+        Spacer(Modifier.height(8.dp))
+        LcdText(
+            when { e.isProject -> "PROYECTO"; e.isDir -> "CARPETA"; else -> "ARCHIVO" },
+            size = 24.sp,
+        )
+        if (!e.isDir && !e.isProject) LcdText(formatSize(e.size), size = 24.sp)
+        LcdText("${b.sel + 1}/${b.total}", size = 24.sp)
+    }
+}
+
+/** Caracteres por línea y líneas máximas del nombre en el panel de información. */
+private const val INFO_CHARS = 14
+private const val INFO_LINES = 4
 
 private fun formatSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
@@ -612,6 +740,28 @@ private fun previewBrowseUi(json: String, theme: LcdTheme = LcdTheme.VERDE, fold
 @Composable
 private fun BrowseScreenPreview() {
     val ui = remember { previewBrowseUi(FakeData.browseStatusJson) }
+    PreviewChassis { BrowseScreen(ui, Modifier.fillMaxSize()) }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
+private fun BrowseScreenColumnsPreview() {
+    val ui = remember {
+        previewBrowseUi(FakeData.browseStatusJson).also {
+            it.toggleBrowseView()
+            // La UI "ya vio" la carpeta padre al bajar.
+            it.browseCache.observe(
+                it.browse.copy(path = it.browse.path.dropLast(1), entries = FakeData.browseParentEntries, offset = 0, sel = 1, total = 4),
+            )
+        }
+    }
+    PreviewChassis { BrowseScreen(ui, Modifier.fillMaxSize()) }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
+private fun BrowseScreenColumnsNoCachePreview() {
+    val ui = remember { previewBrowseUi(FakeData.browseStatusJson, LcdTheme.AMBAR).also { it.toggleBrowseView() } }
     PreviewChassis { BrowseScreen(ui, Modifier.fillMaxSize()) }
 }
 

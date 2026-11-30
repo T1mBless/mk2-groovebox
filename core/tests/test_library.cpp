@@ -286,6 +286,9 @@ ProjectData sampleProject() {
     d.oct = -1;
     d.levels16Type = 1;
     d.volumeDb = -6;
+    d.machine = machinePreset(1).p;  // 12/26 como maquina global
+    d.machine.dither = true;
+    d.machine.res = 96;
     for (int k = 0; k < 3; ++k) {
         ProjectSlot s;
         s.slot = k * 20 + 1;
@@ -310,6 +313,7 @@ ProjectData sampleProject() {
         s.params.reso = 0.33f;
         s.params.filterEnvAmt = -1.5f;
         s.params.filterEnvDecayMs = 333.0f;
+        s.params.machine = k == 0 ? kMachineGlobal : (k == 1 ? 2 : kMachineCustom);
         d.slots.push_back(s);
     }
     d.mutes = {21, 41};
@@ -351,6 +355,11 @@ TEST(project_save_load_roundtrip_exact) {
     CHECK(o.quantOn && o.quantGrid == 2 && o.loopBars == 4 && o.clickMode == 2);
     CHECK(o.scale == 5 && o.root == 7 && o.oct == -1 && o.levels16Type == 1 && o.volumeDb == -6);
     CHECK(o.mutes == d.mutes);
+    CHECK_EQ(o.version, kProjectVersion);
+    CHECK_EQ(o.version, 2);
+    CHECK(o.machine.preset == 1 && o.machine.rate == 26040.0f && o.machine.bits == 12 &&
+          o.machine.interp == MachineInterp::Drop && !o.machine.aa && o.machine.outLpHz == 13000.0f &&
+          o.machine.drive == 15.0f && o.machine.res == 96 && o.machine.dither);
     CHECK_EQ(o.events.size(), d.events.size());
     for (size_t i = 0; i < o.events.size() && i < d.events.size(); ++i) {
         const SeqEvent &a = o.events[i], &b = d.events[i];
@@ -371,6 +380,7 @@ TEST(project_save_load_roundtrip_exact) {
               a.params.sampleEnd == b.params.sampleEnd && a.params.filterType == b.params.filterType);
         CHECK(a.params.cutoffHz == b.params.cutoffHz && a.params.reso == b.params.reso &&
               a.params.filterEnvAmt == b.params.filterEnvAmt && a.params.filterEnvDecayMs == b.params.filterEnvDecayMs);
+        CHECK_EQ(a.params.machine, b.params.machine);
         CHECK(a.sample != nullptr && b.sample != nullptr);
         if (a.sample && b.sample) {
             CHECK_EQ(a.sample->channels, b.sample->channels);
@@ -412,7 +422,7 @@ TEST(project_corrupt_inputs_are_rejected_with_a_message) {
     CHECK(!loadProjectDir(dir, "p", o, err));
     // version futura
     std::string t = good;
-    t.replace(t.find("\"version\": 1"), 12, "\"version\": 99");
+    t.replace(t.find("\"version\": 2"), 12, "\"version\": 99");
     writeAll(t);
     CHECK(!loadProjectDir(dir, "p", o, err));
     // ruta con ..
@@ -451,6 +461,85 @@ TEST(project_corrupt_inputs_are_rejected_with_a_message) {
     CHECK(!loadProjectDir(dir, "no_existe", o, err));
     CHECK(!loadProjectDir(dir, "../p", o, err));
     CHECK(!loadProjectDir(dir, "", o, err));
+}
+
+TEST(project_machine_v2_roundtrip_all_presets_and_custom_fields) {
+    const std::string dir = tmpDir("proj_mach");
+    for (int i = 0; i < kMachineCount; ++i) {
+        ProjectData d = sampleProject();
+        d.slots.resize(1);
+        d.machine = machinePreset(i).p;
+        if (i == kMachineCustom) {
+            d.machine.rate = 31337.0f;
+            d.machine.bits = 9;
+            d.machine.interp = MachineInterp::Lin;
+            d.machine.aa = true;
+            d.machine.outLpHz = 5555.0f;
+            d.machine.drive = 42.0f;
+            d.machine.res = 96;
+            d.machine.dither = true;
+        }
+        std::string err;
+        CHECK(saveProjectDir(dir, "m", d, err));
+        ProjectData o;
+        CHECK(loadProjectDir(dir, "m", o, err));
+        CHECK_EQ(o.machine.preset, i);
+        CHECK(o.machine.rate == d.machine.rate && o.machine.bits == d.machine.bits && o.machine.interp == d.machine.interp);
+        CHECK(o.machine.aa == d.machine.aa && o.machine.outLpHz == d.machine.outLpHz && o.machine.drive == d.machine.drive);
+        CHECK(o.machine.res == d.machine.res && o.machine.dither == d.machine.dither);
+    }
+    // El JSON lleva el bloque y los ids de preset por pad
+    ProjectData d = sampleProject();
+    const std::string js = projectToJson(d);
+    CHECK(js.find("\"version\": 2") != std::string::npos);
+    CHECK(js.find("\"machine\": {") != std::string::npos);
+    CHECK(js.find("\"preset\": \"v1226\"") != std::string::npos);
+    CHECK(js.find("\"machine\": \"global\"") != std::string::npos);
+    CHECK(js.find("\"machine\": \"v1240\"") != std::string::npos);
+    CHECK(js.find("\"machine\": \"custom\"") != std::string::npos);
+}
+
+TEST(project_v1_files_are_still_read_as_clean) {
+    // Un project.json de la version 1 (sin bloque machine ni machine por pad)
+    const std::string v1 = R"({"version": 1, "name": "viejo", "bpm": 100, "swing": 55, "quantize": {"on": true, "grid": 4},
+      "loopBars": 2, "clickMode": 1, "scale": 0, "root": 0, "oct": 0, "levels16Type": 0, "volumeDb": 0,
+      "slots": [ {"slot": 3, "file": "samples/003_kick.wav", "name": "kick", "source": "",
+                  "params": {"gainDb": -2, "pan": 0, "tuneSemis": 1, "mode": "oneshot", "poly": true, "chokeGroup": 0,
+                             "attackMs": 0, "decayMs": 0, "sustain": 1, "releaseMs": 30, "velSens": 1, "sampleStart": 0,
+                             "sampleEnd": 0, "filterType": 0, "cutoffHz": 20000, "reso": 0, "filterEnvAmt": 0,
+                             "filterEnvDecayMs": 200}} ],
+      "mutes": [], "sequence": [ {"tick": 10, "slot": 3, "vel": 100, "durTicks": 0, "tune": 0, "cutoff": 0, "length": 0} ]})";
+    ProjectData o;
+    std::string err;
+    CHECK(projectFromJson(v1, o, err));
+    CHECK(err.empty());
+    CHECK_EQ(o.version, 1);
+    CHECK_EQ(o.machine.preset, kMachineClean);
+    CHECK_EQ(o.machine.res, 960);
+    CHECK(!o.machine.dither && o.machine.bits == 0);
+    CHECK_EQ(o.slots.size(), static_cast<size_t>(1));
+    if (o.slots.size() == 1) CHECK_EQ(o.slots[0].params.machine, kMachineGlobal);
+    CHECK_EQ(o.events.size(), static_cast<size_t>(1));
+    // Campos de maquina invalidos se rechazan; un preset desconocido tambien
+    ProjectData d = sampleProject();
+    for (ProjectSlot& sl : d.slots) sl.file = "samples/" + std::to_string(sl.slot) + "_x.wav";
+    const std::string good = projectToJson(d);
+    CHECK(projectFromJson(good, o, err));
+    const char* const kBad[][2] = {{"\"preset\": \"v1226\"", "\"preset\": \"zzz\""},
+                                   {"\"interp\": \"drop\"", "\"interp\": \"zzz\""},
+                                   {"\"machine\": \"v1240\"", "\"machine\": \"zzz\""},
+                                   {"\"aa\": false", "\"aa\": 3"}};
+    for (const auto& bad : kBad) {
+        std::string t = good;
+        const size_t at = t.find(bad[0]);
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) continue;
+        t.replace(at, std::strlen(bad[0]), bad[1]);
+        ProjectData x;
+        CHECK(!projectFromJson(t, x, err));
+        CHECK(err.find("machine") != std::string::npos || err.find("aa") != std::string::npos);
+        if (err.find("machine") == std::string::npos && err.find("aa") == std::string::npos) std::fprintf(stderr, "  err: %s\n", err.c_str());
+    }
 }
 
 TEST(project_names_and_listing) {

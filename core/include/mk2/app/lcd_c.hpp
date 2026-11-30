@@ -85,12 +85,12 @@ struct Model {
 // Abreviaturas del mapa de modos por pad (indice 0..15); "" = sin uso.
 inline const char* modeAbbrev(int pad) {
     static const char* const a[16] = {"MAIN", "SMPL", "REC",  "BRWS", "PGM", "SEQ", "STEP", "SONG",
-                                      "MIX",  "PMUT", "TMUT", "NEXT", "",    "",    "",     "SET"};
+                                      "MIX",  "PMUT", "TMUT", "NEXT", "MACH", "",    "",     "SET"};
     return pad >= 0 && pad < 16 ? a[pad] : "";
 }
 // Modo del pad (0..15) del mapa MODE; false si el pad no tiene modo.
 inline bool modeFromPad(int pad, Mode& out) {
-    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, -1, -1, 12};
+    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, -1, -1, 12};
     if (pad < 0 || pad > 15 || map[pad] < 0) return false;
     out = static_cast<Mode>(map[pad]);
     return true;
@@ -164,7 +164,9 @@ inline void drawMain(Ctx& c, const Model& m) {
     char pos[24];
     if (m.transport == Transport::CountIn) std::snprintf(pos, sizeof pos, "CNT %d", std::min(std::max(m.countInBeat, 1), 4));
     else std::snprintf(pos, sizeof pos, "B%03d.%d", std::min(std::max(m.bar, 1), 999), std::min(std::max(m.beat, 1), 4));
-    bar(c, "MAIN", pos);
+    // Con una maquina distinta de CLEAN el titulo la muestra: "MAIN 12/26".
+    const std::string mach = val(m, "mach");
+    bar(c, mach.empty() || mach == "CLEAN" ? std::string("MAIN") : "MAIN " + mach, pos);
 
     // TEMPO grande
     c.fb.drawText(2, 16, "TEMPO", c.ink, 1);

@@ -689,6 +689,20 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     for (size_t i = 0; i < s.levels16Labels.size(); ++i) j += (i ? "," : "") + jsonStr(s.levels16Labels[i]);
     j += "]";
     j += ",\"lcdPalette\":" + std::to_string(s.lcdPalette);
+    {
+        // Maquina de muestreo GLOBAL (pagina "machine"; los campos editables van por page.fields).
+        const mk2::app::MachineStatus& m = s.machine;
+        j += ",\"machine\":{\"preset\":" + jsonStr(m.preset);
+        j += ",\"name\":" + jsonStr(m.name);
+        j += ",\"rate\":" + std::to_string(std::lround(m.rate));
+        j += ",\"bits\":" + std::to_string(m.bits);
+        j += ",\"interp\":" + jsonStr(m.interp);
+        j += std::string(",\"aa\":") + jsonBool(m.aa);
+        j += ",\"outlp\":" + std::to_string(std::lround(m.outlp));
+        j += ",\"drive\":" + std::to_string(std::lround(m.drive));
+        j += ",\"res\":" + std::to_string(m.res);
+        j += std::string(",\"dither\":") + jsonBool(m.dither) + "}";
+    }
 
     {
         const mk2::app::BrowseStatus& b = s.browse;

@@ -306,6 +306,13 @@ private fun PageScreenProgramPreview() {
 
 @Preview(widthDp = 1280, heightDp = 800)
 @Composable
+private fun PageScreenMachinePreview() {
+    val ui = remember { previewPageUi(FakeData.machineStatusJson) }
+    PreviewChassis { PageScreen(ui, ui.core.page!!, Modifier.fillMaxSize()) }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
 private fun PageScreenEmptyPreview() {
     val ui = remember { Mk2Ui(FakeBackend) }
     PreviewChassis { PageScreen(ui, PageState("mixer", "MIXER"), Modifier.fillMaxSize()) }

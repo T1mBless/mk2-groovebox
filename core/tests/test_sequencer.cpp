@@ -571,6 +571,55 @@ TEST(record_mid_block_timestamp_offsets_sound_and_tick) {
     if (s2.size() == 1) CHECK_EQ(s2[0].tick, 180u);  // 4500 * 0,04: el tick sí refleja el instante real
 }
 
+TEST(timing_res_96_rounds_recorded_ticks_to_multiples_of_10) {
+    const int64_t frames[] = {10123, 10130, 20001, 30007, 40013};  // 0,04 ticks por muestra
+    const uint32_t want960[] = {405, 405, 800, 1200, 1601};          // 404,92; 405,2; 800,04; 1200,28; 1600,52
+    const uint32_t want96[] = {400, 410, 800, 1200, 1600};
+    for (int res : {960, 96}) {
+        Rig r;
+        r.eng.setTimingRes(res);
+        startRecording(r);
+        r.eng.setLengthBars(4);
+        for (size_t i = 0; i < 5; ++i) hitAt(r, frames[i], static_cast<int>(i), 100);
+        r.run(500);
+        r.eng.stop();
+        const auto sq = r.readSeq();
+        CHECK_EQ(sq.size(), static_cast<size_t>(5));
+        for (const SeqEvent& e : sq) {
+            const uint32_t w = (res == 96 ? want96 : want960)[e.slot];
+            CHECK_EQ(e.tick, w);
+            if (res == 96) CHECK_EQ(e.tick % 10u, 0u);
+        }
+    }
+    // Con quantize + swing la posicion final tambien cae en la rejilla de 10 ticks (swing 60 %: 288 -> 290)
+    {
+        Rig r;
+        r.eng.setTimingRes(96);
+        r.eng.setQuantize(true, Grid::Q16);
+        r.eng.setSwing(60.0f);
+        startRecording(r);
+        hitAt(r, 6000, 1, 100);  // tick 240 exacto (paso impar con swing: 240 + 0,2*240 = 288)
+        r.run(500);
+        r.eng.stop();
+        const auto sq = r.readSeq();
+        CHECK_EQ(sq.size(), static_cast<size_t>(1));
+        if (sq.size() == 1) CHECK_EQ(sq[0].tick % 10u, 0u);
+    }
+    // Volver a 960 deja de redondear; prepare() devuelve a 960
+    {
+        Rig r;
+        r.eng.setTimingRes(96);
+        r.eng.setTimingRes(960);
+        startRecording(r);
+        hitAt(r, 10123, 2, 100);
+        r.run(500);
+        r.eng.stop();
+        const auto sq = r.readSeq();
+        CHECK_EQ(sq.size(), static_cast<size_t>(1));
+        if (sq.size() == 1) CHECK_EQ(sq[0].tick, 405u);
+    }
+}
+
 TEST(record_quantize_16_8t_and_swing) {
     {
         Rig r;
@@ -1327,6 +1376,18 @@ TEST(process_does_not_allocate_with_everything_active) {
     r.eng.setTempo(140.0);
     r.eng.setQuantize(true, Grid::Q16);
     r.eng.setSwing(60.0f);
+    r.eng.setTimingRes(96);  // maquina de muestreo y Res 96 activas durante todo el recorrido
+    {
+        MachineParams mp = machinePreset(1).p;
+        mp.aa = true;
+        mp.dither = true;
+        r.eng.sampler().setMachine(mp);
+        PadParams pm = pf;
+        pm.machine = 2;
+        r.eng.sampler().setPadParams(3, pm);
+        pm.machine = kMachineCustom;
+        r.eng.sampler().setPadParams(2, pm);
+    }
     r.eng.setMetronome(true, true);
     r.eng.setLatencyCompensationMs(5.0);
     r.eng.setRecordArmed(true);
@@ -1494,6 +1555,30 @@ TEST(preview_plays_at_minus_6_db_independent_of_the_slots) {
     CHECK_NEAR(r.audioL[0], Engine::kPreviewGain, 0.02);  // el fade de salida arranca desde el nivel pleno
     CHECK(r.audioL[400] > 0.0f && r.audioL[400] < Engine::kPreviewGain);  // a mitad de fade (15 ms = 720)
     CHECK_NEAR(r.audioL[1000], 0.0, 1e-6);                                // fade terminado
+    r.eng.collectPreviewGarbage();
+}
+
+TEST(preview_does_not_go_through_the_machine) {
+    Rig r;
+    r.capture = true;
+    MachineParams m = machinePreset(6).p;  // LOFI8: 8 kHz, 12 bits, filtro de salida a 3,8 kHz, drive
+    m.drive = 100.0f;
+    r.eng.sampler().setMachine(m);
+    // Seno de 3 kHz (el filtro de la maquina lo cambiaria): la preescucha lo deja intacto a -6 dB.
+    auto sn = std::make_shared<Sample>();
+    sn->name = "sine";
+    sn->sampleRate = kSr;
+    sn->channels = 1;
+    for (int i = 0; i < kSr; ++i) sn->data.push_back(static_cast<float>(std::sin(2.0 * 3.14159265358979 * 3000.0 * i / kSr)));
+    r.eng.previewPlay(sn);
+    r.run(4096);
+    float mx = 0.0f;
+    for (size_t i = 2048; i < r.audioL.size(); ++i) mx = std::max(mx, std::fabs(r.audioL[i]));
+    CHECK_NEAR(mx, Engine::kPreviewGain, 2e-3);
+    for (size_t i = 2048; i < 2100; ++i)
+        CHECK_NEAR(r.audioL[i], Engine::kPreviewGain * sn->data[i], 1e-4);
+    r.eng.previewStop();
+    r.run(2048);
     r.eng.collectPreviewGarbage();
 }
 

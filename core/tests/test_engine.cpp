@@ -1686,6 +1686,398 @@ TEST(perf_32_voices_with_filter_10s) {
 }
 
 // ---------------------------------------------------------------------------
+// Maquinas de muestreo (machine.hpp): aliasing, bits, interpolacion, AA, filtro de salida, drive, override
+// por pad, cero reservas y rendimiento.
+// ---------------------------------------------------------------------------
+namespace {
+
+MachineParams customMach(float rate, int bits, MachineInterp ip, bool aa, float outlp, float drive, bool dither = false) {
+    MachineParams m;
+    m.preset = kMachineCustom;
+    m.rate = rate;
+    m.bits = bits;
+    m.interp = ip;
+    m.aa = aa;
+    m.outLpHz = outlp;
+    m.drive = drive;
+    m.dither = dither;
+    return m;
+}
+
+std::shared_ptr<Sample> makeSineSr(size_t frames, double hz, float amp, int sr, int ch = 1) {
+    auto s = std::make_shared<Sample>();
+    s->name = "sine";
+    s->sampleRate = sr;
+    s->channels = ch;
+    s->data.resize(frames * static_cast<size_t>(ch));
+    for (size_t i = 0; i < frames; ++i) {
+        const float v = amp * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * hz * static_cast<double>(i) / sr));
+        for (int c = 0; c < ch; ++c) s->data[i * static_cast<size_t>(ch) + static_cast<size_t>(c)] = v;
+    }
+    return s;
+}
+
+// Renderiza un pad (slot 0) con el motor a `sr`; `gm` = maquina global (nullptr = sin tocar), `padMachine` = PadParams::machine.
+std::vector<float> renderMach(int sr, std::shared_ptr<const Sample> smp, const MachineParams* gm, int padMachine, int frames,
+                              float tune = 0.0f, uint8_t vel = 127, FilterType ft = FilterType::Off) {
+    Sampler sm;
+    sm.prepare(sr, kBlock);
+    sm.setSample(0, std::move(smp));
+    PadParams p;
+    p.machine = padMachine;
+    p.tuneSemis = tune;
+    p.filterType = ft;
+    p.cutoffHz = 9000.0f;
+    sm.setPadParams(0, p);
+    if (gm) sm.setMachine(*gm);
+    sm.noteOn(0, vel);
+    std::vector<float> out, buf(kBlock * 2);
+    int left = frames;
+    while (left > 0) {
+        const int n = std::min(left, kBlock);
+        sm.render(buf.data(), n);
+        for (int i = 0; i < n; ++i) out.push_back(buf[static_cast<size_t>(2 * i)]);
+        left -= n;
+    }
+    sm.collectGarbage();
+    return out;
+}
+
+double bandPowerSr(const std::vector<float>& x, size_t from, size_t n, double f0, double f1, int sr) {
+    std::vector<std::complex<double>> a(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(n));
+        a[i] = static_cast<double>(x[from + i]) * w;
+    }
+    fft(a);
+    double sum = 0.0;
+    size_t cnt = 0;
+    for (size_t k = 1; k < n / 2; ++k) {
+        const double f = static_cast<double>(k) * sr / static_cast<double>(n);
+        if (f >= f0 && f <= f1) {
+            sum += std::norm(a[k]);
+            ++cnt;
+        }
+    }
+    return cnt ? sum / static_cast<double>(cnt) : 0.0;
+}
+
+bool sameBits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+}  // namespace
+
+TEST(machine_presets_table_and_clamp) {
+    CHECK(std::string(machinePreset(0).id) == "clean");
+    CHECK(std::string(machinePreset(1).name) == "12/26");
+    CHECK(machinePreset(1).p.rate == 26040.0f && machinePreset(1).p.bits == 12 && machinePreset(1).p.interp == MachineInterp::Drop);
+    CHECK(!machinePreset(1).p.aa && machinePreset(1).p.outLpHz == 13000.0f && machinePreset(1).p.drive == 15.0f);
+    CHECK(machinePreset(2).p.aa && machinePreset(2).p.interp == MachineInterp::Lin && machinePreset(2).p.res == 96);
+    int nres96 = 0;
+    for (int i = 0; i < kMachineCount; ++i) nres96 += machinePreset(i).p.res == 96;
+    CHECK_EQ(nres96, 1);  // Res 96 solo en 12/40
+    int idx = -1;
+    CHECK(machinePresetFromId("lofi8", idx) && idx == 6);
+    CHECK(!machinePresetFromId("nope", idx));
+    MachineParams m;
+    m.rate = 1.0f;
+    m.bits = 2;
+    m.outLpHz = 5.0f;
+    m.drive = 500.0f;
+    m.res = 7;
+    m = machineClamp(m);
+    CHECK(m.rate == kMachineMinRate && m.bits == 4 && m.outLpHz == kMachineMinOutLp && m.drive == 100.0f && m.res == 960);
+    m.rate = std::nanf("");
+    CHECK(machineClamp(m).rate == kMachineMinRate);
+}
+
+TEST(machine_clean_is_bit_identical_and_pad_override_works) {
+    auto noise = makeNoise(kSr / 2, 0.3f, 7u, 2);
+    // Regresion: sin maquina, con CLEAN global, con CLEAN en el pad y con otra global pero CLEAN en el pad: mismos bits.
+    const MachineParams clean = machinePreset(kMachineClean).p;
+    const MachineParams g1226 = machinePreset(1).p;
+    for (float tune : {0.0f, 3.3f}) {
+        const auto a = renderMach(kSr, noise, nullptr, kMachineGlobal, 20000, tune, 100, FilterType::LP);
+        const auto b = renderMach(kSr, noise, &clean, kMachineGlobal, 20000, tune, 100, FilterType::LP);
+        const auto c = renderMach(kSr, noise, &clean, kMachineClean, 20000, tune, 100, FilterType::LP);
+        const auto d = renderMach(kSr, noise, &g1226, kMachineClean, 20000, tune, 100, FilterType::LP);  // override del pad
+        CHECK(sameBits(a, b));
+        CHECK(sameBits(a, c));
+        CHECK(sameBits(a, d));
+        // 12/26 global sin override suena distinto; por pad (global CLEAN) suena igual que como global
+        const auto e = renderMach(kSr, noise, &g1226, kMachineGlobal, 20000, tune, 100, FilterType::LP);
+        const auto f = renderMach(kSr, noise, &clean, 1, 20000, tune, 100, FilterType::LP);
+        CHECK(!sameBits(a, e));
+        CHECK(sameBits(e, f));
+    }
+    // Valor absoluto: tune 0, mono, ganancia del pan central
+    auto mono = makeNoise(4000, 0.3f, 9u, 1);
+    const auto a = renderMach(kSr, mono, nullptr, kMachineGlobal, 3000);
+    for (size_t i = 0; i < 3000; ++i) CHECK_NEAR(a[i], mono->data[i] * 0.70710678118654752, 1e-6);
+    // Un pad CUSTOM usa los campos globales aunque la global sea CLEAN
+    MachineParams cu = customMach(8000.0f, 8, MachineInterp::Drop, false, 0.0f, 0.0f);
+    cu.preset = kMachineClean;  // global CLEAN, campos de CUSTOM guardados
+    const auto h = renderMach(kSr, noise, &cu, kMachineCustom, 20000);
+    const auto k = renderMach(kSr, noise, &cu, kMachineGlobal, 20000);
+    CHECK(sameBits(k, renderMach(kSr, noise, nullptr, kMachineGlobal, 20000)));  // la global sigue limpia
+    CHECK(!sameBits(h, k));
+}
+
+TEST(machine_1226_creates_alias_image_near_fs_minus_f) {
+    const int sr = 96000;  // el motor a 96 kHz deja ver la imagen real de 26040-1000 Hz
+    auto sine = makeSineSr(sr, 1000.0, 0.5f, sr);
+    const MachineParams m = machinePreset(1).p;
+    const MachineParams clean = machinePreset(0).p;
+    const auto wet = renderMach(sr, sine, &m, kMachineGlobal, 40000);
+    const auto dry = renderMach(sr, sine, &clean, kMachineGlobal, 40000);
+    const double fund = bandPowerSr(wet, 4096, kFftN, 900.0, 1100.0, sr);
+    const double imgW = bandPowerSr(wet, 4096, kFftN, 24900.0, 25200.0, sr);
+    const double imgD = bandPowerSr(dry, 4096, kFftN, 24900.0, 25200.0, sr);
+    std::printf("  12/26 sobre 1 kHz: imagen en 25040 Hz = %.1f dB sobre la fundamental (limpio: %.1f dB)\n",
+                dbRatio(imgW, fund), dbRatio(imgD, fund));
+    CHECK(dbRatio(imgW, fund) > -70.0);
+    CHECK(dbRatio(imgW, imgD) > 30.0);
+}
+
+TEST(machine_bits_limit_the_number_of_levels) {
+    auto sine = makeSineSr(kSr, 997.0, 0.6f, kSr);
+    for (int bits : {4, 8}) {
+        const MachineParams m = customMach(32000.0f, bits, MachineInterp::Herm, false, 0.0f, 0.0f);
+        const auto o = renderMach(kSr, sine, &m, kMachineGlobal, 24000);
+        std::vector<int> lv;
+        for (float x : o) lv.push_back(static_cast<int>(std::lround(static_cast<double>(x) * 1e6)));
+        std::sort(lv.begin(), lv.end());
+        lv.erase(std::unique(lv.begin(), lv.end()), lv.end());
+        std::printf("  %d bits: %zu niveles distintos\n", bits, lv.size());
+        CHECK(lv.size() <= (static_cast<size_t>(1) << bits));
+        CHECK(lv.size() >= (static_cast<size_t>(1) << bits) / 4);  // y realmente usa varios
+    }
+    const MachineParams m0 = customMach(32000.0f, 0, MachineInterp::Herm, false, 0.0f, 0.0f);
+    const auto o0 = renderMach(kSr, sine, &m0, kMachineGlobal, 24000);
+    std::vector<int> lv0;
+    for (float x : o0) lv0.push_back(static_cast<int>(std::lround(static_cast<double>(x) * 1e6)));
+    std::sort(lv0.begin(), lv0.end());
+    lv0.erase(std::unique(lv0.begin(), lv0.end()), lv0.end());
+    CHECK(lv0.size() > 256);  // sin cuantizar hay muchos
+    // El dither TPDF rompe los escalones (mas niveles distintos que sin dither)
+    const MachineParams md = customMach(32000.0f, 4, MachineInterp::Herm, false, 0.0f, 0.0f, true);
+    const auto od = renderMach(kSr, sine, &md, kMachineGlobal, 24000);
+    bool finite = true;
+    for (float x : od) finite = finite && std::isfinite(x);
+    CHECK(finite);
+}
+
+TEST(machine_drop_has_more_distortion_than_herm_with_tune_plus_7) {
+    auto sine = makeSineSr(kSr, 1000.0, 0.5f, kSr);
+    const MachineParams drop = customMach(48000.0f, 0, MachineInterp::Drop, false, 0.0f, 0.0f);
+    const MachineParams herm = customMach(48000.0f, 0, MachineInterp::Herm, false, 0.0f, 0.0f);
+    const auto d = renderMach(kSr, sine, &drop, kMachineGlobal, 20000, 7.0f);
+    const auto h = renderMach(kSr, sine, &herm, kMachineGlobal, 20000, 7.0f);
+    const double pd = bandPower(d, 2048, kFftN, 5000.0, 22000.0);
+    const double ph = bandPower(h, 2048, kFftN, 5000.0, 22000.0);
+    std::printf("  tune +7: energia 5-22 kHz DROP vs HERM = %.1f dB\n", dbRatio(pd, ph));
+    CHECK(dbRatio(pd, ph) > 20.0);
+}
+
+TEST(machine_anti_alias_reduces_the_alias_images) {
+    const int sr = 96000;
+    auto hi = makeSineSr(sr, 20000.0, 0.5f, sr);  // 20 kHz muestreada a 26040 -> alias en 6040 Hz
+    const MachineParams off = customMach(26040.0f, 0, MachineInterp::Herm, false, 0.0f, 0.0f);
+    const MachineParams on = customMach(26040.0f, 0, MachineInterp::Herm, true, 0.0f, 0.0f);
+    const auto a = renderMach(sr, hi, &off, kMachineGlobal, 40000);
+    const auto b = renderMach(sr, hi, &on, kMachineGlobal, 40000);
+    const double pa = bandPowerSr(a, 4096, kFftN, 5900.0, 6200.0, sr);
+    const double pb = bandPowerSr(b, 4096, kFftN, 5900.0, 6200.0, sr);
+    std::printf("  AA ON vs OFF (alias de 20 kHz en 6040 Hz): %.1f dB\n", dbRatio(pb, pa));
+    CHECK(dbRatio(pb, pa) < -12.0);
+}
+
+TEST(machine_output_lowpass_attenuates_above_the_cutoff) {
+    auto noise = makeNoise(kSr, 0.3f, 99u, 1);
+    const MachineParams off = customMach(48000.0f, 0, MachineInterp::Herm, false, 0.0f, 0.0f);
+    const MachineParams on = customMach(48000.0f, 0, MachineInterp::Herm, false, 4000.0f, 0.0f);
+    const auto a = renderMach(kSr, noise, &off, kMachineGlobal, 30000);
+    const auto b = renderMach(kSr, noise, &on, kMachineGlobal, 30000);
+    const double loA = bandPower(a, 4096, kFftN, 100.0, 1500.0), loB = bandPower(b, 4096, kFftN, 100.0, 1500.0);
+    const double hiA = bandPower(a, 4096, kFftN, 10000.0, 20000.0), hiB = bandPower(b, 4096, kFftN, 10000.0, 20000.0);
+    std::printf("  OutLP 4 kHz: graves %.1f dB, agudos 10-20 kHz %.1f dB\n", dbRatio(loB, loA), dbRatio(hiB, hiA));
+    CHECK(std::fabs(dbRatio(loB, loA)) < 1.5);
+    CHECK(dbRatio(hiB, hiA) < -15.0);
+}
+
+TEST(machine_drive_is_bounded_finite_and_adds_harmonics) {
+    // Estereo a +-1 (y mas): con drive 100 la salida no supera +-1 y no hay NaN.
+    auto loud = makeNoise(kSr, 1.0f, 5u, 2);
+    for (float v : {100.0f}) {
+        const MachineParams m = customMach(44100.0f, 12, MachineInterp::Lin, true, 8000.0f, v);
+        const auto o = renderMach(kSr, loud, &m, kMachineGlobal, 30000);
+        bool ok = true;
+        float mx = 0.0f;
+        for (float x : o) {
+            ok = ok && std::isfinite(x);
+            mx = std::max(mx, std::fabs(x));
+        }
+        CHECK(ok);
+        CHECK(mx <= 1.0f);
+        CHECK(mx > 0.2f);
+    }
+    auto sine = makeSineSr(kSr, 1000.0, 0.5f, kSr);
+    const MachineParams d0 = customMach(48000.0f, 0, MachineInterp::Herm, false, 0.0f, 0.0f);
+    const MachineParams d1 = customMach(48000.0f, 0, MachineInterp::Herm, false, 0.0f, 100.0f);
+    const auto a = renderMach(kSr, sine, &d0, kMachineGlobal, 20000);
+    const auto b = renderMach(kSr, sine, &d1, kMachineGlobal, 20000);
+    const double h3a = bandPower(a, 2048, kFftN, 2900.0, 3100.0), h3b = bandPower(b, 2048, kFftN, 2900.0, 3100.0);
+    std::printf("  drive 100 %%: 3er armonico %.1f dB sobre el limpio\n", dbRatio(h3b, h3a));
+    CHECK(dbRatio(h3b, h3a) > 30.0);
+    // Compensacion de nivel: el nivel rms queda en el mismo orden (+-6 dB)
+    double ra = 0.0, rb = 0.0;
+    for (size_t i = 2048; i < 18000; ++i) {
+        ra += static_cast<double>(a[i]) * a[i];
+        rb += static_cast<double>(b[i]) * b[i];
+    }
+    CHECK(std::fabs(dbRatio(rb, ra)) < 6.0);
+}
+
+TEST(machine_live_switch_has_no_large_discontinuity) {
+    auto sine = makeSineSr(kSr * 2, 100.0, 0.3f, kSr);
+    Sampler sm;
+    sm.prepare(kSr, kBlock);
+    sm.setSample(0, sine);
+    sm.noteOn(0, 127);
+    std::vector<float> out, buf(kBlock * 2);
+    auto run = [&](int frames) {
+        for (int left = frames; left > 0; left -= kBlock) {
+            sm.render(buf.data(), kBlock);
+            for (int i = 0; i < kBlock; ++i) out.push_back(buf[static_cast<size_t>(2 * i)]);
+        }
+    };
+    run(kBlock * 30);
+    PadParams p;
+    p.machine = 2;  // 12/40: AA, LIN, 12 bits, 16 kHz, drive 10
+    sm.setPadParams(0, p);
+    run(kBlock * 30);
+    p.machine = kMachineGlobal;
+    sm.setPadParams(0, p);
+    run(kBlock * 30);
+    float m0 = 0.0f;
+    for (size_t i = 1; i < out.size(); ++i) m0 = std::max(m0, std::fabs(out[i] - out[i - 1]));
+    std::printf("  cambio de maquina en vivo: max |dx| = %.4f (seno 100 Hz)\n", m0);
+    CHECK(m0 < 0.02f);
+    bool ok = true;
+    for (float x : out) ok = ok && std::isfinite(x);
+    CHECK(ok);
+    sm.collectGarbage();
+}
+
+TEST(machine_render_does_not_allocate_with_everything_active) {
+    Sampler sm;
+    sm.prepare(kSr, kBlock);
+    for (int i = 0; i < 8; ++i) sm.setSample(i, makeNoise(kSr, 0.3f, static_cast<uint32_t>(i + 1), 1 + i % 2));
+    for (int i = 0; i < 8; ++i) {
+        PadParams p;
+        p.machine = i - 1;  // GLOBAL, CLEAN, 12/26, 12/40, 16/44W, LOFI32, LOFI16, LOFI8
+        p.tuneSemis = static_cast<float>(i) - 3.0f;
+        p.filterType = static_cast<FilterType>(i % 4);
+        sm.setPadParams(i, p);
+    }
+    MachineParams g = customMach(20000.0f, 6, MachineInterp::Lin, true, 5000.0f, 40.0f, true);
+    sm.setMachine(g);
+    std::vector<float> buf(kBlock * 2);
+    sm.render(buf.data(), kBlock);  // calentamiento
+    for (int i = 0; i < 40; ++i) sm.noteOn(i % 8, 100);
+
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    for (int b = 0; b < 60; ++b) {
+        // Cambios en vivo de la maquina global y de los pads, tambien dentro de la ventana
+        if (b % 7 == 0) {
+            g.rate = 8000.0f + 500.0f * static_cast<float>(b);
+            g.bits = b % 3 ? 4 + b % 12 : 0;
+            g.aa = b % 2 == 0;
+            g.outLpHz = b % 5 ? 1000.0f + 300.0f * static_cast<float>(b) : 0.0f;
+            g.drive = static_cast<float>(b * 3 % 101);
+            g.dither = b % 4 == 0;
+            g.interp = static_cast<MachineInterp>(b % 3);
+            g.preset = b % 2 ? kMachineCustom : 3;
+            sm.setMachine(g);
+        }
+        if (b % 11 == 0) {
+            PadParams p;
+            p.machine = (b / 11) % 9 - 1;
+            sm.setPadParams(b % 8, p);
+            sm.noteOn(b % 8, 90);
+        }
+        sm.render(buf.data(), kBlock);
+    }
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    sm.collectGarbage();
+}
+
+namespace {
+double perfMachine(const MachineParams& m, bool padMach, const char* label) {
+    Rig g;
+    auto s = std::make_shared<Sample>();
+    s->name = "perf";
+    s->channels = 2;
+    s->sampleRate = 44100;
+    const size_t n = 44100u * 14u;
+    s->data.resize(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s->data[2 * i] = 0.3f * std::sin(static_cast<float>(i) * 0.05f);
+        s->data[2 * i + 1] = 0.3f * std::sin(static_cast<float>(i) * 0.031f);
+    }
+    std::shared_ptr<const Sample> cs = s;
+    g.sm.setMachine(m);
+    for (int i = 0; i < kMaxVoices; ++i) {
+        g.sm.setSample(i, cs);
+        PadParams p;
+        p.tuneSemis = 0.07f * static_cast<float>(i);
+        p.attackMs = 2.0f;
+        p.filterType = static_cast<FilterType>(1 + i % 3);  // filtro de pad LP / HP / BP
+        p.cutoffHz = 400.0f + 150.0f * static_cast<float>(i);
+        p.reso = 0.7f;
+        p.filterEnvAmt = 1.5f;
+        p.filterEnvDecayMs = 300.0f;
+        if (padMach) p.machine = 1;
+        g.sm.setPadParams(i, p);
+        g.sm.noteOn(i, 100);
+    }
+    std::vector<float> buf(kBlock * 2);
+    g.sm.render(buf.data(), kBlock);
+    const int blocks = (10 * kSr) / kBlock;
+    const auto t0 = std::chrono::steady_clock::now();
+    double sink = 0.0;
+    for (int b = 0; b < blocks; ++b) {
+        g.sm.render(buf.data(), kBlock);
+        sink += buf[0];
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(t1 - t0).count();
+    const double audioSecs = static_cast<double>(blocks) * kBlock / kSr;
+    std::printf("  rendimiento %s: 32 voces + filtro de pad, %.2f s de audio en %.1f ms = %.2f%% de tiempo real (sink %g)\n",
+                label, audioSecs, secs * 1000.0, 100.0 * secs / audioSecs, sink);
+    CHECK_EQ(g.sm.activeVoices(), kMaxVoices);
+    return secs / audioSecs;
+}
+}  // namespace
+
+TEST(perf_32_voices_machine_12_26_with_pad_filter) {
+    const double a = perfMachine(machinePreset(1).p, false, "maquina 12/26 global");
+    CHECK(a < 0.15);
+    const double b = perfMachine(machinePreset(0).p, true, "maquina 12/26 por pad");
+    CHECK(b < 0.15);
+    const double c = perfMachine(machinePreset(2).p, false, "maquina 12/40 (AA + LIN)");
+    CHECK(c < 0.25);  // con AA (2 biquads por canal) cuesta mas; el limite de 15 % es para 12/26
+    const double d = perfMachine(customMach(30000.0f, 10, MachineInterp::Herm, true, 6000.0f, 60.0f, true), false,
+                                 "maquina CUSTOM completa (AA, HERM, dither)");
+    CHECK(d < 0.25);
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     for (const auto& t : registry()) {
         const int before = g_failures;

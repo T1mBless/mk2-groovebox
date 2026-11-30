@@ -26,6 +26,51 @@ inline float hermite(const float* d, int64_t n, int ch, int c, int64_t idx, floa
     return ((c3 * f + c2) * f + c1) * f + y1;
 }
 
+// Lectura segun la interpolacion de la maquina. Requiere 0 <= idx < n con idx = floor(p).
+inline float readInterp(const float* d, int64_t n, int ch, int c, double p, MachineInterp mi) {
+    const int64_t idx = static_cast<int64_t>(p);
+    const float f = static_cast<float>(p - static_cast<double>(idx));
+    switch (mi) {
+        case MachineInterp::Drop: return d[idx * ch + c];
+        case MachineInterp::Lin: {
+            const float y1 = d[idx * ch + c];
+            const float y2 = idx + 1 < n ? d[(idx + 1) * ch + c] : y1;
+            return y1 + (y2 - y1) * f;
+        }
+        default: return hermite(d, n, ch, c, idx, f);
+    }
+}
+
+// tanh racional (exacta en 0, +-1 desde |x| >= 3, monotona y sin NaN).
+inline float fastTanh(float x) {
+    if (x >= 3.0f) return 1.0f;
+    if (x <= -3.0f) return -1.0f;
+    const float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+inline uint32_t xorshift(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+// Cuantiza a `bits` (4..16): 2^bits codigos (-L..L-1). Con dither suma ruido TPDF de +-1 LSB antes de redondear.
+inline float quantizeBits(float x, int bits, bool dither, uint32_t& rng) {
+    const float L = static_cast<float>(1 << (bits - 1));
+    float t = x * L;
+    if (dither) {
+        const float u1 = static_cast<float>(xorshift(rng) >> 8) * (1.0f / 16777216.0f);
+        const float u2 = static_cast<float>(xorshift(rng) >> 8) * (1.0f / 16777216.0f);
+        t += u1 - u2;
+    }
+    float q = std::floor(t + 0.5f);
+    if (q < -L) q = -L;
+    else if (q > L - 1.0f) q = L - 1.0f;
+    return q / L;
+}
+
 // Soft-clip: identidad hasta 0.9; por encima, tanh suave que tiende a 1.0 (derivada continua).
 inline float softClip(float x) {
     const float a = std::fabs(x);
@@ -51,6 +96,7 @@ void Sampler::prepare(int sampleRate, int /*maxBlockFrames*/) {
     masterStep_ = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.005 * sampleRate_)));
     ctlCoefCut_ = 1.0f - std::exp(-static_cast<float>(kCtlPeriod) / (0.002f * static_cast<float>(sampleRate_)));
     ctlCoefBend_ = 1.0f - std::exp(-static_cast<float>(kCtlPeriod) / (0.005f * static_cast<float>(sampleRate_)));
+    machWetStep_ = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.004 * sampleRate_)));
     for (auto& b : slotBend_) b = 0.0f;
     for (auto& v : voices_) v.active = false;
     activeVoices_.store(0, std::memory_order_relaxed);
@@ -88,6 +134,7 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     c.slot = slot;
     c.params = params;
     PadParams& p = c.params;
+    if (p.machine < kMachineGlobal || p.machine >= kMachineCount) p.machine = kMachineGlobal;
     p.gainDb = clampf(p.gainDb, -96.0f, 24.0f);
     p.pan = clampf(p.pan, -1.0f, 1.0f);
     p.tuneSemis = clampf(p.tuneSemis, -24.0f, 24.0f);
@@ -102,6 +149,14 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     p.filterEnvAmt = clampf(p.filterEnvAmt, -4.0f, 4.0f);
     p.filterEnvDecayMs = clampf(p.filterEnvDecayMs, 1.0f, 60000.0f);
     if (static_cast<uint8_t>(p.filterType) > static_cast<uint8_t>(FilterType::BP)) p.filterType = FilterType::Off;
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    return pushCommand(std::move(c));
+}
+
+bool Sampler::setMachine(const MachineParams& m) {
+    Command c;
+    c.type = CmdType::SetMachine;
+    c.mach = machineClamp(m);
     std::lock_guard<std::mutex> lk(ctlMutex_);
     return pushCommand(std::move(c));
 }
@@ -340,6 +395,7 @@ void Sampler::applyCommand(Command& c) {
         case CmdType::SetSample: applySetSample(c.slot, std::move(c.sample)); break;
         case CmdType::SetParams: slots_[c.slot].params = c.params; break;
         case CmdType::SetBend: slotBend_[c.slot] = c.f; break;
+        case CmdType::SetMachine: gMach_ = c.mach; break;
     }
 }
 
@@ -354,6 +410,7 @@ void Sampler::updateVoiceCtl(Voice& v) {
         if (std::fabs(tb - v.bend) < 1e-3f) v.bend = tb;
         v.step = v.stepBase * std::exp2(static_cast<double>(v.bend) / 12.0);
     }
+    updateMachineCtl(v);
 
     FilterType t = p.filterType;
     if (t == FilterType::Off && v.cutMod > 0.0f) t = FilterType::LP;
@@ -399,6 +456,154 @@ void Sampler::updateVoiceCtl(Voice& v) {
         v.fLastLog2 = v.fLog2;
         v.fLastReso = p.reso;
         v.fc = svfCoef(std::exp2(v.fLog2), resoToQ(p.reso), sr);
+    }
+}
+
+// Maquina efectiva de un pad: -1 = global; CUSTOM = campos globales; otro = tabla fija. `active` = no es CLEAN.
+const MachineParams& Sampler::resolveMachine(int padMachine, bool& active) const {
+    int idx = padMachine;
+    if (idx < 0 || idx >= kMachineCount) idx = gMach_.preset;
+    active = idx != kMachineClean;
+    if (idx == kMachineCustom) return gMach_;
+    return machinePreset(idx).p;
+}
+
+// Cada kCtlPeriod muestras: lee la maquina VIVA del pad y prepara coeficientes y suavizados de la voz.
+void Sampler::updateMachineCtl(Voice& v) {
+    bool act = false;
+    const MachineParams& m = resolveMachine(slots_[v.slot].params.machine, act);
+    const bool first = !v.mSeen;
+    v.mSeen = true;
+    v.mWetTarget = act ? 1.0f : 0.0f;
+    if (!act) return;  // si aun suena en fade-out conserva sus ultimos parametros
+    const double sr = static_cast<double>(sampleRate_);
+    if (!v.mActive) {
+        v.mActive = true;
+        if (first) v.mWet = 1.0f;  // voz nueva: el transitorio ya sale por la maquina
+        v.mAcc = 1.0;              // el primer tick cae en la primera muestra
+        v.hl = v.hr = v.pyl = v.pyr = 0.0f;
+        v.aaL1 = v.aaL2 = v.aaR1 = v.aaR2 = SvfState();
+        v.oRun = false;
+        v.oL = v.oR = SvfState();
+        v.dRun = false;
+        v.dCur = 0.0f;
+        v.mAaRate = -1.0f;
+        v.rng = static_cast<uint32_t>(0x9E3779B9u * static_cast<uint32_t>(v.age + 1)) | 1u;
+    }
+    const double rate = static_cast<double>(m.rate);
+    v.mRatio = rate / sr;
+    v.mInvRatio = sr / rate;
+    v.mInterp = m.interp;
+    v.mBits = m.bits;
+    v.mDither = m.dither;
+    if (m.aa) {
+        if (!v.mAA || v.mAaRate != m.rate) {  // LP de 4 polos (Butterworth) a 0,45*R
+            v.mAaRate = m.rate;
+            v.aaC1 = svfCoef(0.45f * m.rate, 0.5412f, sr);
+            v.aaC2 = svfCoef(0.45f * m.rate, 1.3066f, sr);
+        }
+    } else {
+        v.aaL1 = v.aaL2 = v.aaR1 = v.aaR2 = SvfState();
+        v.mAaRate = -1.0f;
+    }
+    v.mAA = m.aa;
+
+    // Filtro de salida: corte suavizado en log2; 0 = abierto y, una vez abierto, fuera de la cadena.
+    const float hiOpen = std::log2(static_cast<float>(std::min(static_cast<double>(kFilterMaxHz), 0.45 * sr)));
+    if (m.outLpHz > 0.0f) {
+        const float target = std::min(std::max(std::log2(m.outLpHz), std::log2(kFilterMinHz)), hiOpen);
+        if (!v.oRun) {
+            v.oRun = true;
+            v.oLog2 = hiOpen;
+            v.oLastLog2 = -1.0f;
+            v.oL = v.oR = SvfState();
+        }
+        v.oLog2 += (target - v.oLog2) * ctlCoefCut_;
+        if (std::fabs(target - v.oLog2) < 1e-4f) v.oLog2 = target;
+    } else if (v.oRun) {
+        v.oLog2 += (hiOpen - v.oLog2) * ctlCoefCut_;
+        if (hiOpen - v.oLog2 < 1e-3f) {
+            v.oRun = false;
+            v.oL = v.oR = SvfState();
+        }
+    }
+    if (v.oRun && v.oLog2 != v.oLastLog2) {
+        v.oLastLog2 = v.oLog2;
+        v.oC = svfCoef(std::exp2(v.oLog2), 0.70710678f, sr);
+    }
+
+    // Drive suavizado: k = 5*d; y = tanh(k x) / sqrt(k tanh(k)) (ganancia de pequena senal -> 1 con d -> 0).
+    const float dT = std::min(std::max(m.drive, 0.0f), 100.0f) * 0.01f;
+    v.dCur += (dT - v.dCur) * ctlCoefCut_;
+    if (std::fabs(dT - v.dCur) < 1e-3f) v.dCur = dT;
+    v.dRun = v.dCur > 0.0f;
+    if (v.dRun) {
+        const float k = std::max(5.0f * v.dCur, 1e-3f);
+        v.dK = k;
+        v.dComp = 1.0f / std::sqrt(k * fastTanh(k));
+    }
+}
+
+// Cadena de la maquina sobre la lectura de la voz en esta muestra del motor; devuelve l/r procesados.
+//   Con AA ON: lectura a la frecuencia del motor -> LP a 0,45*R -> muestreo en los ticks de R (interpolacion
+//   lineal entre dos muestras filtradas consecutivas). Con AA OFF: la lectura se hace en la posicion EXACTA de
+//   cada tick (pos + step*s, s = fraccion de muestra), asi el aliasing es el del muestreo directo a R sin
+//   jitter; el avance de fase por tick es step*motor/R = srcRate/R * 2^(tune/12).
+void Sampler::renderMachine(Voice& v, const float* d, int64_t n, int ch, bool stereo, float& l, float& r) {
+    float xl = 0.0f, xr = 0.0f;
+    if (v.mAA) {
+        xl = readInterp(d, n, ch, 0, v.pos, v.mInterp);
+        xl = svfTick(v.aaL2, v.aaC2, FilterType::LP, svfTick(v.aaL1, v.aaC1, FilterType::LP, xl));
+        if (stereo) {
+            xr = readInterp(d, n, ch, 1, v.pos, v.mInterp);
+            xr = svfTick(v.aaR2, v.aaC2, FilterType::LP, svfTick(v.aaR1, v.aaC1, FilterType::LP, xr));
+        }
+    }
+    double s = (1.0 - v.mAcc) * v.mInvRatio;  // instante del primer tick dentro de esta muestra
+    v.mAcc += v.mRatio;
+    int guard = 8;
+    while (v.mAcc >= 1.0 && guard-- > 0) {
+        v.mAcc -= 1.0;
+        float tl, tr = 0.0f;
+        if (v.mAA) {
+            const float sf = static_cast<float>(s < 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s));
+            tl = v.pyl + (xl - v.pyl) * sf;
+            if (stereo) tr = v.pyr + (xr - v.pyr) * sf;
+        } else {
+            double p = v.pos + v.step * s;
+            if (p >= v.endPos) p = v.endPos - 1e-4;
+            if (p < 0.0) p = 0.0;
+            tl = readInterp(d, n, ch, 0, p, v.mInterp);
+            if (stereo) tr = readInterp(d, n, ch, 1, p, v.mInterp);
+        }
+        if (v.mBits > 0) {
+            tl = quantizeBits(tl, v.mBits, v.mDither, v.rng);
+            if (stereo) tr = quantizeBits(tr, v.mBits, v.mDither, v.rng);
+        }
+        v.hl = tl;
+        v.hr = stereo ? tr : tl;
+        s += v.mInvRatio;
+    }
+    if (v.mAcc >= 1.0) v.mAcc = 1.0 - 1e-9;  // no acumular ticks perdidos
+    v.pyl = xl;
+    v.pyr = xr;
+
+    l = v.hl;
+    r = v.hr;
+    if (v.oRun) {
+        l = svfTick(v.oL, v.oC, FilterType::LP, l);
+        r = stereo ? svfTick(v.oR, v.oC, FilterType::LP, r) : l;
+    }
+    if (v.dRun) {
+        const float k = v.dK, c = v.dComp;
+        l = fastTanh(k * l) * c;
+        l = l > 1.0f ? 1.0f : (l < -1.0f ? -1.0f : l);
+        if (stereo) {
+            r = fastTanh(k * r) * c;
+            r = r > 1.0f ? 1.0f : (r < -1.0f ? -1.0f : r);
+        } else {
+            r = l;
+        }
     }
 }
 
@@ -459,10 +664,27 @@ void Sampler::renderVoice(Voice& v, float* out, int frames) {
             if (--v.fadeLeft <= 0) v.active = false;  // esta es la última muestra
         }
 
-        const int64_t idx = static_cast<int64_t>(v.pos);
-        const float f = static_cast<float>(v.pos - static_cast<double>(idx));
-        float l = hermite(d, n, ch, 0, idx, f);
-        float r = stereo ? hermite(d, n, ch, 1, idx, f) : l;
+        float l, r;
+        if (v.mWetTarget > 0.0f || v.mWet > 0.0f) {
+            // Maquina de muestreo (crossfade de ~4 ms al activarla o quitarla en una voz que suena).
+            if (v.mWet < v.mWetTarget) v.mWet = std::min(v.mWetTarget, v.mWet + machWetStep_);
+            else if (v.mWet > v.mWetTarget) v.mWet = std::max(v.mWetTarget, v.mWet - machWetStep_);
+            renderMachine(v, d, n, ch, stereo, l, r);
+            if (v.mWet < 1.0f) {
+                const int64_t idx = static_cast<int64_t>(v.pos);
+                const float f = static_cast<float>(v.pos - static_cast<double>(idx));
+                const float dl = hermite(d, n, ch, 0, idx, f);
+                const float dr = stereo ? hermite(d, n, ch, 1, idx, f) : dl;
+                l = dl + (l - dl) * v.mWet;
+                r = dr + (r - dr) * v.mWet;
+            }
+            if (v.mWet <= 0.0f && v.mWetTarget <= 0.0f) v.mActive = false;
+        } else {
+            const int64_t idx = static_cast<int64_t>(v.pos);
+            const float f = static_cast<float>(v.pos - static_cast<double>(idx));
+            l = hermite(d, n, ch, 0, idx, f);
+            r = stereo ? hermite(d, n, ch, 1, idx, f) : l;
+        }
         if (v.fType != FilterType::Off) {
             l = svfTick(v.fl, v.fc, v.fType, l);
             r = stereo ? svfTick(v.fr, v.fc, v.fType, r) : l;

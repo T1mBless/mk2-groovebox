@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 
+#include "mk2/engine/machine.hpp"
 #include "mk2/engine/sample.hpp"
 #include "mk2/engine/spsc_queue.hpp"
 #include "mk2/engine/svf.hpp"
@@ -63,6 +64,10 @@ struct PadParams {
     float reso = 0.0f;               // 0..1 -> Q 0,5..12
     float filterEnvAmt = 0.0f;       // -4..+4 octavas (en el pico de la envolvente)
     float filterEnvDecayMs = 200.0f; // envolvente AD del filtro: ataque 1 ms, decay configurable
+
+    // Maquina de muestreo (ver machine.hpp): -1 = GLOBAL (la del Sampler); 0..7 = preset (7 = CUSTOM, que usa
+    // los parametros CUSTOM globales). Las voces que ya suenan leen este valor vivo (con crossfade de ~4 ms).
+    int machine = kMachineGlobal;
 };
 
 // Modificadores por golpe (se graban con el evento de la secuencia).
@@ -109,6 +114,9 @@ public:
     bool noteOff(int slot);
     bool allNotesOff();
     void setMasterGainDb(float db);
+    // Maquina GLOBAL: `m.preset` elige el preset (CUSTOM usa los campos de `m`; un preset fijo ignora los campos).
+    // Los pads con machine = CUSTOM usan siempre los campos de `m`. `res` no lo usa el Sampler.
+    bool setMachine(const MachineParams& m);
     // Pitch bend en vivo del slot, en semitonos (-24..+24, 0 = sin bend). Afecta a las voces que ya
     // suenan en ese slot y a las nuevas mientras siga activo; suavizado de ~5 ms.
     bool setSlotPitchBend(int slot, float semitones);
@@ -149,7 +157,7 @@ public:
     uint64_t clippedBlocks() const { return clippedBlocks_.load(std::memory_order_relaxed); }
 
 private:
-    enum class CmdType : uint8_t { NoteOn, NoteOff, AllOff, SetSample, SetParams, SetBend };
+    enum class CmdType : uint8_t { NoteOn, NoteOff, AllOff, SetSample, SetParams, SetBend, SetMachine };
     struct Command {
         CmdType type = CmdType::NoteOn;
         uint8_t vel = 0;
@@ -157,6 +165,7 @@ private:
         float f = 0.0f;
         HitMods mods;
         PadParams params;
+        MachineParams mach;
         std::shared_ptr<const Sample> sample;
     };
     enum class Stage : uint8_t { Attack, Decay, Sustain, Release };
@@ -184,6 +193,27 @@ private:
         SvfCoef fc;
         SvfState fl, fr;
         float gl = 0.0f, gr = 0.0f;
+        // --- Maquina (todo preasignado en la voz; ver renderMachine) ---
+        bool mActive = false;        // estado inicializado (la voz pasa por la cadena)
+        bool mSeen = false;          // ya paso por updateMachineCtl (la maquina de una voz nueva entra sin crossfade)
+        float mWet = 0.0f, mWetTarget = 0.0f;  // crossfade seco/maquina (rampa por muestra)
+        double mAcc = 1.0;           // acumulador de fase de R (ticks por muestra del motor)
+        double mRatio = 1.0, mInvRatio = 1.0;  // R/motor y motor/R
+        MachineInterp mInterp = MachineInterp::Herm;
+        int mBits = 0;
+        bool mDither = false, mAA = false;
+        float mAaRate = -1.0f;
+        float hl = 0.0f, hr = 0.0f;  // valor mantenido (tras cuantizar)
+        float pyl = 0.0f, pyr = 0.0f;  // salida del AA en la muestra anterior (interpolacion del tick)
+        SvfCoef aaC1, aaC2;
+        SvfState aaL1, aaL2, aaR1, aaR2;
+        bool oRun = false;           // filtro de salida en marcha
+        float oLog2 = 0.0f, oLastLog2 = -1.0f;
+        SvfCoef oC;
+        SvfState oL, oR;
+        bool dRun = false;
+        float dCur = 0.0f, dComp = 1.0f, dK = 0.0f;  // drive suavizado 0..1, compensacion y ganancia previa
+        uint32_t rng = 1u;
         float level = 0.0f, atkInc = 0.0f, decDec = 0.0f, relDec = 0.0f, sustain = 1.0f;
         int relSamples = 1;
         int fadeLeft = 0, fadeTotal = 1;
@@ -210,6 +240,9 @@ private:
     void releaseVoice(Voice& v);
     void sweepRetired();
     void renderVoice(Voice& v, float* out, int frames);
+    void updateMachineCtl(Voice& v);
+    const MachineParams& resolveMachine(int padMachine, bool& active) const;
+    void renderMachine(Voice& v, const float* d, int64_t n, int ch, bool stereo, float& l, float& r);
     int liveVoices() const;
 
     // Lado control
@@ -222,6 +255,8 @@ private:
     Slot slots_[kSlots];
     Voice voices_[kPool];
     float slotBend_[kSlots] = {};
+    MachineParams gMach_;           // maquina global tal como llego (campos CUSTOM)
+    float machWetStep_ = 1.0f / 192.0f;  // pendiente del crossfade de la maquina (~4 ms)
     float ctlCoefCut_ = 0.15f;   // suavizado del corte por recalculo (~2 ms)
     float ctlCoefBend_ = 0.06f;  // suavizado del bend por recalculo (~5 ms)
     std::shared_ptr<const Sample> retired_[kMaxRetired];

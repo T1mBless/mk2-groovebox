@@ -160,6 +160,7 @@ class Mk2Ui(
     fun syncLibrary(version: Int) {
         if (version == libraryRefreshed) return
         libraryRefreshed = version
+        browseCache.clear()
         cmd { libraryRefresh() }
     }
 
@@ -225,6 +226,31 @@ class Mk2Ui(
         val b = browse
         val e = b.entries.getOrNull(index - b.offset)
         if (e != null && e.isProject) requestLoad(index, e.name) else cmd { browseOpen(index) }
+    }
+
+    // ---- vista del browser ------------------------------------------------------------------
+
+    /** Vista de BROWSE: false = LISTA (por defecto), true = COLUMNAS (padre | actual | info). Va en SharedPreferences. */
+    var browseColumns by mutableStateOf(prefs?.getBoolean(PREF_BROWSE_COLUMNS, false) ?: false)
+        private set
+
+    fun toggleBrowseView() {
+        browseColumns = !browseColumns
+        prefs?.edit()?.putBoolean(PREF_BROWSE_COLUMNS, browseColumns)?.apply()
+    }
+
+    /** Lo que esta UI ya vio de cada carpeta (para la columna izquierda de la vista COLUMNAS). No es estado de Compose. */
+    val browseCache = BrowseCache()
+
+    /**
+     * Sube [ups] niveles y luego selecciona (archivo) o abre (carpeta) la entrada [index] de esa carpeta
+     * (índice de la lista sin filtrar de la carpeta de destino). Con [index] < 0 solo sube.
+     */
+    fun browseJump(ups: Int, index: Int, open: Boolean) {
+        cmd {
+            repeat(ups) { browseUp() }
+            if (index >= 0) { if (open) browseOpen(index) else browseSelect(index) }
+        }
     }
 
     // ---- pads -------------------------------------------------------------------------------
@@ -482,6 +508,7 @@ class Mk2Ui(
                 val mode = st.page?.mode
                 if (mode != prevMode) { prevMode = mode; closeMenus() }
                 audio = snap.parsed.audio
+                browseCache.observe(snap.parsed.browse)
                 browse = snap.parsed.browse // mismo contenido: no invalida
                 project = snap.parsed.project
                 loopPos.floatValue = snap.parsed.loopPos
@@ -535,6 +562,7 @@ class Mk2Ui(
         const val PREF_VEL = "vel_mode"
         const val PREF_WINDOW = "peak_window_ms"
         const val PREF_LOG = "log_touches"
+        const val PREF_BROWSE_COLUMNS = "browse_columns"
         val WINDOWS = listOf(0, 5, 10, 15)
         val LEVELS16_TYPES = listOf("vel", "tune", "filter", "decay")
         /** Escalas de 16 LEVELS TUNE: id del núcleo (statusJson().scale) y nombre en el menú. Mismo orden que el núcleo. */

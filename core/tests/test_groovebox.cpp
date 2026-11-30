@@ -830,10 +830,10 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(pg.title, std::string("MAIN"));
     CHECK_EQ(pg.focus, 0);
     CHECK(!pg.modeMenu);
-    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16", "scale", "root", "oct"};
-    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL", "CHR", "C", "+0"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(11));
-    for (size_t i = 0; i < pg.fields.size() && i < 11; ++i) {
+    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16", "scale", "root", "oct", "mach"};
+    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL", "CHR", "C", "+0", "CLEAN"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(12));
+    for (size_t i = 0; i < pg.fields.size() && i < 12; ++i) {
         CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
         CHECK_EQ(pg.fields[i].value, std::string(vals[i]));
         CHECK(pg.fields[i].editable);
@@ -845,9 +845,9 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(pg.focus, 3);  // Tune
     const char* pids[] = {"pad", "sample", "len", "tune", "vol", "pan", "mode", "poly",
                           "choke", "atk", "dec", "sus", "rel", "start", "end", "velsens",
-                          "ftype", "cutoff", "reso", "fenv", "fdecay"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(21));
-    for (size_t i = 0; i < pg.fields.size() && i < 21; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
+                          "ftype", "cutoff", "reso", "fenv", "fdecay", "mach"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(22));
+    for (size_t i = 0; i < pg.fields.size() && i < 22; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
     CHECK(!pg.fields[1].editable);  // sample
     CHECK(!pg.fields[2].editable);  // len
     CHECK(pg.fields[3].editable);
@@ -882,14 +882,14 @@ TEST(mode_plus_pad_switches_page_without_sound) {
     CHECK(!r.gb.page().modeMenu);
     CHECK_EQ(countNoteOn(r), 0);  // los pads no suenan con MODE mantenido
     CHECK_EQ(r.gb.triggerCount(4), 0u);
-    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, -1, -1, 12};
+    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, -1, -1, 12};
     for (int p = 0; p < 16; ++p) {
         r.press(Button::MAIN);
         r.down(Button::MODE);
         r.padHit(p, 100);
         r.up(Button::MODE);
         if (expect[p] >= 0) CHECK(r.gb.page().mode == static_cast<Mode>(expect[p]));
-        else CHECK(r.gb.page().mode == Mode::Main);  // pads 13..15 sin uso
+        else CHECK(r.gb.page().mode == Mode::Main);  // pads 14 y 15 sin uso
     }
     r.render(2);
     CHECK_EQ(countNoteOn(r), 0);
@@ -951,7 +951,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_LEFT);
     CHECK_EQ(focusId(r), std::string("tempo"));
     r.press(Button::NUDGE_LEFT);  // da la vuelta
-    CHECK_EQ(focusId(r), std::string("oct"));
+    CHECK_EQ(focusId(r), std::string("mach"));
     // El foco se recuerda por pagina y salta los campos no editables
     r.press(Button::PROGRAM_SELECT);
     CHECK_EQ(focusId(r), std::string("tune"));
@@ -960,7 +960,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_RIGHT);
     CHECK_EQ(focusId(r), std::string("tune"));
     r.press(Button::MAIN);
-    CHECK_EQ(focusId(r), std::string("oct"));
+    CHECK_EQ(focusId(r), std::string("mach"));
 }
 
 TEST(sample_start_end_open_program_with_focus_and_jog_moves_them) {
@@ -3339,6 +3339,325 @@ TEST(browse_with_fs_media_library_on_a_real_folder) {
     CHECK_EQ(r.gb.saveProject("real"), std::string("real"));
     settle(r);
     CHECK(fs::is_regular_file(fs::path(dir) / "projects" / "real" / "project.json"));
+}
+
+// ---------------------------------------------------------------------------
+// Maquinas de muestreo: paginas MACHINE / MAIN / PROGRAM, mensajes, audio, Res y proyectos
+// ---------------------------------------------------------------------------
+TEST(machine_page_fields_presets_and_conversion_to_custom) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.gb.setModeById("machine"));
+    auto pg = r.gb.page();
+    CHECK(pg.mode == Mode::Machine);
+    CHECK_EQ(pg.title, std::string("MACHINE"));
+    const char* ids[] = {"mach", "rate", "bits", "interp", "aa", "outlp", "drive", "res", "dither"};
+    const char* defs[] = {"CLEAN", "44100Hz", "OFF", "HERM", "OFF", "OFF", "0%", "960", "OFF"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(9));
+    for (size_t i = 0; i < pg.fields.size() && i < 9; ++i) {
+        CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+        CHECK_EQ(pg.fields[i].value, std::string(defs[i]));
+        CHECK(pg.fields[i].editable);
+    }
+    auto st = r.gb.status().machine;
+    CHECK_EQ(st.preset, std::string("clean"));
+    CHECK_EQ(st.name, std::string("CLEAN"));
+    // Preset 12/26: sus valores y el mensaje
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    CHECK_EQ(fieldValue(r, "rate"), std::string("26040Hz"));
+    CHECK_EQ(fieldValue(r, "bits"), std::string("12"));
+    CHECK_EQ(fieldValue(r, "interp"), std::string("DROP"));
+    CHECK_EQ(fieldValue(r, "aa"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("13000Hz"));
+    CHECK_EQ(fieldValue(r, "drive"), std::string("15%"));
+    CHECK_EQ(fieldValue(r, "res"), std::string("960"));
+    CHECK_EQ(r.gb.status().message, std::string("MACH: 12/26"));
+    st = r.gb.status().machine;
+    CHECK_EQ(st.preset, std::string("v1226"));
+    CHECK_EQ(st.name, std::string("12/26"));
+    CHECK(st.rate == 26040.0f && st.bits == 12 && st.interp == "drop" && !st.aa && st.outlp == 13000.0f &&
+          st.drive == 15.0f && st.res == 960 && !st.dither);
+    // Editar rate con un preset fijo -> CUSTOM conservando el resto (paso 10 Hz, fino 1 Hz)
+    r.gb.adjustField(fieldIdx(r, "rate"), 1, true);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
+    CHECK_EQ(fieldValue(r, "rate"), std::string("26041Hz"));
+    CHECK_EQ(fieldValue(r, "bits"), std::string("12"));
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("13000Hz"));
+    CHECK_EQ(r.gb.status().message, std::string("MACH: CUSTOM"));
+    r.gb.adjustField(fieldIdx(r, "rate"), 2, false);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("26061Hz"));
+    r.gb.adjustField(fieldIdx(r, "rate"), -100000, false);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("4000Hz"));
+    r.gb.adjustField(fieldIdx(r, "rate"), 100000, false);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("48000Hz"));
+    // Cada uno de los campos pasa de un preset fijo a CUSTOM
+    for (const char* id : {"bits", "interp", "aa", "outlp", "drive"}) {
+        r.gb.fieldDefault(fieldIdx(r, "mach"));  // CLEAN
+        r.gb.adjustField(fieldIdx(r, "mach"), 2, false);  // 12/40
+        CHECK_EQ(fieldValue(r, "mach"), std::string("12/40"));
+        r.gb.adjustField(fieldIdx(r, id), -1, false);
+        CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
+    }
+    // Res y dither NO cambian el preset
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);
+    r.gb.adjustField(fieldIdx(r, "res"), 1, false);
+    CHECK_EQ(fieldValue(r, "res"), std::string("96"));
+    CHECK_EQ(r.gb.status().message, std::string("RES: 96"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    r.gb.adjustField(fieldIdx(r, "dither"), -1, false);
+    CHECK_EQ(fieldValue(r, "dither"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    CHECK(r.gb.status().machine.res == 96 && r.gb.status().machine.dither);
+    r.gb.fieldDefault(fieldIdx(r, "res"));
+    CHECK_EQ(fieldValue(r, "res"), std::string("960"));
+    // bits: OFF, 4..16
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    r.gb.adjustField(fieldIdx(r, "bits"), 1, false);
+    CHECK_EQ(fieldValue(r, "bits"), std::string("4"));
+    r.gb.adjustField(fieldIdx(r, "bits"), 100, false);
+    CHECK_EQ(fieldValue(r, "bits"), std::string("16"));
+    r.gb.adjustField(fieldIdx(r, "bits"), -100, false);
+    CHECK_EQ(fieldValue(r, "bits"), std::string("OFF"));
+    // outlp: OFF, 1000..20000
+    r.gb.adjustField(fieldIdx(r, "outlp"), 1, false);
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("1000Hz"));
+    r.gb.adjustField(fieldIdx(r, "outlp"), 1, false);
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("1250Hz"));
+    r.gb.adjustField(fieldIdx(r, "outlp"), 1000, false);
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("20000Hz"));
+    r.gb.adjustField(fieldIdx(r, "outlp"), -1000, false);
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("OFF"));
+    // drive 0..100
+    r.gb.adjustField(fieldIdx(r, "drive"), 3, false);
+    CHECK_EQ(fieldValue(r, "drive"), std::string("15%"));
+    r.gb.adjustField(fieldIdx(r, "drive"), 100, false);
+    CHECK_EQ(fieldValue(r, "drive"), std::string("100%"));
+    // interp: DROP, LIN, HERM; aa: ON, OFF
+    r.gb.adjustField(fieldIdx(r, "interp"), -5, false);
+    CHECK_EQ(fieldValue(r, "interp"), std::string("DROP"));
+    r.gb.adjustField(fieldIdx(r, "interp"), 1, false);
+    CHECK_EQ(fieldValue(r, "interp"), std::string("LIN"));
+    r.gb.adjustField(fieldIdx(r, "aa"), -1, false);
+    CHECK_EQ(fieldValue(r, "aa"), std::string("ON"));
+    r.gb.adjustField(fieldIdx(r, "aa"), 1, false);
+    CHECK_EQ(fieldValue(r, "aa"), std::string("OFF"));
+    // Elegir CUSTOM explicitamente conserva los campos; un preset fijo los sobrescribe
+    r.gb.adjustField(fieldIdx(r, "mach"), 100, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
+    CHECK_EQ(fieldValue(r, "drive"), std::string("100%"));
+    r.gb.adjustField(fieldIdx(r, "mach"), -100, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    CHECK_EQ(fieldValue(r, "drive"), std::string("0%"));
+}
+
+TEST(machine_field_in_main_program_and_mode_map) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    // MAIN
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("MACH: 12/26"));
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    // El titulo del LCD de MAIN muestra la maquina si no es CLEAN
+    {
+        app::lcdc::Model m;
+        m.mode = Mode::Main;
+        m.fields = r.gb.page().fields;
+        Framebuffer clean, none, wet;
+        app::lcdc::draw(clean, m);
+        for (auto& f : m.fields)
+            if (f.id == "mach") f.value = "12/26";
+        app::lcdc::draw(wet, m);
+        for (auto it = m.fields.begin(); it != m.fields.end();)
+            it = it->id == "mach" ? m.fields.erase(it) : it + 1;
+        app::lcdc::draw(none, m);
+        CHECK(clean.toLcdMessages() == none.toLcdMessages());  // CLEAN: titulo "MAIN" como siempre
+        CHECK(clean.toLcdMessages() != wet.toLcdMessages());   // "MAIN 12/26"
+    }
+    // PROGRAM: GLOBAL, CLEAN, 12/26... CUSTOM
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("MACH: 12/26"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 100, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
+    r.gb.adjustField(fieldIdx(r, "mach"), -100, false);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 3, false);
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
+    r.gb.adjustField(fieldIdx(r, "mach"), 3, false);  // 12/40 en el pad 6
+    r.gb.selectSlot(6);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));  // otro pad: por su cuenta
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/40"));
+    // Mapa de modos: el pad 13 abre MACHINE y el LCD lo rotula MACH
+    CHECK_EQ(std::string(app::lcdc::modeAbbrev(12)), std::string("MACH"));
+    r.press(Button::MAIN);
+    r.down(Button::MODE);
+    r.padHit(12, 100);
+    r.up(Button::MODE);
+    CHECK(r.gb.page().mode == Mode::Machine);
+    CHECK_EQ(r.gb.page().title, std::string("MACHINE"));
+    CHECK_EQ(app::lcdc::padOfMode(Mode::Machine), 12);
+    // Jog sobre la pagina MACHINE (foco en mach) y NUDGE al siguiente campo
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("rate"));
+    r.press(Button::PLUS);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
+}
+
+TEST(machine_global_and_pad_override_change_the_audio_bit_exactly) {
+    auto capture = [](int globalPreset, int padPreset) {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.render(2);
+        r.gb.setMode(Mode::Main);
+        r.gb.adjustField(fieldIdx(r, "mach"), globalPreset, false);
+        r.gb.setMode(Mode::Program);
+        r.gb.selectSlot(0);
+        r.gb.adjustField(fieldIdx(r, "mach"), padPreset + 1, false);  // -1 = GLOBAL, 0 = CLEAN...
+        r.render(2);
+        r.gb.hostPadDown(0, 100);
+        return r.capture(8);
+    };
+    const auto base = capture(0, -1);         // todo CLEAN
+    const auto glob = capture(1, -1);         // global 12/26
+    const auto over = capture(1, 0);          // global 12/26, pad CLEAN
+    const auto padOnly = capture(0, 1);       // global CLEAN, pad 12/26
+    CHECK(peakOf(base) > 0.01f);
+    CHECK(base != glob);
+    CHECK(over == base);                      // el override del pad deja el sonido limpio bit a bit
+    CHECK(padOnly == glob);                   // 12/26 por pad = 12/26 global
+}
+
+TEST(machine_res_96_rounds_recorded_ticks_through_the_groovebox) {
+    for (int res : {960, 96}) {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.gb.setModeById("machine");
+        if (res == 96) r.gb.adjustField(fieldIdx(r, "res"), 1, false);
+        CHECK_EQ(fieldValue(r, "res"), std::to_string(res));
+        r.gb.toggleRecord();
+        r.gb.play();
+        r.render(520);
+        CHECK(r.gb.status().transport == Transport::Recording);
+        for (int i = 0; i < 12; ++i) {
+            r.gb.hostPadDown(i % 4, 100);
+            r.gb.hostPadUp(i % 4);
+            r.render(3 + i % 5);
+        }
+        r.gb.stop();
+        r.render(2);
+        const auto sq = readSeq(r);
+        CHECK_EQ(sq.size(), static_cast<size_t>(12));
+        int notMult = 0;
+        for (const SeqEvent& e : sq) notMult += e.tick % 10u != 0;
+        if (res == 96) CHECK_EQ(notMult, 0);
+        else CHECK(notMult > 0);
+    }
+    // El preset 12/40 fija Res 96 por si mismo; se puede volver a 960 a mano
+    Rig r;
+    r.gb.setModeById("machine");
+    r.gb.adjustField(fieldIdx(r, "mach"), 2, false);
+    CHECK_EQ(fieldValue(r, "res"), std::string("96"));
+    r.gb.adjustField(fieldIdx(r, "res"), -1, false);
+    CHECK_EQ(fieldValue(r, "res"), std::string("960"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/40"));
+}
+
+TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
+    Rig r;
+    Lib l("proj_machine");
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    // Maquina global CUSTOM con campos propios, Res 96, dither; y machine por pad
+    r.gb.setModeById("machine");
+    r.gb.adjustField(fieldIdx(r, "mach"), 100, false);  // CUSTOM
+    r.gb.adjustField(fieldIdx(r, "rate"), -2010, false);  // 44100 - 20100 = 24000 Hz
+    r.gb.adjustField(fieldIdx(r, "bits"), 6, false);     // 9 bits
+    r.gb.adjustField(fieldIdx(r, "interp"), -5, false);  // DROP
+    r.gb.adjustField(fieldIdx(r, "aa"), -1, false);      // ON
+    r.gb.adjustField(fieldIdx(r, "outlp"), 1, false);    // OFF -> 1000
+    r.gb.adjustField(fieldIdx(r, "outlp"), 11, false);   // 1000 + 11*250 = 3750
+    r.gb.adjustField(fieldIdx(r, "drive"), 4, false);    // 20 %
+    r.gb.adjustField(fieldIdx(r, "res"), 1, false);
+    r.gb.adjustField(fieldIdx(r, "dither"), -1, false);
+    const auto m0 = r.gb.status().machine;
+    CHECK_EQ(m0.preset, std::string("custom"));
+    CHECK(m0.rate == 24000.0f && m0.bits == 9 && m0.interp == "drop" && m0.aa && m0.outlp == 3750.0f &&
+          m0.drive == 20.0f && m0.res == 96 && m0.dither);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    r.gb.adjustField(fieldIdx(r, "mach"), 3, false);  // pad 6: 12/40
+    r.gb.selectSlot(7);
+    r.gb.adjustField(fieldIdx(r, "mach"), 1, false);  // pad 8: CLEAN
+    r.render(4);
+    CHECK(r.gb.status().project.dirty);
+    CHECK_EQ(r.gb.saveProject("maq"), std::string("maq"));
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    std::string text;
+    {
+        std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    CHECK(text.find("\"version\": 2") != std::string::npos);
+    CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
+    // Cambiarlo todo y recargar
+    r.gb.setModeById("machine");
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    r.gb.fieldDefault(fieldIdx(r, "res"));
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    r.gb.fieldDefault(fieldIdx(r, "mach"));
+    CHECK(r.gb.status().project.dirty);
+    CHECK(r.gb.status().machine.preset == "clean");
+    CHECK(r.gb.loadProject("maq"));
+    settle(r);
+    r.render(4);
+    const auto m1 = r.gb.status().machine;
+    CHECK_EQ(m1.preset, std::string("custom"));
+    CHECK(m1.rate == m0.rate && m1.bits == m0.bits && m1.interp == m0.interp && m1.aa == m0.aa && m1.outlp == m0.outlp &&
+          m1.drive == m0.drive && m1.res == 96 && m1.dither == m0.dither);
+    CHECK(!r.gb.status().project.dirty);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/40"));
+    r.gb.selectSlot(7);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    r.gb.selectSlot(6);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
+    // Un project.json de la version 1 (sin maquina) deja la maquina en CLEAN con Res 960
+    const fs::path v1dir = fs::path(l.projDir) / "viejo";
+    fs::create_directories(v1dir);
+    {
+        std::ofstream f(v1dir / "project.json", std::ios::binary | std::ios::trunc);
+        f << "{\"version\": 1, \"name\": \"viejo\", \"bpm\": 100, \"swing\": 50, \"loopBars\": 2, \"slots\": [], "
+             "\"mutes\": [], \"sequence\": []}";
+    }
+    CHECK(r.gb.loadProject("viejo"));
+    settle(r);
+    r.render(4);
+    const auto m2 = r.gb.status().machine;
+    CHECK_EQ(m2.preset, std::string("clean"));
+    CHECK(m2.res == 960 && m2.bits == 0 && !m2.dither && m2.drive == 0.0f && m2.outlp == 0.0f);
+    CHECK_EQ(r.gb.status().project.name, std::string("viejo"));
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
 }
 
 // ---------------------------------------------------------------------------

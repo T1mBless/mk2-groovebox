@@ -98,7 +98,7 @@ object NativeBridge {
 
     // --- Paginas y campos (el modelo vive en el nucleo; el MK2 y la tablet comparten el mismo estado).
     //     Todas son seguras sin motor iniciado. ---
-    /** Ids: main, sample, recin, browse, program, seq, step, song, mixer, padmute, trackmute, nextseq, settings. */
+    /** Ids: main, sample, recin, browse, program, seq, step, song, mixer, padmute, trackmute, nextseq, settings, machine. */
     external fun setMode(mode: String)
     /** Da el foco al campo [index] de la pagina actual (solo campos editables). */
     external fun focusField(index: Int)
