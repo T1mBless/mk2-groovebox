@@ -2514,7 +2514,7 @@ TEST(browse_without_library_shows_sin_biblioteca_and_does_not_crash) {
     r.press(Button::NUDGE_LEFT);
     r.press(Button::NUDGE_RIGHT);
     r.press(Button::PLUS);
-    shiftPress(r, Button::BROWSE);  // guardar sin biblioteca
+    shiftPress(r, Button::MAIN);  // guardar sin biblioteca
     r.press(Button::JOG_PRESS);
     r.padHit(2, 100);  // sin biblioteca el pad suena normal
     r.render(2);
@@ -2598,6 +2598,22 @@ TEST(browse_navigation_jog_shift_nudge_plus_minus) {
     r.press(Button::NUDGE_LEFT);
     settle(r);
     CHECK_EQ(selName(r.gb.status().browse), std::string("drums"));
+    // SHIFT + BROWSE en BROWSE = carpeta padre ("UP"), sin pedir guardar; en la raiz "ROOT"
+    goToEntry(r, "drums");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(2));
+    shiftPress(r, Button::BROWSE);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("UP"));
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(1));
+    CHECK_EQ(selName(r.gb.status().browse), std::string("drums"));
+    CHECK(r.gb.page().mode == Mode::Browse);
+    shiftPress(r, Button::BROWSE);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("ROOT"));
     // PLUS / MINUS cambian de raiz (la biblioteca mas PROYECTOS)
     r.press(Button::PLUS);
     settle(r);
@@ -3076,6 +3092,25 @@ TEST(project_shift_browse_confirmation_and_save) {
     shiftPress(r, Button::BROWSE);
     r.gb.pumpUi();
     CHECK_EQ(r.gb.status().message, std::string("SAVE PROJ_003? JOG=OK"));
+    r.press(Button::MAIN);
+    // SHIFT + MAIN tambien pide guardar (desde MAIN y desde BROWSE); SHIFT + BROWSE en BROWSE NO guarda
+    shiftPress(r, Button::MAIN);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SAVE PROJ_003? JOG=OK"));
+    CHECK(r.gb.page().mode == Mode::Main);
+    r.press(Button::BROWSE);  // cualquier otra tecla cancela (y entra en BROWSE)
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    CHECK(r.gb.page().mode == Mode::Browse);
+    shiftPress(r, Button::MAIN);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SAVE PROJ_003? JOG=OK"));
+    CHECK(r.gb.page().mode == Mode::Browse);  // sin salir de BROWSE
+    r.press(Button::MAIN);
+    r.press(Button::BROWSE);
+    shiftPress(r, Button::BROWSE);  // en BROWSE: carpeta padre / raiz, no guarda
+    r.gb.pumpUi();
+    CHECK(r.gb.status().message != std::string("SAVE PROJ_003? JOG=OK"));
     r.press(Button::MAIN);
     // en BROWSE, la raiz PROYECTOS lista los proyectos; pulsar el jog pide LOAD? y una segunda pulsacion carga
     r.press(Button::BROWSE);

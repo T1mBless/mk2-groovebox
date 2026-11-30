@@ -22,6 +22,8 @@ Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2
 |---|---|
 | **MAIN** | Ir a MAIN (tocar y secuencia) |
 | **MODE** (mantener) + pad | Menú de modos: cada pad abre un modo, como en la MPC. 1 MAIN · 2 SAMPLE EDIT · 3 REC IN (samplear) · 4 BROWSE · 5 PROGRAM (pad edit) · 6 SEQ EDIT (rejilla) · 7 STEP SEQ · 8 SONG · 9 MIXER · 10 PAD MUTE · 11 TRACK MUTE · 12 NEXT SEQ · 16 AJUSTES. El LCD muestra el mapa mientras MODE esté pulsado |
+| **SHIFT + BROWSE** | En BROWSE: carpeta anterior (como en la MPC del usuario). En cualquier otra página: GUARDAR con confirmación |
+| **SHIFT + MAIN** | GUARDAR con confirmación, desde cualquier página (también BROWSE) |
 | **BROWSE** | Browser. El jog navega con preescucha automática, pulsar el jog abre la carpeta o carga en el pad seleccionado, y golpear un pad carga el archivo en ese pad |
 | **SAMPLE START / SAMPLE END** | Abre SAMPLE EDIT del último pad con el foco en Start o End. El jog ajusta y el strip recorre la onda |
 | **SAMPLE SELECT** | Elegir qué sample del proyecto suena en el pad seleccionado |

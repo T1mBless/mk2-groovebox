@@ -1745,10 +1745,23 @@ struct Groovebox::Impl {
                     enterFocus();
                 }
                 break;
-            case Button::MAIN: setModeLocked(Mode::Main); break;
+            case Button::MAIN:
+                if (sh) askSaveLocked();  // SHIFT + MAIN: guardar en cualquier pagina (confirmacion con el jog)
+                else setModeLocked(Mode::Main);
+                break;
             case Button::BROWSE:
-                if (sh) askSaveLocked();  // SHIFT + BROWSE: guardar (pide confirmacion con el jog)
-                else setModeLocked(Mode::Browse);
+                if (sh && ctl.mode == Mode::Browse && !ctl.modeHeld) {  // SHIFT + BROWSE en BROWSE: carpeta padre
+                    if (br.stack.size() > 1) {
+                        brUpLocked();
+                        say("UP");
+                    } else {
+                        say("ROOT");
+                    }
+                } else if (sh) {
+                    askSaveLocked();  // SHIFT + BROWSE en otra pagina: guardar (pide confirmacion con el jog)
+                } else {
+                    setModeLocked(Mode::Browse);
+                }
                 break;
             case Button::PROGRAM_SELECT: setModeLocked(Mode::Program); break;
             case Button::PAD_MUTE:
