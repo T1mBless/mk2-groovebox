@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -28,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,6 +43,7 @@ import dev.mk2.groovebox.ui.components.ModeMapOverlay
 import dev.mk2.groovebox.ui.components.modeLabel
 import dev.mk2.groovebox.ui.components.ModeBar
 import dev.mk2.groovebox.ui.components.MenuLayer
+import dev.mk2.groovebox.ui.screens.BrowseScreen
 import dev.mk2.groovebox.ui.screens.PadsScreen
 import dev.mk2.groovebox.ui.screens.PadMuteScreen
 import dev.mk2.groovebox.ui.screens.PageScreen
@@ -66,7 +69,13 @@ fun Mk2App(ui: Mk2Ui) {
     // Lectura de estado (~33 ms) solo mientras la actividad está visible (STARTED).
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(ui, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { ui.poll() }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                ui.poll()
+            } finally {
+                ui.cmd { flushAutosave() } // la app deja de estar visible: guarda la sesión si hay cambios
+            }
+        }
     }
     DisposableEffect(ui) { onDispose { ui.close() } }
 
@@ -95,6 +104,7 @@ fun Mk2App(ui: Mk2Ui) {
                     when (modeId) {
                         "main" -> PadsScreen(ui, full)
                         "padmute" -> PadMuteScreen(ui, full)
+                        "browse" -> BrowseScreen(ui, full)
                         else -> PageScreen(ui, page ?: PageState(modeId, modeLabel(modeId)), full)
                     }
                 }
@@ -137,10 +147,13 @@ private fun Header(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            "MK2 GROOVEBOX", color = Mk2Colors.TextBright,
-            style = chassisStyle(15.sp, spacing = 3.sp),
-        )
+        Column(Modifier.widthIn(max = 200.dp), verticalArrangement = Arrangement.Center) {
+            Text(
+                "MK2 GROOVEBOX", color = Mk2Colors.TextBright,
+                style = chassisStyle(15.sp, spacing = 3.sp),
+            )
+            ProjectTag(ui)
+        }
         ModeBar(barMode, onMode, Modifier.padding(start = 6.dp))
         HardKey(
             "MODOS", onMap, height = 28.dp, shadow = 0.dp, active = mapOpen || (!diag && barMode == null),
@@ -153,6 +166,18 @@ private fun Header(
             stretch = false, horizontalPadding = 10.dp,
         )
     }
+}
+
+/** Nombre del proyecto con "*" si tiene cambios sin guardar; lee solo `ui.project`. */
+@Composable
+private fun ProjectTag(ui: Mk2Ui) {
+    val p = ui.project
+    if (p.name.isEmpty() && !p.dirty) return
+    Text(
+        (p.name.ifEmpty { "SIN TÍTULO" }) + if (p.dirty) "*" else "",
+        color = Mk2Colors.TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        style = chassisStyle(10.sp, spacing = 1.5.sp),
+    )
 }
 
 /** Texto de audio, indicador del strip y LED del MK2; lee solo `ui.audio` y `ui.core.stripMode`. */

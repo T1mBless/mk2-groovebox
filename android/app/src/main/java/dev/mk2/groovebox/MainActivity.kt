@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.mk2.groovebox.library.LibraryManager
 import dev.mk2.groovebox.ui.Mk2App
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.NativeBackend
@@ -27,8 +28,16 @@ class MainActivity : ComponentActivity() {
             GrooveboxService.start(this)
         }
 
+    // Selector de carpetas (SAF) para la biblioteca de samples; lo lanza LibraryManager.requestAddFolder().
+    private val pickFolder =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            LibraryManager.onFolderPicked(uri)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LibraryManager.init(applicationContext)
+        LibraryManager.setLauncher { pickFolder.launch(null) }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
@@ -61,6 +70,17 @@ class MainActivity : ComponentActivity() {
         val c = WindowInsetsControllerCompat(window, window.decorView)
         c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         c.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Pasa a segundo plano: autosave en un hilo de fondo por si el sistema mata el proceso.
+        GrooveboxService.flushAutosaveAsync()
+    }
+
+    override fun onDestroy() {
+        LibraryManager.setLauncher(null)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {

@@ -123,7 +123,86 @@ data class AudioInfo(
     val midiConnected: Boolean = false,
 )
 
-class ParsedStatus(val ui: UiStatus, val audio: AudioInfo, val loopPos: Float)
+/** Entrada de la ventana del browser (archivo, carpeta o proyecto). */
+@androidx.compose.runtime.Immutable
+data class BrowseEntry(val name: String, val isDir: Boolean, val isProject: Boolean, val size: Long)
+
+/**
+ * Bloque `browse` de statusJson. [entries] es una ventana de la lista filtrada: la entrada i es el índice
+ * `offset + i` en las llamadas browse*; [sel] y [total] son índices/recuentos de la lista completa.
+ */
+@androidx.compose.runtime.Immutable
+data class BrowseState(
+    val available: Boolean = false,
+    val root: Int = 0,
+    val rootName: String = "",
+    val roots: List<String> = emptyList(),
+    val path: List<String> = emptyList(),
+    val entries: List<BrowseEntry> = emptyList(),
+    val offset: Int = 0,
+    val sel: Int = 0,
+    val total: Int = 0,
+    val filter: String = "",
+    val busy: Boolean = false,
+    val preview: Boolean = true,
+    val error: String = "",
+) {
+    /** Entrada seleccionada si está dentro de la ventana. */
+    val selected: BrowseEntry? get() = entries.getOrNull(sel - offset)
+
+    /** Archivo de audio seleccionado (ni carpeta ni proyecto): se puede cargar en un pad. */
+    val selectedIsAudio: Boolean get() = selected?.let { !it.isDir && !it.isProject } == true
+
+    /** Cambia al entrar en otra carpeta, raíz o filtro (la lista se vuelve a empezar). */
+    val listingKey: String get() = "$root|${path.joinToString("/")}|$filter"
+}
+
+/** Bloque `project` de statusJson. */
+@androidx.compose.runtime.Immutable
+data class ProjectState(val name: String = "", val dirty: Boolean = false)
+
+class ParsedStatus(
+    val ui: UiStatus,
+    val audio: AudioInfo,
+    val loopPos: Float,
+    val browse: BrowseState = BrowseState(),
+    val project: ProjectState = ProjectState(),
+)
+
+private fun parseBrowse(b: JSONObject?): BrowseState {
+    b ?: return BrowseState()
+    val arr = b.optJSONArray("entries")
+    val entries = ArrayList<BrowseEntry>(arr?.length() ?: 0)
+    if (arr != null) {
+        for (i in 0 until arr.length()) {
+            val e = arr.optJSONObject(i) ?: continue
+            entries += BrowseEntry(
+                name = e.optString("name"),
+                isDir = e.optBoolean("isDir"),
+                isProject = e.optBoolean("isProject"),
+                size = e.optLong("size"),
+            )
+        }
+    }
+    return BrowseState(
+        available = b.optBoolean("available"),
+        root = b.optInt("root"),
+        rootName = b.optString("rootName"),
+        roots = parseStrings(b.optJSONArray("roots")),
+        path = parseStrings(b.optJSONArray("path")),
+        entries = entries,
+        offset = b.optInt("offset").coerceAtLeast(0),
+        sel = b.optInt("sel").coerceAtLeast(0),
+        total = b.optInt("total").coerceAtLeast(0),
+        filter = b.optString("filter"),
+        busy = b.optBoolean("busy"),
+        preview = b.optBoolean("preview", true),
+        error = b.optString("error"),
+    )
+}
+
+private fun parseProject(p: JSONObject?): ProjectState =
+    if (p == null) ProjectState() else ProjectState(p.optString("name"), p.optBoolean("dirty"))
 
 val GRID_LABELS = listOf("1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T")
 
@@ -193,6 +272,8 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             midiConnected = m?.optBoolean("connected") ?: false,
         ),
         o.optDouble("loopPos", 0.0).let { if (it.isNaN()) 0f else it.toFloat() },
+        parseBrowse(o.optJSONObject("browse")),
+        parseProject(o.optJSONObject("project")),
     )
 } catch (e: Exception) {
     ParsedStatus(UiStatus(), AudioInfo(), 0f)

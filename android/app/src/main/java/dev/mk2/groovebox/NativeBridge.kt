@@ -12,8 +12,12 @@ object NativeBridge {
         System.loadLibrary("mk2jni")
     }
 
-    /** Crea Groovebox y abre el audio (AAudio). Idempotente. */
-    external fun init(filesDir: String): Boolean
+    /**
+     * Crea Groovebox, abre el audio (AAudio), carga el kit de prueba, conecta la biblioteca (browser) y restaura el
+     * autosave si existe. [projectsDir] = getExternalFilesDir("projects") (ruta real escribible). Idempotente.
+     * Requiere LibraryManager.init(context) ya hecho (la biblioteca llama a LibraryBridge por JNI).
+     */
+    external fun init(filesDir: String, projectsDir: String): Boolean
 
     /** silence -> 100 ms -> parar audio -> detachController -> cerrar AMidi -> destruir. Idempotente. */
     external fun shutdown()
@@ -110,6 +114,31 @@ object NativeBridge {
     external fun setLcdPalette(palette: Int)
     /** Selecciona el pad (slot absoluto) sin hacerlo sonar. */
     external fun selectSlot(slot: Int)
+
+    // --- Browser de samples y proyectos (contrato M2; el modelo vive en el nucleo, ver core/README.md).
+    //     Son seguras sin motor iniciado. El estado llega en statusJson().browse y .project. Las que esperan al
+    //     trabajador (saveProject, loadProject, listProjects, flushAutosave) llamalas desde un hilo de fondo. ---
+    /** Cambia de raiz (indice en browse.roots; la ultima es PROYECTOS). */
+    external fun browseSetRoot(index: Int)
+    /** [index] = browse.offset + posicion en entries (lista filtrada): carpeta entra, audio carga, proyecto carga. */
+    external fun browseOpen(index: Int)
+    external fun browseUp()
+    /** Mueve la seleccion y dispara la preescucha (150 ms). */
+    external fun browseSelect(index: Int)
+    /** Carga el audio en el slot absoluto 0..127 (lo selecciona, no suena). */
+    external fun browseLoadToSlot(index: Int, slot: Int)
+    external fun browseSetFilter(text: String)
+    external fun browsePreviewEnabled(enabled: Boolean)
+    /** "" = el nombre actual o PROJ_001...; devuelve el nombre usado. */
+    external fun saveProject(name: String): String
+    /** [id] = el de listProjects(). */
+    external fun loadProject(id: String)
+    /** Elementos "id\u001Fname". */
+    external fun listProjects(): Array<String>
+    /** Guarda el autosave ahora si hay cambios (espera al trabajador). */
+    external fun flushAutosave()
+    /** Vuelve a llamar a setMediaLibrary (raices nuevas o quitadas); reinicia el browser. */
+    external fun libraryRefresh()
 
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String

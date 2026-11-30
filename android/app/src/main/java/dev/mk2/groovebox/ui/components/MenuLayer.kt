@@ -71,7 +71,8 @@ fun MenuCloseRow(onClose: () -> Unit, modifier: Modifier = Modifier) {
 @Composable
 fun MenuLayer(ui: Mk2Ui) {
     val menu = ui.menu
-    if (menu != UiMenu.LEVELS16 && menu != UiMenu.PALETTE) return
+    val dialog = menu == UiMenu.SAVE || menu == UiMenu.LOAD
+    if (menu != UiMenu.LEVELS16 && menu != UiMenu.PALETTE && !dialog) return
     BackHandler { ui.closeMenus() }
     val density = LocalDensity.current
     var origin by remember { mutableStateOf(Offset.Zero) }
@@ -84,7 +85,18 @@ fun MenuLayer(ui: Mk2Ui) {
             .pointerInput(Unit) { detectTapGestures { ui.closeMenus() } },
     ) {
         val lcd = ui.lcdBounds
-        val panel = if (lcd != null) {
+        val panel = if (dialog) {
+            // Diálogo (GUARDAR / CARGAR): centrado en horizontal sobre el LCD y en su parte alta, para que el
+            // teclado del sistema no lo tape.
+            if (lcd != null) {
+                with(density) {
+                    val w = (lcd.width.toDp() - 40.dp).coerceIn(280.dp, 560.dp)
+                    Modifier
+                        .offset((lcd.left - origin.x).toDp() + (lcd.width.toDp() - w) / 2, (lcd.top - origin.y).toDp() + 70.dp)
+                        .width(w)
+                }
+            } else Modifier.align(Alignment.TopCenter).padding(top = 120.dp).width(520.dp)
+        } else if (lcd != null) {
             // Interior del LCD (marco de 14 dp + 6 dp de margen) menos la franja de etiquetas F (40 dp).
             with(density) {
                 Modifier
@@ -103,10 +115,14 @@ fun MenuLayer(ui: Mk2Ui) {
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(6.dp),
             ) {
-                Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    if (menu == UiMenu.LEVELS16) Levels16Menu(ui) else PaletteMenu(ui)
+                if (dialog) {
+                    if (menu == UiMenu.SAVE) SaveDialog(ui) else LoadDialog(ui)
+                } else {
+                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        if (menu == UiMenu.LEVELS16) Levels16Menu(ui) else PaletteMenu(ui)
+                    }
+                    MenuCloseRow({ ui.closeMenus() }, Modifier.padding(top = 6.dp))
                 }
-                MenuCloseRow({ ui.closeMenus() }, Modifier.padding(top = 6.dp))
             }
         }
     }

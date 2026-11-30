@@ -30,6 +30,7 @@ import dev.mk2.groovebox.ui.components.FKey
 import dev.mk2.groovebox.ui.components.FKeyRow
 import dev.mk2.groovebox.ui.components.HardKey
 import dev.mk2.groovebox.ui.components.Lcd
+import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
 import dev.mk2.groovebox.ui.components.LcdWaveform
@@ -69,6 +70,7 @@ fun PageScreen(ui: Mk2Ui, page: PageState, modifier: Modifier = Modifier) {
                     } else {
                         PageFields(ui, page, Modifier.padding(start = 14.dp, top = 46.dp, end = 14.dp))
                     }
+                    LcdConfirmBand(ui)
                 }
                 PageFKeys(ui, page)
             }
@@ -288,7 +290,12 @@ private fun fraction(f: PageField?, duration: Double?): Float? {
 // Previews
 // ---------------------------------------------------------------------------------------------
 
-internal fun previewPageUi(json: String): Mk2Ui = previewUi().also { it.core = parseUiStatus(json).ui }
+internal fun previewPageUi(json: String): Mk2Ui = previewUi().also {
+    val p = parseUiStatus(json)
+    it.core = p.ui
+    it.browse = p.browse
+    it.project = p.project
+}
 
 @Preview(widthDp = 1280, heightDp = 800)
 @Composable

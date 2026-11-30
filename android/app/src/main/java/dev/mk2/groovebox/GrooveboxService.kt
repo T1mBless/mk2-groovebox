@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Log
+import dev.mk2.groovebox.library.LibraryManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.concurrent.Executors
@@ -67,7 +68,9 @@ class GrooveboxService : Service() {
     // Siempre en el hilo `worker`.
     private fun startEngine() {
         if (midi != null) return
-        if (!NativeBridge.init(filesDir.absolutePath)) {
+        // La biblioteca nativa llama a LibraryBridge (Kotlin) durante init: LibraryManager ya debe tener contexto.
+        LibraryManager.init(applicationContext)
+        if (!NativeBridge.init(filesDir.absolutePath, LibraryManager.projectsPath())) {
             Log.e(tag, "Servicio: NativeBridge.init falló")
             return
         }
@@ -80,6 +83,8 @@ class GrooveboxService : Service() {
 
     private fun stopEngine() {
         AppState.controller = null
+        // Autosave con el audio aun en marcha (shutdown tambien lo hace; sin cambios no cuesta nada).
+        NativeBridge.flushAutosave()
         midi?.stop()
         midi = null
         NativeBridge.shutdown()
@@ -121,6 +126,21 @@ class GrooveboxService : Service() {
 
         fun kitDir(ctx: Context): File =
             File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "kit").also { it.mkdirs() }
+
+        private val autosaveWorker = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "mk2-autosave").also { it.isDaemon = true }
+        }
+
+        /** Guarda el autosave en un hilo de fondo (la Activity pasa a segundo plano). No bloquea el hilo principal. */
+        fun flushAutosaveAsync() {
+            autosaveWorker.execute {
+                try {
+                    NativeBridge.flushAutosave()
+                } catch (e: Throwable) {
+                    Log.w("MK2", "flushAutosave fallo: $e")
+                }
+            }
+        }
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, GrooveboxService::class.java))

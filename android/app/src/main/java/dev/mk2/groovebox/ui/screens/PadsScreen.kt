@@ -33,6 +33,7 @@ import dev.mk2.groovebox.ui.components.FKeyRow
 import dev.mk2.groovebox.ui.components.HardKey
 import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.Led
+import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.LcdProgress
 import dev.mk2.groovebox.ui.components.LcdSoftRow
 import dev.mk2.groovebox.ui.components.LcdText
@@ -94,6 +95,7 @@ private fun LcdMain(ui: Mk2Ui) {
         )
         MainNotice(ui, Modifier.padding(start = 14.dp, top = 318.dp))
         MainSoftRow(ui, Modifier.align(Alignment.BottomStart))
+        LcdConfirmBand(ui)
     }
 }
 
@@ -381,7 +383,7 @@ private fun PadGrid(ui: Mk2Ui, modifier: Modifier) {
 // Preview
 // ---------------------------------------------------------------------------------------------
 
-internal fun previewUi(theme: LcdTheme = LcdTheme.VERDE): Mk2Ui = Mk2Ui(FakeBackend).also {
+internal fun previewUi(theme: LcdTheme = LcdTheme.VERDE): Mk2Ui = Mk2Ui(FakeBackend, null, dev.mk2.groovebox.ui.state.FakeLibrarySource()).also {
     it.core = UiStatus(
         initialized = true, transport = "playing", bpm = 92.0, bar = 2, beat = 3, loopBars = 4, lastPad = 5,
         lastName = "hat_open", lastVel = 96, repeat = true, quantize = true, quantizeGrid = 4, swing = 56.0,

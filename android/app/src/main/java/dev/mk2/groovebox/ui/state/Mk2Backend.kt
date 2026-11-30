@@ -40,6 +40,22 @@ interface Mk2Backend {
     fun toggleSlotMute(slot: Int)
     fun setLcdPalette(palette: Int)
     fun selectSlot(slot: Int)
+
+    // Browser y proyectos (los índices son de la lista filtrada: offset + posición en la ventana).
+    fun browseSetRoot(index: Int)
+    fun browseOpen(index: Int)
+    fun browseUp()
+    fun browseSelect(index: Int)
+    fun browseLoadToSlot(index: Int, slot: Int)
+    fun browseSetFilter(text: String)
+    fun browsePreviewEnabled(enabled: Boolean)
+    /** Devuelve el nombre con el que se guardó ("" = el actual o PROJ_001...). */
+    fun saveProject(name: String): String
+    fun loadProject(id: String)
+    /** Elementos "id\u001Fname". */
+    fun listProjects(): Array<String>
+    fun flushAutosave()
+    fun libraryRefresh()
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -80,6 +96,18 @@ object NativeBackend : Mk2Backend {
     override fun toggleSlotMute(slot: Int) = NativeBridge.toggleSlotMute(slot)
     override fun setLcdPalette(palette: Int) = NativeBridge.setLcdPalette(palette)
     override fun selectSlot(slot: Int) = NativeBridge.selectSlot(slot)
+    override fun browseSetRoot(index: Int) = NativeBridge.browseSetRoot(index)
+    override fun browseOpen(index: Int) = NativeBridge.browseOpen(index)
+    override fun browseUp() = NativeBridge.browseUp()
+    override fun browseSelect(index: Int) = NativeBridge.browseSelect(index)
+    override fun browseLoadToSlot(index: Int, slot: Int) = NativeBridge.browseLoadToSlot(index, slot)
+    override fun browseSetFilter(text: String) = NativeBridge.browseSetFilter(text)
+    override fun browsePreviewEnabled(enabled: Boolean) = NativeBridge.browsePreviewEnabled(enabled)
+    override fun saveProject(name: String) = NativeBridge.saveProject(name)
+    override fun loadProject(id: String) = NativeBridge.loadProject(id)
+    override fun listProjects() = NativeBridge.listProjects()
+    override fun flushAutosave() = NativeBridge.flushAutosave()
+    override fun libraryRefresh() = NativeBridge.libraryRefresh()
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -120,9 +148,64 @@ object FakeBackend : Mk2Backend {
     override fun toggleSlotMute(slot: Int) {}
     override fun setLcdPalette(palette: Int) {}
     override fun selectSlot(slot: Int) {}
+    override fun browseSetRoot(index: Int) {}
+    override fun browseOpen(index: Int) {}
+    override fun browseUp() {}
+    override fun browseSelect(index: Int) {}
+    override fun browseLoadToSlot(index: Int, slot: Int) {}
+    override fun browseSetFilter(text: String) {}
+    override fun browsePreviewEnabled(enabled: Boolean) {}
+    override fun saveProject(name: String) = name.ifEmpty { "PROJ_004" }
+    override fun loadProject(id: String) {}
+    override fun listProjects() = FakeData.projects
+    override fun flushAutosave() {}
+    override fun libraryRefresh() {}
 }
 
 object FakeData {
+    val folders = listOf("content://fake/1" to "Mis samples", "content://fake/2" to "Descargas/Breaks")
+    const val samplesPath = "/storage/emulated/0/Android/data/dev.mk2.groovebox/files/Samples"
+    val projects = arrayOf("PROJ_001\u001FPROJ_001", "PROJ_003\u001FPROJ_003", "_autosave\u001FSESION ANTERIOR")
+
+    private val ENTRIES_RE = Regex("\"entries\":\\[.*?\\],\\s*\"offset\"")
+
+    private fun entry(name: String, kind: String, size: Long) =
+        "{\"name\":\"$name\",\"isDir\":${kind == "d"},\"isProject\":${kind == "p"},\"size\":$size}"
+
+    /** statusJson en BROWSE con carpetas y WAV (para previews). */
+    val browseStatusJson = """
+        {"initialized":true,"transport":"stopped","bpm":92.0,"bank":1,
+         "page":{"mode":"browse","title":"BROWSE","focus":0,"modeMenu":false,"fields":[]},
+         "selectedSlot":19,"padMutes":[false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+         "stripMode":"focus","levels16":false,"lcdPalette":0,
+         "browse":{"available":true,"root":0,"rootName":"Samples","roots":["Samples","Mis samples","PROYECTOS"],
+           "path":["Mis samples","Breaks"],"entries":[${listOf(
+        entry("Vídeos", "d", 0), entry("amen_chop_95.wav", "f", 446_000), entry("funky_drummer_101.wav", "f", 335_000),
+        entry("think_break.wav", "f", 390_000), entry("vinyl_kick_04.wav", "f", 74_000), entry("snare_dusty_12.wav", "f", 67_000),
+        entry("hat_loop_120.wav", "f", 352_000), entry("rhodes_Am7.wav", "f", 1_800_000), entry("vox_hey.wav", "f", 97_000),
+        entry("sub_808_C.wav", "f", 5_300_000),
+    ).joinToString(",")}],
+           "offset":0,"sel":1,"total":214,"filter":"","busy":false,"preview":true,"error":""},
+         "project":{"name":"PROJ_003","dirty":true},
+         "message":"SAVE PROJ_003? JOG=OK"}
+    """.trimIndent()
+
+    /** statusJson en BROWSE sobre la raíz PROYECTOS. */
+    val browseProjectsStatusJson = browseStatusJson
+        .replace("\"root\":0", "\"root\":2").replace("\"rootName\":\"Samples\"", "\"rootName\":\"PROYECTOS\"")
+        .replace(ENTRIES_RE, "\"entries\":[" + listOf(
+            entry("PROJ_001", "p", 0), entry("PROJ_003", "p", 0), entry("SESION ANTERIOR", "p", 0),
+        ).joinToString(",") + "],\"offset\"")
+        .replace("\"path\":[\"Mis samples\",\"Breaks\"]", "\"path\":[]")
+        .replace("\"total\":214", "\"total\":3")
+
+    /** statusJson de un browser sin biblioteca disponible. */
+    val browseEmptyStatusJson = browseStatusJson
+        .replace("\"available\":true", "\"available\":false")
+        .replace(ENTRIES_RE, "\"entries\":[],\"offset\"")
+        .replace("\"path\":[\"Mis samples\",\"Breaks\"]", "\"path\":[]")
+        .replace("\"total\":214", "\"total\":0")
+
     /** statusJson con la página PROGRAM (para previews). */
     val programStatusJson = """
         {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,

@@ -62,6 +62,52 @@ adb push mi_carpeta\. /sdcard/Android/data/dev.mk2.groovebox/files/kit/
 (o `adb push carpeta /sdcard/Android/data/dev.mk2.groovebox/files/kit/`, según la versión de adb, comprueba que los
 WAV queden directamente dentro de `kit/`).
 
+## Biblioteca de samples, browser y proyectos
+
+La página BROWSE explora samples y proyectos con el núcleo (`core/README.md`, "Contrato browse/proyectos para JNI"); Kotlin solo
+aporta la biblioteca de archivos (`library/LibraryBridge.kt`, llamada por JNI desde `jni_library.cpp`).
+
+**Carpetas (raíces del browser, por orden):**
+
+1. **Samples (app)**: `getExternalFilesDir("samples")`, es decir `/sdcard/Android/data/dev.mk2.groovebox/files/samples/`. Se crea al
+   arrancar. Copia WAV (o mp3, flac...) ahí por adb o con el gestor de archivos (en Android 11+ el gestor de archivos del sistema
+   no siempre muestra `Android/data`; usa adb o una carpeta SAF):
+   ```
+   adb push mis_samples\. /sdcard/Android/data/dev.mk2.groovebox/files/samples/
+   ```
+2. **Carpetas autorizadas (SAF)**: `LibraryManager.requestAddFolder()` abre el selector del sistema (`ACTION_OPEN_DOCUMENT_TREE`); el permiso
+   de lectura es persistente (`takePersistableUriPermission`, la lista se guarda en SharedPreferences `mk2_library`) y sobrevive a
+   reinicios. `removeFolder(id)` lo libera. Sirve cualquier carpeta: Descargas, tarjeta SD, USB, otros proveedores. Al añadir o
+   quitar una carpeta se llama a `NativeBridge.libraryRefresh()` y el browser vuelve a la primera raíz.
+3. **PROYECTOS** (la añade el núcleo, siempre la última).
+
+**Formatos:** el browser lista carpetas y archivos `wav, wave, aif, aiff, mp3, m4a, aac, ogg, oga, opus, flac`. Los WAV (`.wav`/`.wave`)
+los lee el núcleo directamente (16/24/32 bits, float, mono/estéreo/multicanal, 8 a 192 kHz). El resto se decodifica con
+`MediaExtractor` + `MediaCodec` (primera pista de audio) a un WAV en memoria de 16 bits (o float si el decodificador lo da).
+Máximo 5 minutos (`MAS DE 5 MIN`). `.aif/.aiff` aparecen en la lista pero Android no los decodifica en la mayoría de equipos:
+dará `FORMATO NO SOPORTADO`; conviértelos a WAV. Un archivo que cambia de frecuencia o canales a mitad de la decodificación también
+se rechaza. La lectura de archivos completos tiene un tope de 400 MB.
+
+**Proyectos:** `/sdcard/Android/data/dev.mk2.groovebox/files/projects/<nombre>/project.json` + `samples/*.wav` (float32). Se guardan y cargan
+desde el browser (`saveProject`, `loadProject`, `listProjects`). Se borran al desinstalar la app; para conservarlos cópialos con adb.
+
+**Autosave:** el núcleo guarda cada 60 s (si hay cambios y el transporte está parado) en `projects/_autosave` (se ve como
+`SESION ANTERIOR`). Además se guarda al pasar la app a segundo plano (`MainActivity.onStop` -> `GrooveboxService.flushAutosaveAsync`, en un hilo
+de fondo), al pulsar "Detener" y al apagar el motor (`NativeBridge.shutdown` lo hace antes de parar el audio). Al arrancar, tras cargar el
+kit de prueba, `restoreAutosave()` lo restaura y sustituye al kit.
+
+**Limitaciones:**
+- SAF no da el padre de un documento de forma fiable: "subir" sigue la ruta recorrida en esta sesión (si se desconoce, vuelve a la raíz de esa carpeta).
+- Las listas de carpetas SAF muy grandes tardan lo que tarde el proveedor (una sola consulta por carpeta); el LCD muestra `busy`.
+- Archivos mayores de 400 MB se rechazan; la decodificación de mp3/m4a/ogg/flac de 5 minutos puede tardar unos segundos.
+- Nombres con emoji o acentos viajan intactos entre Kotlin y C++ (UTF-16 <-> UTF-8 en `jni_text.hpp`).
+- Los tests de JVM (`app/src/test/.../LibraryPureTest.kt`, cabecera WAV e ids) necesitan `testImplementation("junit:junit:4.13.2")` en `app/build.gradle.kts`
+  (no incluido: requiere descargar la dependencia).
+
+**Hilos JNI:** la biblioteca la llama el hilo trabajador del `Groovebox` (nativo). `JNI_OnLoad` guarda el `JavaVM`, fija con `NewGlobalRef`
+la clase `LibraryBridge` y cachea los `jmethodID`; cada llamada adjunta el hilo si hace falta (`AttachCurrentThread`; la clave `pthread` hace
+`DetachCurrentThread` al terminar el hilo), usa un `PushLocalFrame` por llamada y limpia las excepciones Java. Nunca se llama desde el hilo de audio.
+
 ## Puertos MIDI del MK2
 
 Android registra el MK2 como "Akai Professional MPC Studio" con **3 puertos de entrada y 3 de salida sin nombre**

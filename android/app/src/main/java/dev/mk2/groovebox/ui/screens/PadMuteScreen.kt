@@ -33,6 +33,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.ui.components.Lcd
+import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.Led
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
@@ -58,6 +59,7 @@ fun PadMuteScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
             Box(Modifier.fillMaxSize().padding(top = 34.dp), contentAlignment = Alignment.Center) {
                 LcdText("TOCA UN PAD PARA SILENCIARLO · SILENCIADOS: $muted")
             }
+            LcdConfirmBand(ui)
         }
         Column(
             Modifier

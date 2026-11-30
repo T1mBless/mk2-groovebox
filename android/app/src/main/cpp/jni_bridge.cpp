@@ -22,6 +22,8 @@
 
 #include "aaudio_device.hpp"
 #include "amidi_transport.hpp"
+#include "jni_library.hpp"
+#include "jni_text.hpp"
 #include "mk2/app/groovebox.hpp"
 
 namespace {
@@ -41,20 +43,15 @@ struct Globals {
     bool midiAttached = false;
     std::string midiName;
     std::string initError;
+    std::string projectsDir;
 };
 
 Globals g;
 
-std::string toStd(JNIEnv* env, jstring s) {
-    if (!s) return {};
-    const char* c = env->GetStringUTFChars(s, nullptr);
-    if (!c) return {};
-    std::string r(c);
-    env->ReleaseStringUTFChars(s, c);
-    return r;
-}
+// UTF-8 estandar <-> UTF-16 de Java (jni_text.hpp): nombres con emoji o acentos viajan intactos.
+std::string toStd(JNIEnv* env, jstring s) { return mk2jni::fromJava(env, s); }
 
-jstring toJava(JNIEnv* env, const std::string& s) { return env->NewStringUTF(s.c_str()); }
+jstring toJava(JNIEnv* env, const std::string& s) { return mk2jni::toJava(env, s); }
 
 // ---- JSON mínimo (se parsea con org.json en Kotlin) ----
 std::string jsonStr(const std::string& s) {
@@ -116,27 +113,14 @@ const char* clickName(mk2::ClickMode m) {
     return "off";
 }
 
-// NewStringUTF espera UTF-8 modificado: las secuencias de 4 bytes (emoji...) se sustituyen por '?'.
-std::string bmpOnly(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c >= 0xF0) {
-            o += '?';
-            while (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) ++i;
-        } else {
-            o += static_cast<char>(c);
-        }
-    }
-    return o;
-}
-
 mk2::Grid toGrid(jint g) { return static_cast<mk2::Grid>(std::min(std::max(static_cast<int>(g), 0), mk2::kGridCount - 1)); }
 
 // Con g.mu tomado. Para y destruye todo en el orden de mk2play.
 void shutdownLocked() {
     if (!g.gb && !g.audio && !g.midi) return;
-    logI("shutdown: silence, parar audio, soltar controlador, cerrar MIDI");
+    logI("shutdown: autosave, silence, parar audio, soltar controlador, cerrar MIDI");
+    // El autosave necesita el audio en marcha para leer la secuencia: va antes de pararlo.
+    if (g.gb) g.gb->flushAutosave();
     if (g.gb) g.gb->silence();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (g.audio) g.audio->stop();
@@ -151,7 +135,7 @@ void shutdownLocked() {
     logI("shutdown completado");
 }
 
-bool initLocked(const std::string& filesDir) {
+bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
     if (g.gb && g.audio) return true;  // idempotente
     shutdownLocked();                  // restos de un init fallido
     g.initError.clear();
@@ -192,6 +176,9 @@ bool initLocked(const std::string& filesDir) {
     }
     gb->setOutputLatencyMs(audio->outputLatencyMs());
     gb->loadTestKit(0);
+    // Biblioteca y proyectos DESPUES del kit de prueba; si hay autosave, sustituye al kit.
+    gb->setMediaLibrary(makeJniMediaLibrary(projectsDir));
+    if (gb->restoreAutosave()) logI("autosave restaurado");
 
     char line[256];
     std::snprintf(line, sizeof line,
@@ -208,10 +195,14 @@ bool initLocked(const std::string& filesDir) {
 
 extern "C" {
 
-JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_init(JNIEnv* env, jobject, jstring filesDir) {
+JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_init(JNIEnv* env, jobject, jstring filesDir,
+                                                                    jstring projectsDir) {
     const std::string dir = toStd(env, filesDir);
+    std::string proj = toStd(env, projectsDir);
+    if (proj.empty()) proj = dir + "/projects";
     std::lock_guard<std::mutex> lk(g.mu);
-    return initLocked(dir) ? JNI_TRUE : JNI_FALSE;
+    g.projectsDir = proj;
+    return initLocked(dir, proj) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_shutdown(JNIEnv*, jobject) {
@@ -488,7 +479,7 @@ JNIEXPORT jobjectArray JNICALL Java_dev_mk2_groovebox_NativeBridge_bankNames(JNI
     if (!arr) return nullptr;
     for (jsize i = 0; i < kN; ++i) {
         if (names[i].empty()) continue;
-        jstring js = env->NewStringUTF(bmpOnly(names[i]).c_str());
+        jstring js = toJava(env, names[i]);
         if (!js) {
             env->ExceptionClear();  // UTF-8 modificado invalido: se deja vacio
             continue;
@@ -527,6 +518,95 @@ JNIEXPORT jintArray JNICALL Java_dev_mk2_groovebox_NativeBridge_triggerCounts(JN
     if (!arr) return nullptr;
     env->SetIntArrayRegion(arr, 0, kN, v);
     return arr;
+}
+
+// ---- Browser, proyectos y autosave (M2): seguras sin motor iniciado. saveProject/loadProject/listProjects/
+//      flushAutosave esperan al trabajador del nucleo o leen disco: llamarlas desde un hilo de fondo. ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetRoot(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseSetRoot(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseOpen(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseOpen(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseUp(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseUp();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSelect(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseSelect(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseLoadToSlot(JNIEnv*, jobject, jint index,
+                                                                            jint slot) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseLoadToSlot(index, slot);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetFilter(JNIEnv* env, jobject, jstring text) {
+    const std::string t = toStd(env, text);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browseSetFilter(t);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browsePreviewEnabled(JNIEnv*, jobject,
+                                                                                jboolean enabled) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->browsePreviewEnabled(enabled == JNI_TRUE);
+}
+
+// Devuelve el nombre usado ("" sin motor o sin biblioteca).
+JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_saveProject(JNIEnv* env, jobject, jstring name) {
+    const std::string n = toStd(env, name);
+    std::lock_guard<std::mutex> lk(g.mu);
+    return toJava(env, g.gb ? g.gb->saveProject(n) : std::string());
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_loadProject(JNIEnv* env, jobject, jstring id) {
+    const std::string i = toStd(env, id);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->loadProject(i);
+}
+
+// Un elemento "id\u001Fname" por proyecto.
+JNIEXPORT jobjectArray JNICALL Java_dev_mk2_groovebox_NativeBridge_listProjects(JNIEnv* env, jobject) {
+    std::vector<std::string> items;
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb)
+            for (const mk2::app::ProjectInfo& p : g.gb->listProjects()) items.push_back(p.id + "\x1F" + p.name);
+    }
+    jclass strCls = env->FindClass("java/lang/String");
+    if (!strCls) return nullptr;
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), strCls, nullptr);
+    env->DeleteLocalRef(strCls);
+    if (!arr) return nullptr;
+    for (size_t i = 0; i < items.size(); ++i) {
+        jstring js = toJava(env, items[i]);
+        if (!js) {
+            env->ExceptionClear();
+            continue;
+        }
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+        env->DeleteLocalRef(js);
+    }
+    return arr;
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_flushAutosave(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->flushAutosave();
+}
+
+// Vuelve a crear la biblioteca y a llamar a setMediaLibrary (raices nuevas o quitadas). Reinicia el browser.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_libraryRefresh(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setMediaLibrary(makeJniMediaLibrary(g.projectsDir));
 }
 
 JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv* env, jobject) {
@@ -609,6 +689,33 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     for (size_t i = 0; i < s.levels16Labels.size(); ++i) j += (i ? "," : "") + jsonStr(s.levels16Labels[i]);
     j += "]";
     j += ",\"lcdPalette\":" + std::to_string(s.lcdPalette);
+
+    {
+        const mk2::app::BrowseStatus& b = s.browse;
+        j += std::string(",\"browse\":{\"available\":") + jsonBool(b.available);
+        j += ",\"root\":" + std::to_string(b.root);
+        j += ",\"rootName\":" + jsonStr(b.rootName);
+        j += ",\"roots\":[";
+        for (size_t i = 0; i < b.roots.size(); ++i) j += (i ? "," : "") + jsonStr(b.roots[i]);
+        j += "],\"path\":[";
+        for (size_t i = 0; i < b.path.size(); ++i) j += (i ? "," : "") + jsonStr(b.path[i]);
+        j += "],\"entries\":[";
+        for (size_t i = 0; i < b.entries.size(); ++i) {
+            const mk2::app::BrowseEntryView& e = b.entries[i];
+            if (i) j += ",";
+            j += "{\"name\":" + jsonStr(e.name) + std::string(",\"isDir\":") + jsonBool(e.isDir) +
+                 std::string(",\"isProject\":") + jsonBool(e.isProject) + ",\"size\":" + std::to_string(e.size) + "}";
+        }
+        j += "],\"offset\":" + std::to_string(b.offset);
+        j += ",\"sel\":" + std::to_string(b.sel);
+        j += ",\"total\":" + std::to_string(b.total);
+        j += ",\"filter\":" + jsonStr(b.filter);
+        j += std::string(",\"busy\":") + jsonBool(b.busy);
+        j += std::string(",\"preview\":") + jsonBool(b.preview);
+        j += ",\"error\":" + jsonStr(b.error) + "}";
+        j += ",\"project\":{\"name\":" + jsonStr(s.project.name) + std::string(",\"dirty\":") +
+             jsonBool(s.project.dirty) + "}";
+    }
 
     j += ",\"audio\":{";
     j += std::string("\"running\":") + jsonBool(a.running());

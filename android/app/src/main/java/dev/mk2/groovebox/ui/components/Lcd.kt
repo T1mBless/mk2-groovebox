@@ -38,6 +38,7 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -138,10 +139,12 @@ fun LcdText(
     size: TextUnit = 30.sp,
     lineHeight: TextUnit = size * 1.12f,
     textAlign: TextAlign = TextAlign.Start,
+    overflow: TextOverflow = TextOverflow.Clip,
 ) {
     val p = LocalLcdPalette.current
     Text(
         text,
+        overflow = overflow,
         modifier = if (inverse) modifier.background(p.ink).padding(horizontal = 6.dp) else modifier,
         color = if (inverse) p.lit else p.ink,
         maxLines = 1,
@@ -174,6 +177,25 @@ fun LcdTitleBar(left: String, right: String, modifier: Modifier = Modifier) {
             right, color = p.lit, maxLines = 1, softWrap = false,
             style = TextStyle(fontFamily = Vt323, fontSize = 28.sp, lineHeight = 30.sp, lineHeightStyle = LcdLineStyle),
         )
+    }
+}
+
+/** Barra de título con una parte central que se recorta con "…" si no cabe (p. ej. la ruta del browser). */
+@Composable
+fun LcdTitleBarPath(left: String, middle: String, right: String, modifier: Modifier = Modifier) {
+    val p = LocalLcdPalette.current
+    val style = TextStyle(fontFamily = Vt323, fontSize = 28.sp, lineHeight = 30.sp, lineHeightStyle = LcdLineStyle)
+    Row(
+        modifier.fillMaxWidth().height(34.dp).background(p.ink).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Text(left, color = p.lit, maxLines = 1, softWrap = false, style = style)
+        Text(
+            middle, color = p.lit, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+            style = style, modifier = Modifier.weight(1f),
+        )
+        Text(right, color = p.lit, maxLines = 1, softWrap = false, style = style)
     }
 }
 

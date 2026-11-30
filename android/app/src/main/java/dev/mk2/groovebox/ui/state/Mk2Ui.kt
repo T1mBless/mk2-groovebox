@@ -21,7 +21,18 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Menús superpuestos de la UI; solo uno abierto a la vez. Los pinta [dev.mk2.groovebox.ui.components.MenuLayer]. */
-enum class UiMenu { NONE, PALETTE, LEVELS16, MODES }
+enum class UiMenu { NONE, PALETTE, LEVELS16, MODES, SAVE, LOAD }
+
+/** Carga de proyecto pendiente de confirmar: posición en la lista filtrada del browser y nombre mostrado. */
+data class PendingLoad(val index: Int, val name: String)
+
+/** Estado del diálogo GUARDAR. */
+sealed interface SaveStatus {
+    data object Idle : SaveStatus
+    data object Saving : SaveStatus
+    data class Done(val name: String) : SaveStatus
+    data class Failed(val reason: String) : SaveStatus
+}
 
 enum class VelocityMode(val label: String) { PRESION("PRESIÓN"), POSICION("POSICIÓN"), FIJA("FIJA 100") }
 
@@ -39,6 +50,8 @@ enum class VelocityMode(val label: String) { PRESION("PRESIÓN"), POSICION("POSI
 class Mk2Ui(
     private val backend: Mk2Backend,
     private val prefs: SharedPreferences? = null,
+    /** Carpetas de samples autorizadas (las previews pasan un falso). */
+    val library: LibrarySource = RealLibrarySource,
 ) {
     var core by mutableStateOf(UiStatus())
         internal set
@@ -55,6 +68,11 @@ class Mk2Ui(
         internal set
     var waveVersion by mutableIntStateOf(0)
         private set
+    /** Browser y proyecto: estados aparte de [core] para que su sondeo no recomponga el resto de pantallas. */
+    var browse by mutableStateOf(BrowseState())
+        internal set
+    var project by mutableStateOf(ProjectState())
+        internal set
     val loopPos = mutableFloatStateOf(0f)
     val flash = Array(16) { mutableStateOf(false) }
 
@@ -120,7 +138,94 @@ class Mk2Ui(
         }
     }
 
-    fun close() = scope.cancel()
+    // Guardar/cargar proyecto pueden tardar: van en su propio hilo para no bloquear la cola de órdenes.
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun close() {
+        scope.cancel()
+        ioScope.cancel()
+    }
+
+    // ---- proyectos --------------------------------------------------------------------------
+
+    var saveStatus by mutableStateOf<SaveStatus>(SaveStatus.Idle)
+        private set
+
+    var pendingLoad by mutableStateOf<PendingLoad?>(null)
+        private set
+
+    private var libraryRefreshed = -1
+
+    /** Pide al núcleo releer la biblioteca si cambió su versión (carpetas añadidas o quitadas) desde la última vez. */
+    fun syncLibrary(version: Int) {
+        if (version == libraryRefreshed) return
+        libraryRefreshed = version
+        cmd { libraryRefresh() }
+    }
+
+    /** Abre el diálogo GUARDAR (desde la tecla de BROWSE o el menú de pulsación larga del LCD). */
+    fun openSaveDialog() {
+        if (saveStatus !is SaveStatus.Saving) saveStatus = SaveStatus.Idle
+        openMenu(UiMenu.SAVE)
+    }
+
+    /** Nombres (los mostrados) de los proyectos ya guardados, para avisar de que se sobrescribirá. */
+    suspend fun projectNames(): List<String> = withContext(Dispatchers.IO) {
+        try {
+            backend.listProjects().map { it.substringAfter(Char(31)) }
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
+    /** Guarda el proyecto en un hilo de fondo; [saveStatus] recoge el resultado ("" = nombre automático). */
+    fun saveProject(name: String) {
+        if (saveStatus is SaveStatus.Saving) return
+        saveStatus = SaveStatus.Saving
+        ioScope.launch {
+            val r = try {
+                SaveStatus.Done(backend.saveProject(name.trim()))
+            } catch (e: Throwable) {
+                Log.w(TAG, "saveProject falló: $e")
+                SaveStatus.Failed(e.message ?: "ERROR")
+            }
+            withContext(Dispatchers.Main) {
+                saveStatus = r
+                if (r is SaveStatus.Done) showNotice("GUARDADO: ${r.name}")
+            }
+        }
+    }
+
+    /** Pide confirmar la carga del proyecto en la posición [index] de la lista (nombre [name]). */
+    fun requestLoad(index: Int, name: String) {
+        pendingLoad = PendingLoad(index, name)
+        openMenu(UiMenu.LOAD)
+    }
+
+    fun cancelLoad() {
+        pendingLoad = null
+        closeMenus()
+    }
+
+    /** Confirmado: abre la entrada. Si la lista cambió entre tanto (otro jog en el MK2), no carga nada. */
+    fun confirmLoad() {
+        val p = pendingLoad ?: return
+        pendingLoad = null
+        closeMenus()
+        val b = browse
+        if (b.entries.getOrNull(p.index - b.offset)?.name != p.name) {
+            showNotice("LISTA CAMBIADA: REPITE")
+            return
+        }
+        cmd { browseOpen(p.index) }
+    }
+
+    /** Abre la entrada [index] de la lista: los proyectos piden confirmación; el resto va directo al núcleo. */
+    fun openBrowseEntry(index: Int) {
+        val b = browse
+        val e = b.entries.getOrNull(index - b.offset)
+        if (e != null && e.isProject) requestLoad(index, e.name) else cmd { browseOpen(index) }
+    }
 
     // ---- pads -------------------------------------------------------------------------------
 
@@ -377,6 +482,8 @@ class Mk2Ui(
                 val mode = st.page?.mode
                 if (mode != prevMode) { prevMode = mode; closeMenus() }
                 audio = snap.parsed.audio
+                browse = snap.parsed.browse // mismo contenido: no invalida
+                project = snap.parsed.project
                 loopPos.floatValue = snap.parsed.loopPos
                 if (bank != st.bank) bank = st.bank
                 snap.names?.let { n ->
