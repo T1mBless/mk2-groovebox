@@ -1,0 +1,2314 @@
+// Groovebox: lógica de mk2play (ver include/mk2/app/groovebox.hpp para el modelo de hilos).
+#include "mk2/app/groovebox.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+#include "mk2/app/lcd_c.hpp"
+#include "mk2/app/mk2play_ui.hpp"
+#include "mk2/device.hpp"
+#include "mk2/engine/kit_loader.hpp"
+#include "mk2/engine/sampler.hpp"
+#include "mk2/engine/test_kit.hpp"
+#include "mk2/framebuffer.hpp"
+#include "mk2/protocol.hpp"
+
+namespace mk2::app {
+
+std::int64_t nowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+const char* controlsHelp() {
+    return "Controles (MK2, canal 1):\n"
+           "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
+           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 16 AJUSTES); el LCD muestra el mapa\n"
+           "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
+           "  < >  (NUDGE)    mueven el foco entre los campos de la pagina\n"
+           "  Jog             ajusta el campo con foco; SHIFT + jog = fino; pulsar jog = enter;\n"
+           "                  SHIFT + pulsar jog = valor por defecto; TAP mantenido + jog = BPM +-1\n"
+           "  PLUS / MINUS    +-1 paso en el campo con foco (Loop solo con el transporte parado)\n"
+           "  SAMPLE START/END  pagina PROGRAM con el foco en Start / End\n"
+           "  TUNE (mantenido) + jog o strip  afina el pad seleccionado\n"
+           "  COPY (mantenido) + pad A + pad B  copia el pad A (sample y parametros) al B\n"
+           "  ERASE (mantenido) + pad  parado: borra todos los eventos del pad; en marcha: al pasar el cabezal\n"
+           "  16 LEVELS       los 16 pads tocan el ultimo pad variando VEL / TUNE / FILTER / DECAY;\n"
+           "                  SHIFT + 16 LEVELS recorre el tipo\n"
+           "  LOCATE / << / >>  al inicio / un compas atras / un compas adelante\n"
+           "  Boton del strip recorre TUNE -> VOL -> FOCO -> FILTER -> PITCH (que controla el strip)\n"
+           "  BANK A-E/B-F/C-G/D-H  banco A-D; con SHIFT, E-H\n"
+           "  FULL LEVEL      velocity fija 127\n"
+           "  PLAY / PLAY START / STOP / RECORD / OVERDUB  transporte (como siempre)\n"
+           "  UNDO            deshace (hasta 16 niveles); SHIFT + UNDO = rehace; SHIFT + ERASE = borra la secuencia\n"
+           "  TAP TEMPO       marca el tempo; SHIFT + TAP = click Off -> Rec -> On\n"
+           "  QUANTIZE        activa/desactiva el quantize de grabacion\n"
+           "  NOTE REPEAT     mantenido = repeat; SHIFT + NOTE REPEAT = fijo/libre\n"
+           "  Touch strip     con QUANTIZE o NOTE REPEAT mantenido elige el grid (1/4 .. 1/32T)\n";
+}
+
+const char* modeId(Mode m) {
+    static const char* const n[kModeCount] = {"main",  "sample", "recin",     "browse",   "program", "seq",     "step",
+                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings"};
+    const int i = static_cast<int>(m);
+    return i >= 0 && i < kModeCount ? n[i] : "main";
+}
+const char* modeTitle(Mode m) {
+    static const char* const n[kModeCount] = {"MAIN", "SAMPLE", "REC IN",   "BROWSE",     "PROGRAM",  "SEQ EDIT", "STEP SEQ",
+                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS"};
+    const int i = static_cast<int>(m);
+    return i >= 0 && i < kModeCount ? n[i] : "MAIN";
+}
+bool modeFromId(const std::string& id, Mode& out) {
+    for (int i = 0; i < kModeCount; ++i)
+        if (id == modeId(static_cast<Mode>(i))) {
+            out = static_cast<Mode>(i);
+            return true;
+        }
+    return false;
+}
+const char* stripModeId(StripMode m) {
+    switch (m) {
+        case StripMode::Tune: return "tune";
+        case StripMode::Vol: return "vol";
+        case StripMode::Focus: return "focus";
+        case StripMode::Filter: return "filter";
+        case StripMode::Pitch: return "pitch";
+    }
+    return "tune";
+}
+const char* levels16TypeId(Levels16Type t) {
+    switch (t) {
+        case Levels16Type::Vel: return "vel";
+        case Levels16Type::Tune: return "tune";
+        case Levels16Type::Filter: return "filter";
+        case Levels16Type::Decay: return "decay";
+    }
+    return "vel";
+}
+bool levels16TypeFromId(const std::string& id, Levels16Type& out) {
+    for (int i = 0; i < 4; ++i)
+        if (id == levels16TypeId(static_cast<Levels16Type>(i))) {
+            out = static_cast<Levels16Type>(i);
+            return true;
+        }
+    return false;
+}
+
+namespace {
+
+constexpr std::int64_t kMs = 1000000LL;
+constexpr std::int64_t kSec = 1000000000LL;
+constexpr int kFlashMs = 120;
+constexpr int kMsgMs = 1500;
+
+// --- Colores ---
+Rgb mkRgb(int r, int g, int b) {
+    auto c = [](int v) { return static_cast<std::uint8_t>(std::min(std::max(v, 0), 127)); };
+    return {c(r), c(g), c(b)};
+}
+
+Rgb scaled(Rgb c, float k) {
+    return mkRgb(static_cast<int>(std::lround(c.r * k)), static_cast<int>(std::lround(c.g * k)),
+                 static_cast<int>(std::lround(c.b * k)));
+}
+
+Rgb hueColor(int index, int count) {  // HSV con S=1, V=1 -> 0..127
+    const float h = 6.0f * static_cast<float>(index) / static_cast<float>(count);
+    const int i = static_cast<int>(h);
+    const float f = h - static_cast<float>(i);
+    const float q = 1.0f - f;
+    float r = 0, g = 0, b = 0;
+    switch (i % 6) {
+        case 0: r = 1; g = f; break;
+        case 1: r = q; g = 1; break;
+        case 2: g = 1; b = f; break;
+        case 3: g = q; b = 1; break;
+        case 4: r = f; b = 1; break;
+        default: r = 1; b = q; break;
+    }
+    return mkRgb(static_cast<int>(r * 127), static_cast<int>(g * 127), static_cast<int>(b * 127));
+}
+
+Rgb testKitHue(int i) {
+    if (i <= 3) return mkRgb(127, 40, 0);                                   // kick/snare/clap/rim
+    if (i == 4 || i == 5 || i == 10 || i == 11) return mkRgb(127, 110, 0);  // hats/shaker/crash
+    if (i <= 8) return mkRgb(0, 127, 30);                                   // toms
+    if (i == 9) return mkRgb(0, 110, 127);                                  // cowbell
+    return mkRgb(60, 30, 127);                                              // bajos
+}
+
+bool sameRgb(const Rgb& a, const Rgb& b) { return a.r == b.r && a.g == b.g && a.b == b.b; }
+
+int stripToLed(float semis) {
+    return std::min(std::max(static_cast<int>(std::lround((semis + 12.0f) / 24.0f * 8.0f)), 0), 8);
+}
+
+float stripToSemis(int pos14) {
+    const float x = static_cast<float>(pos14) / static_cast<float>(kStripMax) * 2.0f - 1.0f;
+    const float s = std::min(std::max(x * 12.0f, -12.0f), 12.0f);
+    return std::fabs(s) < 0.3f ? 0.0f : s;
+}
+
+// Corte del strip en modo FILTER: 40 Hz .. 18 kHz, logaritmico (x 0..1).
+double stripToCutoffHz(double x) { return 40.0 * std::pow(450.0, std::min(std::max(x, 0.0), 1.0)); }
+
+std::string cutText(double hz) {
+    char b[24];
+    if (hz >= 1000.0) std::snprintf(b, sizeof b, "%.1fk", hz / 1000.0);
+    else std::snprintf(b, sizeof b, "%ld", std::lround(hz / 10.0) * 10L);
+    return b;
+}
+
+const char* lv16Abbr(Levels16Type t) {
+    switch (t) {
+        case Levels16Type::Vel: return "VEL";
+        case Levels16Type::Tune: return "TUNE";
+        case Levels16Type::Filter: return "FILT";
+        case Levels16Type::Decay: return "DECAY";
+    }
+    return "VEL";
+}
+
+// Posición del strip (0..16383) -> uno de los 8 grids, en el orden de los LEDs.
+Grid stripToGrid(int pos14) {
+    const int z = std::min(std::max(pos14, 0), kStripMax) * kGridCount / (kStripMax + 1);
+    return static_cast<Grid>(std::min(z, kGridCount - 1));
+}
+
+int nextBars(int cur, int dir) {
+    static const int v[4] = {1, 2, 4, 8};
+    int i = 0;
+    for (int k = 0; k < 4; ++k)
+        if (v[k] == cur) i = k;
+    return v[std::min(std::max(i + dir, 0), 3)];
+}
+
+std::string slotLabel(int slot) {
+    char b[8];
+    std::snprintf(b, sizeof b, "%c%02d", 'A' + std::min(std::max(slot / kPadsPerBank, 0), 7), slot % kPadsPerBank + 1);
+    return b;
+}
+
+std::string fmt(const char* f, double v) {
+    char b[48];
+    std::snprintf(b, sizeof b, f, v);
+    return b;
+}
+
+// Campo de una pagina (vive solo mientras se construye la lista; las funciones capturan `this`).
+struct Field {
+    std::string id, label, value;
+    bool editable = true;
+    std::function<void(int, bool)> adjust;  // delta, fino
+    std::function<void()> setDefault;
+    std::function<void()> enter;
+    std::function<void(double)> norm;  // 0..1 (strip en modo FOCO)
+};
+
+struct PadVis {
+    bool flash = false;
+    bool held = false;
+    int vel = 0;
+    std::int64_t hitAt = 0;
+};
+
+struct QItem {
+    Event e;
+    int slot = -1;    // slot golpeado/soltado (pads)
+    int vel = 0;      // velocity efectiva (tras FULL LEVEL)
+    std::string msg;  // mensaje temporal para el LCD (si no está vacío, el evento se ignora)
+};
+
+// Estado de los controles del Engine. Protegido por Impl::ctlMu.
+struct Ctl {
+    bool armed = false;
+    bool userStopped = false;  // el último STOP dejó el transporte parado
+    // Espejo de los niveles de undo/redo para el mensaje "UNDO n/16" (el Engine los publica desde el
+    // hilo de audio; aqui se anticipan las pulsaciones que aun no ha procesado).
+    int undoSeen = -1, redoSeen = -1, undoEff = 0, redoEff = 0;
+    bool tapHeld = false;
+    bool quantHeld = false, quantStripTouched = false, quantOn = false;
+    bool repeatHeld = false, repeatLatch = false;
+    Grid qGrid = Grid::Q16;  // grid de quantize
+    Grid rGrid = Grid::Q16;  // grid de note repeat (el strip del MK2 fija ambos)
+    ClickMode click = ClickMode::RecOnly;
+    int bars = kDefaultLengthBars;
+    double bpm = kDefaultTempo;
+    std::int64_t bpmAt = 0;  // reloj de la última edición de BPM
+    std::array<int, 16> lastPressure{};
+    double swing = 50.0;
+    int volDb = 0;
+    // Paginas y pads
+    Mode mode = Mode::Main, prevMode = Mode::Main;
+    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune)
+    int selectedSlot = 0;
+    StripMode strip = StripMode::Tune;
+    bool levels16 = false;
+    Levels16Type lv16 = Levels16Type::Vel;
+    int levelsSlot = 0;
+    // Strip: PITCH relativo al primer contacto y mensaje de corte
+    bool stripTouch = false, pitchRefValid = false;
+    double pitchRef = 0.0;
+    int bendSlot = -1;
+    double lastBend = 0.0;
+    std::string lastCutMsg;
+    int palette = 0;
+    bool modeHeld = false, modeUsed = false, copyHeld = false, tuneHeld = false, eraseHeld = false;
+    int copyA = -1;
+    int lastTuneMsg = 1000;
+    std::array<bool, kSlots> muted{};
+};
+
+// Estado del hilo de UI. Protegido por Impl::uiMu.
+struct UiRt {
+    std::array<PadVis, 16> vis{};
+    std::array<Rgb, 16> lastPads{};
+    bool padsForce = true;
+    std::int64_t lastPadSend = 0;
+    std::array<int, 128> ledShown{};  // solo se envia lo que cambia (allLedsOff los dejo a 0)
+    std::array<std::uint8_t, kStripLedCount> stripShown{};
+    bool stripShownValid = false;
+    std::array<std::uint8_t, kGridCount> gridShown{};
+    std::array<std::uint32_t, 16> lastTrig{};
+    int shownBank = -1;
+    int lastVel = 0;
+    std::string tempMsg;
+    std::int64_t msgUntil = 0;
+    lcdc::Model drawn;
+    bool haveDrawn = false;
+    int waveSlot = -1;
+    std::shared_ptr<const Sample> wavePtr;
+    std::vector<std::uint8_t> wave;
+    int selTrigSlot = -1;
+    std::uint32_t selTrig = 0;
+    std::int64_t selHitAt = 0;
+    float meterL = 0, meterR = 0;
+    std::uint64_t lastClipped = 0;
+    std::int64_t clipUntil = 0;
+    std::int64_t lastLoop = 0, lastGc = 0, lastDraw = 0, splashEnd = 0;
+    bool helpShown = false;
+    bool skippedWarned = false;
+};
+
+// Copia de la pagina y del estado de pads para el hilo de UI (se toma con ctlMu).
+struct PageSnap {
+    PageView view;
+    int selectedSlot = 0, levelsSlot = 0, palette = 0;
+    StripMode strip = StripMode::Tune;
+    bool levels16 = false, tuneHeld = false, copyHeld = false;
+    Levels16Type lv16 = Levels16Type::Vel;
+    std::array<bool, kSlots> muted{}, noteOn{};
+    PadParams selParams;
+};
+
+// Parte del estado publicable que solo conoce el hilo de UI.
+struct UiCache {
+    int lastPad = -1;
+    int lastBank = 0;
+    int lastVel = 0;
+    std::string name;
+    float meterL = 0, meterR = 0;
+    bool clip = false;
+    std::string message;
+};
+
+}  // namespace
+
+struct Groovebox::Impl {
+    explicit Impl(GrooveboxOptions o) : opt(std::move(o)) {
+        for (auto& a : padSlot) a = -1;
+        resetCtl();
+        applyEngineDefaults();
+    }
+
+    ~Impl() {
+        silence();
+        detach(false);
+        engine.sampler().collectGarbage();
+    }
+
+    // ---- Utilidades ----
+    std::int64_t clock() const { return opt.clock ? opt.clock() : nowNs(); }
+    void log(const std::string& m) const {
+        if (opt.log) opt.log(m);
+    }
+    void warn(const std::string& m) const {
+        if (opt.warn) opt.warn(m);
+    }
+
+    void resetCtl() {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        ctl = Ctl{};
+        ctl.bpm = opt.bpm > 0.0 ? opt.bpm : kDefaultTempo;
+        ctl.lastPressure.fill(-1);
+    }
+
+    void applyEngineDefaults() {
+        if (opt.bpm > 0.0) engine.setTempo(opt.bpm);
+        engine.setMetronome(ClickMode::RecOnly, true);  // como la MPC: click al grabar y en la cuenta previa
+    }
+
+    // ---- Audio ----
+    void prepareAudio(int sampleRate, int maxBlockFrames, double latencyMs) {
+        engine.prepare(sampleRate, maxBlockFrames);
+        rate = sampleRate > 0 ? sampleRate : 48000;
+        bufFrames = maxBlockFrames;
+        latency = latencyMs;
+        engine.setLatencyCompensationMs(latencyMs);
+        resetCtl();
+        applyEngineDefaults();
+        engine.sampler().setMasterGainDb(0.0f);
+    }
+
+    void render(float* out, int frames) {
+        const auto t0 = std::chrono::steady_clock::now();
+        engine.process(out, frames, clock());
+        const auto t1 = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(t1 - t0).count();
+        const int r = rate.load(std::memory_order_relaxed);
+        const double dur = static_cast<double>(frames) / static_cast<double>(r > 0 ? r : 48000);
+        const float l = static_cast<float>(sec / dur);
+        const float prev = load.load(std::memory_order_relaxed);
+        load.store(prev * 0.9f + l * 0.1f, std::memory_order_relaxed);
+    }
+
+    // ---- Kit ----
+    void storeSample(int slot, std::shared_ptr<const Sample> smp, const std::string& name, Rgb hue) {
+        std::lock_guard<std::mutex> lk(smpMu);
+        samples[static_cast<size_t>(slot)] = std::move(smp);
+        names[static_cast<size_t>(slot)] = name;
+        hues[static_cast<size_t>(slot)] = hue;
+    }
+    Rgb hueAt(int slot) const {
+        std::lock_guard<std::mutex> lk(smpMu);
+        return hues[static_cast<size_t>(slot)];
+    }
+    std::string nameAt(int slot) const {
+        if (slot < 0 || slot >= kSlots) return {};
+        std::lock_guard<std::mutex> lk(smpMu);
+        return names[static_cast<size_t>(slot)];
+    }
+    bool peaks(int slot, int buckets, std::vector<float>& out) const {
+        out.clear();
+        const auto s = sampleAt(slot);
+        if (!s || buckets <= 0) return false;
+        const size_t frames = s->frames();
+        if (frames == 0) return false;
+        buckets = std::min(buckets, 8192);
+        const size_t nb = static_cast<size_t>(buckets);
+        const size_t ch = static_cast<size_t>(s->channels);
+        const float* d = s->data.data();
+        out.assign(nb, 0.0f);
+        for (size_t b = 0; b < nb; ++b) {
+            const size_t a = b * frames / nb;
+            const size_t e = std::min(frames, std::max(a + 1, (b + 1) * frames / nb));
+            float pk = 0.0f;
+            if (ch >= 2) {
+                for (size_t f = a; f < e; ++f) pk = std::max(pk, std::fabs(0.5f * (d[f * ch] + d[f * ch + 1])));
+            } else {
+                for (size_t f = a; f < e; ++f) pk = std::max(pk, std::fabs(d[f]));
+            }
+            out[b] = std::min(pk, 1.0f);
+        }
+        return true;
+    }
+
+    std::shared_ptr<const Sample> sampleAt(int slot) const {
+        if (slot < 0 || slot >= kSlots) return nullptr;
+        std::lock_guard<std::mutex> lk(smpMu);
+        return samples[static_cast<size_t>(slot)];
+    }
+
+    // Ultimo golpe (MIDI o anfitrion) para status(). Se llama con ctlMu tomado.
+    void noteHit(int slot, int vel) {
+        std::string nm;
+        {
+            std::lock_guard<std::mutex> lk(smpMu);
+            nm = names[static_cast<size_t>(slot)];
+        }
+        std::lock_guard<std::mutex> sl(statusMu);
+        cache.lastPad = slot % kPadsPerBank;
+        cache.lastBank = slot / kPadsPerBank;
+        cache.lastVel = vel;
+        cache.name = std::move(nm);
+    }
+
+    // Golpe y modificadores de un pad en 16 LEVELS (k = pad 0..15 del banco; hitVel = velocity del golpe).
+    struct LevelHit {
+        int vel = 100;
+        HitMods mods;
+    };
+    LevelHit levelsHit(int k, int hitVel) const {
+        LevelHit h;
+        h.vel = std::min(std::max(hitVel, 1), 127);
+        switch (ctl.lv16) {
+            case Levels16Type::Vel: h.vel = (k + 1) * 8 - 1; break;
+            case Levels16Type::Tune: h.mods.tune = static_cast<std::int8_t>(k); break;  // pad 1 = tono original
+            case Levels16Type::Filter:  // 80 Hz .. ~14,5 kHz en pasos de media octava
+                h.mods.cutoff = cutoffToByte(static_cast<float>(80.0 * std::pow(2.0, k * 0.5)));
+                break;
+            case Levels16Type::Decay:
+                h.mods.length = static_cast<std::uint8_t>(std::min(255L, std::max(1L, std::lround((k + 1) * 255.0 / 16.0))));
+                break;
+        }
+        return h;
+    }
+
+    // Golpe desde la UI anfitriona (ctlMu tomado): `padIdx` es el pad 0..15 que destella.
+    void hostHit(int target, int padIdx, int v, const HitMods& mods) {
+        engine.padDown(target, static_cast<std::uint8_t>(v), mods, clock());
+        noteHit(target, v);
+        QItem it;
+        it.e.kind = EventKind::Pad;
+        it.e.pad = padIdx;
+        it.e.pressed = true;
+        it.slot = target;
+        it.vel = v;
+        enqueue(std::move(it));
+    }
+
+    // Golpe desde la UI anfitriona: mismo camino que un pad del MK2 (slot absoluto 0..127).
+    // Con 16 LEVELS activo, el pad k del banco toca el slot de 16 LEVELS con el tipo activo
+    // (VEL: velocity (k+1)*8-1; TUNE/FILTER/DECAY: modificadores del golpe con la velocity recibida).
+    void hostPadDown(int slot, int vel) {
+        if (slot < 0 || slot >= kSlots) return;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        int v = fullLevel.load() ? 127 : std::min(std::max(vel, 1), 127);
+        int target = slot;
+        HitMods mods;
+        if (ctl.levels16) {
+            target = ctl.levelsSlot;
+            const LevelHit h = levelsHit(slot % kPadsPerBank, fullLevel.load() ? 127 : (vel > 0 ? vel : 100));
+            v = h.vel;
+            mods = h.mods;
+        } else {
+            ctl.selectedSlot = slot;
+        }
+        hostHit(target, slot % kPadsPerBank, v, mods);
+    }
+    void hostPadDownMod(int slot, int vel, int tune, int cutoff, int length) {
+        if (slot < 0 || slot >= kSlots) return;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        int v = std::min(std::max(vel, 1), 127);
+        if (fullLevel.load() && !ctl.levels16) v = 127;
+        HitMods mods;
+        mods.tune = static_cast<std::int8_t>(std::min(std::max(tune, -24), 24));
+        mods.cutoff = static_cast<std::uint8_t>(std::min(std::max(cutoff, 0), 255));
+        mods.length = static_cast<std::uint8_t>(std::min(std::max(length, 0), 255));
+        if (!ctl.levels16) ctl.selectedSlot = slot;
+        hostHit(slot, slot % kPadsPerBank, v, mods);
+    }
+    void hostPadUp(int slot) {
+        if (slot < 0 || slot >= kSlots) return;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        const int target = ctl.levels16 ? ctl.levelsSlot : slot;
+        engine.padUp(target, clock());
+        QItem it;
+        it.e.kind = EventKind::Pad;
+        it.e.pad = slot % kPadsPerBank;
+        it.e.pressed = false;
+        it.slot = target;
+        enqueue(std::move(it));
+    }
+
+    void installTestKit(int base) {
+        Sampler& sampler = engine.sampler();
+        const auto kit = makeTestKit(rate.load());
+        for (int i = 0; i < 16; ++i) {
+            const int slot = base + i;
+            PadParams p;
+            if (i == 4 || i == 5) p.chokeGroup = 1;
+            if (i >= 12) {
+                p.poly = false;
+                p.mode = PadParams::NoteOn;
+                p.releaseMs = 80.0f;
+            }
+            if (!sampler.setSample(slot, kit[static_cast<size_t>(i)]))
+                warn("setSample(" + std::to_string(slot) + ") descartado");
+            else
+                storeSample(slot, kit[static_cast<size_t>(i)], kit[static_cast<size_t>(i)]->name, testKitHue(i));
+            sampler.setPadParams(slot, p);
+            std::lock_guard<std::mutex> lk(ctlMu);
+            padParams[static_cast<size_t>(slot)] = p;
+        }
+    }
+
+    void loadTestKit(int bk) {
+        if (bk < 0 || bk >= kBanks) return;
+        installTestKit(bk * kPadsPerBank);
+        engine.sampler().collectGarbage();
+    }
+
+    bool loadKitFolder(const std::string& dir, int bk, std::vector<std::string>& errors, int* loaded) {
+        errors.clear();
+        if (loaded) *loaded = 0;
+        if (bk < 0 || bk >= kBanks) {
+            errors.push_back("banco invalido");
+            return false;
+        }
+        std::string err;
+        KitLoadResult kit = ::mk2::loadKitFolder(dir, err);
+        if (!err.empty()) {
+            errors.push_back(err);
+            return false;
+        }
+        errors = kit.errors;
+        Sampler& sampler = engine.sampler();
+        int n = 0;
+        for (int i = 0; i < 16; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            if (!kit.samples[idx]) continue;
+            ++n;
+            const int slot = bk * kPadsPerBank + i;
+            const std::string nm = kit.names[idx].empty() ? kit.samples[idx]->name : kit.names[idx];
+            if (!sampler.setSample(slot, kit.samples[idx]))
+                warn("setSample(" + std::to_string(slot) + ") descartado");
+            else
+                storeSample(slot, kit.samples[idx], nm, hueColor(i, 16));
+            sampler.setPadParams(slot, PadParams());
+            std::lock_guard<std::mutex> lk(ctlMu);
+            padParams[static_cast<size_t>(slot)] = PadParams();
+        }
+        sampler.collectGarbage();
+        if (loaded) *loaded = n;
+        return true;
+    }
+
+    // ---- Cola hacia el hilo de UI ----
+    void enqueue(QItem&& q) {
+        std::lock_guard<std::mutex> lk(qMu);
+        if (queue.size() >= 4096) queue.pop_front();
+        queue.push_back(std::move(q));
+        qCv.notify_one();
+    }
+    void say(const std::string& m) {
+        {  // sin controlador no hay hilo de UI: el mensaje se publica directamente
+            std::lock_guard<std::mutex> sl(statusMu);
+            hostMsg = m;
+            hostMsgUntil = clock() + kMsgMs * kMs;
+        }
+        QItem q;
+        q.msg = m;
+        enqueue(std::move(q));
+    }
+
+    // ---- Controles (requieren ctlMu) ----
+    void applyRepeat() { engine.setNoteRepeat(ctl.repeatHeld || ctl.repeatLatch, ctl.rGrid); }
+
+    bool isRunning() const { return engine.snapshotStatus().transport != Transport::Stopped; }
+
+    void doPlay() {
+        ctl.userStopped = false;
+        engine.play();
+    }
+    void doStop() {
+        const bool running = engine.snapshotStatus().transport != Transport::Stopped;
+        if (!running || ctl.userStopped) {
+            engine.stopAndRewind();
+            say("REWIND");
+        } else {
+            engine.stop();
+        }
+        ctl.userStopped = true;
+    }
+    void doRecord() {
+        ctl.armed = !ctl.armed;
+        engine.setRecordArmed(ctl.armed);
+        say(ctl.armed ? "REC ARMED" : "REC OFF");
+    }
+    double currentBpm(std::int64_t t) const {
+        return (t - ctl.bpmAt < 400 * kMs) ? ctl.bpm : engine.snapshotStatus().tempo;
+    }
+    void doSetBpm(double bpm, std::int64_t t, bool announce = true) {
+        bpm = std::min(std::max(std::round(bpm * 10.0) / 10.0, kMinTempo), kMaxTempo);
+        ctl.bpm = bpm;
+        ctl.bpmAt = t;
+        engine.setTempo(bpm);
+        if (announce) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "TEMPO %.1f", bpm);
+            say(b);
+        }
+    }
+
+    // ---- Undo / redo (ctlMu) ----
+    void syncUndoMirror() {
+        const EngineStatus st = engine.snapshotStatus();
+        if (st.undoDepth != ctl.undoSeen || st.redoDepth != ctl.redoSeen) {  // el audio ya proceso algo
+            ctl.undoSeen = st.undoDepth;
+            ctl.redoSeen = st.redoDepth;
+            ctl.undoEff = st.undoDepth;
+            ctl.redoEff = st.redoDepth;
+        }
+    }
+    void doUndo() {
+        syncUndoMirror();
+        engine.undo();  // sin niveles el Engine no hace nada
+        if (ctl.undoEff > 0) {
+            --ctl.undoEff;
+            ctl.redoEff = std::min(ctl.redoEff + 1, kUndoLevels);
+        }
+        say("UNDO " + std::to_string(ctl.undoEff) + "/" + std::to_string(kUndoLevels));
+    }
+    void doRedo() {
+        syncUndoMirror();
+        engine.redo();
+        if (ctl.redoEff > 0) {
+            --ctl.redoEff;
+            ctl.undoEff = std::min(ctl.undoEff + 1, kUndoLevels);
+        }
+        say("REDO");
+    }
+    void doClear() {
+        engine.clearSequence();
+        say("CLEAR");
+    }
+
+    // ---- 16 LEVELS (ctlMu) ----
+    void toggleLevels16() {
+        ctl.levels16 = !ctl.levels16;
+        if (ctl.levels16) ctl.levelsSlot = ctl.selectedSlot;
+        say(ctl.levels16 ? "16 LEVELS " + slotLabel(ctl.levelsSlot) : std::string("16 LEVELS OFF"));
+    }
+    void setLevels16Type(Levels16Type t) {
+        ctl.lv16 = t;
+        say(std::string("16L: ") + (t == Levels16Type::Filter ? "FILTER" : lv16Abbr(t)));
+    }
+
+    // ---- Pitch bend del strip (ctlMu) ----
+    void releaseBend() {
+        if (ctl.bendSlot >= 0) engine.setSlotPitchBend(ctl.bendSlot, 0.0f);
+        ctl.bendSlot = -1;
+        ctl.lastBend = 0.0;
+        ctl.pitchRefValid = false;
+    }
+
+    // ---- Paginas y campos (ctlMu) ----
+    void setModeLocked(Mode m) {
+        if (m == ctl.mode) return;
+        ctl.prevMode = ctl.mode;
+        ctl.mode = m;
+        ctl.copyA = -1;
+    }
+    void setVolDb(int v) {
+        ctl.volDb = std::min(std::max(v, -40), 6);
+        engine.sampler().setMasterGainDb(static_cast<float>(ctl.volDb));
+    }
+    void setSwingValue(double v) {
+        ctl.swing = std::min(std::max(v, 50.0), 75.0);
+        engine.setSwing(static_cast<float>(ctl.swing));
+    }
+    int tcIndex() const { return ctl.quantOn ? 1 + static_cast<int>(ctl.qGrid) : 0; }
+    void setTcIndex(int i) {
+        i = std::min(std::max(i, 0), kGridCount);
+        if (i == 0) {
+            ctl.quantOn = false;
+        } else {
+            ctl.quantOn = true;
+            ctl.qGrid = static_cast<Grid>(i - 1);
+        }
+        engine.setQuantize(ctl.quantOn, ctl.qGrid);
+    }
+    static int clickIdx(ClickMode m) { return m == ClickMode::Off ? 0 : m == ClickMode::RecOnly ? 1 : 2; }
+    void setClickIdx(int i) {
+        i = std::min(std::max(i, 0), 2);
+        ctl.click = i == 0 ? ClickMode::Off : i == 1 ? ClickMode::RecOnly : ClickMode::Always;
+        engine.setMetronome(ctl.click, true);
+    }
+    void setLoopBars(int bars) {
+        if (bars == ctl.bars) return;
+        if (isRunning()) {
+            say("STOP FIRST");
+            return;
+        }
+        ctl.bars = bars;
+        engine.setLengthBars(bars);
+        say("LEN " + std::to_string(bars) + (bars == 1 ? " BAR" : " BARS"));
+    }
+    void selectSlotLocked(int slot) {
+        if (slot >= 0 && slot < kSlots) ctl.selectedSlot = slot;
+    }
+    void selectPadDelta(int d) {
+        const int base = bank.load() * kPadsPerBank;
+        const int p = std::min(std::max(ctl.selectedSlot % kPadsPerBank + d, 0), kPadsPerBank - 1);
+        ctl.selectedSlot = base + p;
+    }
+    template <class F>
+    void editPad(int slot, F f) {
+        PadParams& p = padParams[static_cast<size_t>(slot)];
+        f(p);
+        engine.sampler().setPadParams(slot, p);
+    }
+
+    static Field mk(const char* id, const char* label, std::string value, bool editable = true) {
+        Field f;
+        f.id = id;
+        f.label = label;
+        f.value = std::move(value);
+        f.editable = editable;
+        return f;
+    }
+
+    void mainFields(std::vector<Field>& f) {
+        const std::int64_t t = clock();
+        {
+            Field x = mk("tempo", "Tempo", fmt("%05.1f", currentBpm(t)));
+            x.adjust = [this](int d, bool fine) {
+                const std::int64_t n = clock();
+                doSetBpm(currentBpm(n) + d * (fine ? 0.1 : 1.0), n, false);
+            };
+            x.setDefault = [this] { doSetBpm(kDefaultTempo, clock(), false); };
+            x.norm = [this](double v) { doSetBpm(50.0 + v * 150.0, clock(), false); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("loop", "Loop", std::to_string(ctl.bars));
+            x.adjust = [this](int d, bool) { setLoopBars(nextBars(ctl.bars, d)); };
+            x.setDefault = [this] { setLoopBars(kDefaultLengthBars); };
+            x.norm = [this](double v) {
+                static const int b[4] = {1, 2, 4, 8};
+                setLoopBars(b[std::min(3, static_cast<int>(v * 4))]);
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("tc", "Tc", ctl.quantOn ? std::string(mk2playui::gridName(ctl.qGrid)) : std::string("OFF"));
+            x.adjust = [this](int d, bool) { setTcIndex(tcIndex() + d); };
+            x.setDefault = [this] { setTcIndex(0); };
+            x.norm = [this](double v) { setTcIndex(std::min(kGridCount, static_cast<int>(v * (kGridCount + 1)))); };
+            f.push_back(std::move(x));
+        }
+        {
+            const bool whole = std::fabs(ctl.swing - std::round(ctl.swing)) < 0.01;
+            Field x = mk("swing", "Swing", fmt(whole ? "%.0f" : "%.1f", ctl.swing));
+            x.adjust = [this](int d, bool fine) { setSwingValue(ctl.swing + d * (fine ? 0.5 : 1.0)); };
+            x.setDefault = [this] { setSwingValue(50.0); };
+            x.norm = [this](double v) { setSwingValue(std::round(50.0 + v * 25.0)); };
+            f.push_back(std::move(x));
+        }
+        {
+            static const char* const n[3] = {"OFF", "REC", "ON"};
+            Field x = mk("click", "Click", n[clickIdx(ctl.click)]);
+            x.adjust = [this](int d, bool) { setClickIdx(clickIdx(ctl.click) + d); };
+            x.setDefault = [this] { setClickIdx(1); };
+            x.norm = [this](double v) { setClickIdx(std::min(2, static_cast<int>(v * 3))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("vol", "Vol", fmt("%+.1fdB", ctl.volDb));
+            x.adjust = [this](int d, bool) { setVolDb(ctl.volDb + d); };
+            x.setDefault = [this] { setVolDb(0); };
+            x.norm = [this](double v) { setVolDb(static_cast<int>(std::lround(-40.0 + v * 46.0))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("pad", "Pad", slotLabel(ctl.selectedSlot));
+            x.adjust = [this](int d, bool) { selectPadDelta(d); };
+            x.norm = [this](double v) {
+                ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16));
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("l16", "16L", lv16Abbr(ctl.lv16));
+            x.adjust = [this](int d, bool) {
+                const int i = std::min(std::max(static_cast<int>(ctl.lv16) + d, 0), 3);
+                ctl.lv16 = static_cast<Levels16Type>(i);
+            };
+            x.setDefault = [this] { ctl.lv16 = Levels16Type::Vel; };
+            x.norm = [this](double v) { ctl.lv16 = static_cast<Levels16Type>(std::min(3, static_cast<int>(v * 4))); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    void programFields(std::vector<Field>& f) {
+        const int s = ctl.selectedSlot;
+        const PadParams p = padParams[static_cast<size_t>(s)];
+        const auto smp = sampleAt(s);
+        const std::int64_t frames = smp ? static_cast<std::int64_t>(smp->frames()) : 0;
+        const int sr = smp && smp->sampleRate > 0 ? smp->sampleRate : 1;
+        {
+            Field x = mk("pad", "Pad", slotLabel(s));
+            x.adjust = [this](int d, bool) { selectPadDelta(d); };
+            x.norm = [this](double v) {
+                ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16));
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            std::string nm = nameAt(s);
+            f.push_back(mk("sample", "Sample", nm.empty() ? std::string("-") : nm, false));
+        }
+        f.push_back(mk("len", "Len", fmt("%.3f", static_cast<double>(frames) / sr), false));
+        {
+            Field x = mk("tune", "Tune", fmt("%+05.1f", p.tuneSemis));
+            x.adjust = [this, s](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    q.tuneSemis = static_cast<float>(
+                        std::min(24.0, std::max(-24.0, std::round((q.tuneSemis + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0)));
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.tuneSemis = 0.0f; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.tuneSemis = static_cast<float>(std::round((-24.0 + v * 48.0) * 10.0) / 10.0); });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("vol", "Vol", fmt("%+.1fdB", p.gainDb));
+            x.adjust = [this, s](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    q.gainDb = static_cast<float>(
+                        std::min(12.0, std::max(-60.0, std::round((q.gainDb + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0)));
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.gainDb = 0.0f; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.gainDb = static_cast<float>(std::round(-60.0 + v * 72.0)); });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            const int u = static_cast<int>(std::lround(p.pan * 50.0));
+            Field x = mk("pan", "Pan", u == 0 ? std::string("C") : (u < 0 ? "L" : "R") + std::to_string(std::abs(u)));
+            x.adjust = [this, s](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    const int cu = static_cast<int>(std::lround(q.pan * 50.0));
+                    q.pan = static_cast<float>(std::min(50, std::max(-50, cu + d * (fine ? 1 : 2)))) / 50.0f;
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.pan = 0.0f; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.pan = static_cast<float>(std::round(-50.0 + v * 100.0)) / 50.0f; });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("mode", "Mode", p.mode == PadParams::NoteOn ? "NOTEON" : "ONESHOT");
+            x.adjust = [this, s](int d, bool) {
+                editPad(s, [&](PadParams& q) { q.mode = d > 0 ? PadParams::NoteOn : PadParams::OneShot; });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.mode = PadParams::OneShot; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.mode = v >= 0.5 ? PadParams::NoteOn : PadParams::OneShot; });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("poly", "Poly", p.poly ? "POLY" : "MONO");
+            x.adjust = [this, s](int d, bool) { editPad(s, [&](PadParams& q) { q.poly = d < 0; }); };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.poly = true; }); };
+            x.norm = [this, s](double v) { editPad(s, [&](PadParams& q) { q.poly = v < 0.5; }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("choke", "Choke", p.chokeGroup == 0 ? std::string("OFF") : std::to_string(p.chokeGroup));
+            x.adjust = [this, s](int d, bool) {
+                editPad(s, [&](PadParams& q) { q.chokeGroup = std::min(8, std::max(0, q.chokeGroup + d)); });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.chokeGroup = 0; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.chokeGroup = std::min(8, static_cast<int>(v * 9)); });
+            };
+            f.push_back(std::move(x));
+        }
+        // Envolvente: atk, dec, rel (ms) y sus (%).
+        struct EnvDef {
+            const char* id;
+            const char* label;
+            float PadParams::*m;
+            double maxv, step, def;
+        };
+        static const EnvDef kEnv[3] = {{"atk", "Atk", &PadParams::attackMs, 2000.0, 10.0, 0.0},
+                                  {"dec", "Dec", &PadParams::decayMs, 2000.0, 10.0, 0.0},
+                                  {"rel", "Rel", &PadParams::releaseMs, 5000.0, 10.0, 30.0}};
+        auto msField = [&](const EnvDef& ms) {
+            Field x = mk(ms.id, ms.label, fmt("%.0fms", p.*ms.m));
+            const EnvDef* m = &ms;
+            x.adjust = [this, s, m](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    q.*(m->m) = static_cast<float>(
+                        std::min(m->maxv, std::max(0.0, std::round(q.*(m->m) + d * (fine ? 1.0 : m->step)))));
+                });
+            };
+            x.setDefault = [this, s, m] { editPad(s, [&](PadParams& q) { q.*(m->m) = static_cast<float>(m->def); }); };
+            x.norm = [this, s, m](double v) {
+                editPad(s, [&](PadParams& q) { q.*(m->m) = static_cast<float>(std::round(v * m->maxv)); });
+            };
+            return x;
+        };
+        f.push_back(msField(kEnv[0]));
+        f.push_back(msField(kEnv[1]));
+        auto pctField = [&](const char* id, const char* label, float PadParams::*mem, double def) {
+            Field x = mk(id, label, fmt("%.0f%%", p.*mem * 100.0f));
+            x.adjust = [this, s, mem](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    const double pc = std::round(q.*mem * 100.0) + d * (fine ? 1 : 5);
+                    q.*mem = static_cast<float>(std::min(100.0, std::max(0.0, pc)) / 100.0);
+                });
+            };
+            x.setDefault = [this, s, mem, def] { editPad(s, [&](PadParams& q) { q.*mem = static_cast<float>(def); }); };
+            x.norm = [this, s, mem](double v) {
+                editPad(s, [&](PadParams& q) { q.*mem = static_cast<float>(std::round(v * 100.0) / 100.0); });
+            };
+            return x;
+        };
+        f.push_back(pctField("sus", "Sus", &PadParams::sustain, 1.0));
+        f.push_back(msField(kEnv[2]));
+        {
+            const std::int64_t en = p.sampleEnd > 0 ? std::min<std::int64_t>(p.sampleEnd, frames) : frames;
+            Field x = mk("start", "Start", smp ? fmt("%.3f", static_cast<double>(p.sampleStart) / sr) : std::string("-"));
+            x.adjust = [this, s, frames, sr](int d, bool fine) {
+                if (frames <= 0) return;
+                const std::int64_t step = std::max<std::int64_t>(1, fine ? sr / 1000 : sr / 100);
+                editPad(s, [&](PadParams& q) {
+                    const std::int64_t e = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, frames) : frames;
+                    const std::int64_t v = std::min(std::max<std::int64_t>(static_cast<std::int64_t>(q.sampleStart) + d * step, 0),
+                                                    std::max<std::int64_t>(0, e - 1));
+                    q.sampleStart = static_cast<std::uint32_t>(v);
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.sampleStart = 0; }); };
+            x.norm = [this, s, frames](double v) {
+                if (frames <= 0) return;
+                editPad(s, [&](PadParams& q) {
+                    const std::int64_t e = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, frames) : frames;
+                    q.sampleStart = static_cast<std::uint32_t>(static_cast<double>(std::max<std::int64_t>(0, e - 1)) * v);
+                });
+            };
+            f.push_back(std::move(x));
+            Field y = mk("end", "End", smp ? fmt("%.3f", static_cast<double>(en) / sr) : std::string("-"));
+            y.adjust = [this, s, frames, sr](int d, bool fine) {
+                if (frames <= 0) return;
+                const std::int64_t step = std::max<std::int64_t>(1, fine ? sr / 1000 : sr / 100);
+                editPad(s, [&](PadParams& q) {
+                    const std::int64_t e = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, frames) : frames;
+                    const std::int64_t v = std::min(std::max<std::int64_t>(e + d * step, static_cast<std::int64_t>(q.sampleStart) + 1), frames);
+                    q.sampleEnd = v >= frames ? 0u : static_cast<std::uint32_t>(v);
+                });
+            };
+            y.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.sampleEnd = 0; }); };
+            y.norm = [this, s, frames](double v) {
+                if (frames <= 0) return;
+                editPad(s, [&](PadParams& q) {
+                    const std::int64_t lo = static_cast<std::int64_t>(q.sampleStart) + 1;
+                    const std::int64_t e = lo + static_cast<std::int64_t>(static_cast<double>(frames - lo) * v);
+                    q.sampleEnd = e >= frames ? 0u : static_cast<std::uint32_t>(e);
+                });
+            };
+            f.push_back(std::move(y));
+        }
+        f.push_back(pctField("velsens", "VelSens", &PadParams::velSens, 1.0));
+        // Filtro por pad
+        {
+            static const char* const n[4] = {"OFF", "LP", "HP", "BP"};
+            Field x = mk("ftype", "FType", n[std::min(3, static_cast<int>(p.filterType))]);
+            x.adjust = [this, s](int d, bool) {
+                editPad(s, [&](PadParams& q) {
+                    q.filterType = static_cast<FilterType>(std::min(3, std::max(0, static_cast<int>(q.filterType) + d)));
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.filterType = FilterType::Off; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.filterType = static_cast<FilterType>(std::min(3, static_cast<int>(v * 4))); });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("cutoff", "Cutoff",
+                         p.cutoffHz >= 1000.0f ? fmt("%.1fkHz", p.cutoffHz / 1000.0) : fmt("%.0fHz", p.cutoffHz));
+            x.adjust = [this, s](int d, bool fine) {  // un clic = un tercio de octava (fino: un doceavo)
+                editPad(s, [&](PadParams& q) {
+                    const double hz = static_cast<double>(q.cutoffHz) * std::pow(2.0, d * (fine ? 1.0 : 4.0) / 12.0);
+                    q.cutoffHz = static_cast<float>(std::min(20000.0, std::max(20.0, hz)));
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.cutoffHz = 20000.0f; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.cutoffHz = static_cast<float>(20.0 * std::pow(1000.0, std::min(std::max(v, 0.0), 1.0))); });
+            };
+            f.push_back(std::move(x));
+        }
+        f.push_back(pctField("reso", "Reso", &PadParams::reso, 0.0));
+        {
+            Field x = mk("fenv", "FEnv", fmt("%+.1foct", p.filterEnvAmt));
+            x.adjust = [this, s](int d, bool fine) {
+                editPad(s, [&](PadParams& q) {
+                    q.filterEnvAmt = static_cast<float>(
+                        std::min(4.0, std::max(-4.0, std::round((q.filterEnvAmt + d * (fine ? 0.1 : 0.5)) * 10.0) / 10.0)));
+                });
+            };
+            x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.filterEnvAmt = 0.0f; }); };
+            x.norm = [this, s](double v) {
+                editPad(s, [&](PadParams& q) { q.filterEnvAmt = static_cast<float>(std::round((-4.0 + v * 8.0) * 10.0) / 10.0); });
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            static const EnvDef kFdec = {"fdecay", "FDec", &PadParams::filterEnvDecayMs, 5000.0, 10.0, 200.0};
+            f.push_back(msField(kFdec));
+        }
+    }
+
+    std::vector<Field> buildFields(Mode m) {
+        std::vector<Field> f;
+        if (m == Mode::Main) mainFields(f);
+        else if (m == Mode::Program) programFields(f);
+        return f;
+    }
+
+    int fieldIndex(Mode m, const char* id) {
+        const auto f = buildFields(m);
+        for (size_t i = 0; i < f.size(); ++i)
+            if (f[i].id == id) return static_cast<int>(i);
+        return 0;
+    }
+
+    PageView view() {
+        PageView v;
+        v.mode = ctl.mode;
+        v.title = modeTitle(ctl.mode);
+        v.modeMenu = ctl.modeHeld;
+        const auto f = buildFields(ctl.mode);
+        v.focus = f.empty() ? 0 : std::min(std::max(ctl.focus[static_cast<size_t>(ctl.mode)], 0), static_cast<int>(f.size()) - 1);
+        for (const Field& x : f) v.fields.push_back({x.id, x.label, x.value, x.editable});
+        return v;
+    }
+
+    bool focusIndex(int index, std::vector<Field>& f) {
+        f = buildFields(ctl.mode);
+        if (index < 0 || index >= static_cast<int>(f.size()) || !f[static_cast<size_t>(index)].editable) return false;
+        ctl.focus[static_cast<size_t>(ctl.mode)] = index;
+        return true;
+    }
+    void adjustAt(int index, int delta, bool fine) {
+        std::vector<Field> f;
+        if (focusIndex(index, f) && f[static_cast<size_t>(index)].adjust) f[static_cast<size_t>(index)].adjust(delta, fine);
+    }
+    void adjustFocus(int delta, bool fine) { adjustAt(ctl.focus[static_cast<size_t>(ctl.mode)], delta, fine); }
+    void defaultAt(int index) {
+        std::vector<Field> f;
+        if (focusIndex(index, f) && f[static_cast<size_t>(index)].setDefault) f[static_cast<size_t>(index)].setDefault();
+    }
+    void enterFocus() {
+        std::vector<Field> f;
+        const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
+        if (focusIndex(i, f) && f[static_cast<size_t>(i)].enter) f[static_cast<size_t>(i)].enter();
+    }
+    void moveFocus(int dir) {
+        const auto f = buildFields(ctl.mode);
+        const int n = static_cast<int>(f.size());
+        if (n == 0) return;
+        const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
+        for (int k = 1; k <= n; ++k) {
+            const int j = ((i + dir * k) % n + n) % n;
+            if (f[static_cast<size_t>(j)].editable) {
+                ctl.focus[static_cast<size_t>(ctl.mode)] = j;
+                return;
+            }
+        }
+    }
+
+    // ---- Pads: mute, copia, borrado, afinacion ----
+    void toggleMute(int slot) {
+        if (slot < 0 || slot >= kSlots) return;
+        const bool m = !ctl.muted[static_cast<size_t>(slot)];
+        ctl.muted[static_cast<size_t>(slot)] = m;
+        engine.setSlotMute(slot, m);
+        say(std::string(m ? "MUTE " : "UNMUTE ") + slotLabel(slot));
+    }
+    void copyPad(int slot) {
+        if (ctl.copyA < 0) {
+            if (!sampleAt(slot)) {
+                say("EMPTY PAD");
+                return;
+            }
+            ctl.copyA = slot;
+            ctl.selectedSlot = slot;
+            say("COPY " + slotLabel(slot) + ">");
+            return;
+        }
+        const int a = ctl.copyA;
+        ctl.copyA = -1;
+        if (a == slot) {
+            say("COPY SAME PAD");
+            return;
+        }
+        const auto smp = sampleAt(a);
+        if (!smp || !engine.sampler().setSample(slot, smp)) {
+            say("COPY FAILED");
+            return;
+        }
+        storeSample(slot, smp, nameAt(a), hueAt(a));
+        padParams[static_cast<size_t>(slot)] = padParams[static_cast<size_t>(a)];
+        engine.sampler().setPadParams(slot, padParams[static_cast<size_t>(slot)]);
+        ctl.selectedSlot = slot;
+        say("COPY " + slotLabel(a) + ">" + slotLabel(slot));
+    }
+    void setTune(int slot, float semis) {
+        PadParams& p = padParams[static_cast<size_t>(slot)];
+        if (p.tuneSemis == semis) return;
+        p.tuneSemis = semis;
+        engine.sampler().setPadParams(slot, p);
+        tuneShowUntil = clock() + kSec;
+    }
+    void tuneJog(int d, bool fine) {
+        const int s = ctl.selectedSlot;
+        const double cur = padParams[static_cast<size_t>(s)].tuneSemis;
+        const double v = std::min(24.0, std::max(-24.0, std::round((cur + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0));
+        setTune(s, static_cast<float>(v));
+        char b[32];
+        if (std::fabs(v - std::round(v)) < 0.05) std::snprintf(b, sizeof b, "TUNE %+d st", static_cast<int>(std::lround(v)));
+        else std::snprintf(b, sizeof b, "TUNE %+.1f st", v);
+        say(b);
+    }
+    // Posicion mostrada en los LEDs del strip (hilo de UI): led 0..8 y vista (1 posicion, 2 pitch con centro).
+    void showStripPos(int led, int view) {
+        posLed = std::min(std::max(led, 0), kStripLedCount - 1);
+        posView = view;
+        posShowUntil = clock() + kSec;
+    }
+    void stripApply(int pos14) {
+        const double x = std::min(std::max(static_cast<double>(pos14) / static_cast<double>(kStripMax), 0.0), 1.0);
+        if (ctl.tuneHeld || ctl.strip == StripMode::Tune) {
+            const float semis = stripToSemis(pos14);
+            setTune(ctl.selectedSlot, semis);
+            const int st = static_cast<int>(std::lround(semis));
+            if (st != ctl.lastTuneMsg) {
+                ctl.lastTuneMsg = st;
+                char b[32];
+                std::snprintf(b, sizeof b, "TUNE %+d st", st);
+                say(b);
+            }
+        } else if (ctl.strip == StripMode::Vol) {
+            const int db = static_cast<int>(std::lround(-40.0 + x * 46.0));
+            if (db != ctl.volDb) setVolDb(db);
+            showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
+        } else if (ctl.strip == StripMode::Filter) {
+            // Corte del pad seleccionado (40 Hz .. 18 kHz, log); si el filtro estaba en OFF pasa a LP.
+            const double hz = stripToCutoffHz(x);
+            const int sl = ctl.selectedSlot;
+            const PadParams& cur = padParams[static_cast<size_t>(sl)];
+            if (cur.cutoffHz != static_cast<float>(hz) || cur.filterType == FilterType::Off) {
+                editPad(sl, [&](PadParams& q) {
+                    q.cutoffHz = static_cast<float>(hz);
+                    if (q.filterType == FilterType::Off) q.filterType = FilterType::LP;
+                });
+            }
+            const std::string m = "CUT " + cutText(hz);
+            if (m != ctl.lastCutMsg) {
+                ctl.lastCutMsg = m;
+                say(m);
+            }
+            showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
+        } else if (ctl.strip == StripMode::Pitch) {
+            // Relativo al primer contacto: +-2 semitonos (fino con SHIFT: +-0,5). Al soltar vuelve a 0.
+            if (!ctl.stripTouch) {
+                ctl.stripTouch = true;
+                ctl.pitchRefValid = false;
+            }
+            if (!ctl.pitchRefValid) {
+                ctl.pitchRef = x;
+                ctl.pitchRefValid = true;
+            }
+            const double range = shift.load() ? 0.5 : 2.0;
+            const double bend = std::min(std::max((x - ctl.pitchRef) * 2.0 * range, -range), range);
+            const int sl = ctl.levels16 ? ctl.levelsSlot : ctl.selectedSlot;
+            if (ctl.bendSlot >= 0 && ctl.bendSlot != sl) engine.setSlotPitchBend(ctl.bendSlot, 0.0f);
+            if (std::fabs(bend - ctl.lastBend) >= 0.005 || ctl.bendSlot != sl) {
+                if (ctl.bendSlot != sl || std::lround(bend * 10.0) != std::lround(ctl.lastBend * 10.0)) {
+                    char b[32];
+                    std::snprintf(b, sizeof b, "BEND %+.1f st", bend);
+                    say(b);
+                }
+                engine.setSlotPitchBend(sl, static_cast<float>(bend));
+                ctl.lastBend = bend;
+                ctl.bendSlot = sl;
+            }
+            showStripPos(static_cast<int>(std::lround(4.0 + bend / range * 4.0)), 2);
+        } else {
+            std::vector<Field> f;
+            const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
+            if (focusIndex(i, f) && f[static_cast<size_t>(i)].norm) f[static_cast<size_t>(i)].norm(x);
+            showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
+        }
+    }
+    void seek(int dir, const EngineStatus& st) {
+        const int cur = static_cast<int>(st.tick / kTicksPerBar);
+        const int tgt = std::min(std::max(cur + dir, 0), std::max(0, st.lengthBars - 1));
+        engine.locate(static_cast<std::uint32_t>(tgt) * kTicksPerBar);
+        say("BAR " + std::to_string(tgt + 1));
+    }
+
+    // Golpe de pad del MK2 (ctlMu). true = pasa al hilo de UI (destello).
+    bool padPress(const Event& e, QItem& it) {
+        const int p = e.pad;
+        const int slotHere = bank.load() * kPadsPerBank + p;
+        if (ctl.modeHeld) {  // el mapa de modos: los pads no suenan ni se graban
+            ctl.modeUsed = true;
+            Mode m;
+            if (lcdc::modeFromPad(p, m)) setModeLocked(m);
+            return false;
+        }
+        if (ctl.copyHeld) {
+            copyPad(slotHere);
+            return false;
+        }
+        if (ctl.eraseHeld && !isRunning()) {  // parado: borra todos los eventos del pad (con undo)
+            engine.eraseSlot(slotHere);
+            say("ERASE " + slotLabel(slotHere));
+            return false;
+        }
+        if (ctl.mode == Mode::PadMute) {
+            toggleMute(slotHere);
+            return false;
+        }
+        const bool lv = ctl.levels16;
+        const int slot = lv ? ctl.levelsSlot : slotHere;
+        int vel = fullLevel.load() ? 127 : std::min(std::max(e.value, 1), 127);
+        HitMods mods;
+        if (lv) {  // 16 LEVELS: el pad k aplica el tipo activo (VEL / TUNE / FILTER / DECAY)
+            const LevelHit h = levelsHit(p, fullLevel.load() ? 127 : (e.value > 0 ? e.value : 100));
+            vel = h.vel;
+            mods = h.mods;
+        }
+        padSlot[static_cast<size_t>(p)] = slot;
+        ctl.lastPressure[static_cast<size_t>(p)] = -1;
+        engine.padDown(slot, static_cast<std::uint8_t>(vel), mods, clock());
+        if (!lv) ctl.selectedSlot = slot;
+        it.slot = slot;
+        it.vel = vel;
+        noteHit(slot, vel);
+        return true;
+    }
+
+    // Devuelve true si el evento debe pasar al hilo de UI (ver QItem).
+    bool handle(const Event& e, QItem& it) {
+        switch (e.kind) {
+            case EventKind::Pad:
+                if (e.pad < 0 || e.pad > 15) return false;
+                if (e.pressed) return padPress(e, it);
+                {
+                    const int slot = padSlot[static_cast<size_t>(e.pad)].exchange(-1);
+                    if (slot < 0) return false;
+                    engine.padUp(slot, clock());
+                    it.slot = slot;
+                }
+                return true;
+            case EventKind::PadPressure: {
+                if (e.pad < 0 || e.pad > 15) return false;
+                const int slot = padSlot[static_cast<size_t>(e.pad)].load();
+                const int v = std::min(std::max(e.value, 0), 127);
+                if (slot >= 0 && ctl.lastPressure[static_cast<size_t>(e.pad)] != v) {
+                    ctl.lastPressure[static_cast<size_t>(e.pad)] = v;
+                    engine.padPressure(slot, static_cast<std::uint8_t>(v));
+                }
+                return false;
+            }
+            case EventKind::ChannelPressure: {
+                const int v = std::min(std::max(e.value, 0), 127);
+                for (size_t p = 0; p < 16; ++p) {
+                    const int slot = padSlot[p].load();
+                    if (slot >= 0 && ctl.lastPressure[p] != v) {
+                        ctl.lastPressure[p] = v;
+                        engine.padPressure(slot, static_cast<std::uint8_t>(v));
+                    }
+                }
+                return false;
+            }
+            case EventKind::Jog:
+                if (ctl.tapHeld) {  // TAP + jog = BPM en cualquier pagina (con SHIFT, +-0,1)
+                    const std::int64_t t = clock();
+                    doSetBpm(currentBpm(t) + static_cast<double>(e.delta) * (shift.load() ? 0.1 : 1.0), t);
+                } else if (ctl.tuneHeld) {
+                    tuneJog(e.delta, shift.load());
+                } else {
+                    adjustFocus(e.delta, shift.load());
+                }
+                return false;
+            case EventKind::Strip:
+                if (ctl.quantHeld || ctl.repeatHeld) {  // elegir grid, no afinar
+                    if (ctl.quantHeld) ctl.quantStripTouched = true;
+                    const Grid g = stripToGrid(e.pos14);
+                    if (g != ctl.qGrid || g != ctl.rGrid) {
+                        ctl.qGrid = ctl.rGrid = g;
+                        gridSel = static_cast<int>(g);
+                        engine.setQuantize(ctl.quantOn, g);
+                        applyRepeat();
+                        say(std::string("GRID ") + mk2playui::gridName(g));
+                    }
+                    return false;
+                }
+                stripApply(e.pos14);
+                return false;
+            case EventKind::Button:
+                return handleButton(e);
+            default:
+                return false;
+        }
+    }
+
+    bool handleButton(const Event& e) {
+        const bool sh = shift.load();
+        const Button b = e.button;
+        if (b == Button::SHIFT) {
+            shift = e.pressed;
+            return false;
+        }
+        if (b == Button::TOUCH_STRIP_TOUCH) {  // nota 78: el dedo toca / suelta el strip
+            ctl.stripTouch = e.pressed;
+            ctl.pitchRefValid = false;
+            if (!e.pressed) releaseBend();  // PITCH: al soltar vuelve a 0
+            return false;
+        }
+        const EngineStatus st = engine.snapshotStatus();
+        const bool running = st.transport != Transport::Stopped;
+        if (b == Button::MODE) {
+            ctl.modeHeld = e.pressed;
+            if (e.pressed) ctl.modeUsed = false;  // soltar sin tocar un pad deja la pagina como estaba
+            return false;
+        }
+        if (b == Button::COPY) {
+            ctl.copyHeld = e.pressed;
+            ctl.copyA = -1;
+            return false;
+        }
+        if (b == Button::TUNE) {
+            ctl.tuneHeld = e.pressed;
+            return false;
+        }
+        if (b == Button::ERASE) {
+            if (e.pressed && sh) {  // SHIFT + ERASE: borra toda la secuencia (se puede deshacer)
+                doClear();
+                return false;
+            }
+            ctl.eraseHeld = e.pressed;
+            engine.setErase(e.pressed);
+            return false;
+        }
+        if (b == Button::TAP_TEMPO) {
+            if (!e.pressed) {
+                ctl.tapHeld = false;
+            } else if (sh) {
+                ctl.click = ctl.click == ClickMode::Off       ? ClickMode::RecOnly
+                            : ctl.click == ClickMode::RecOnly ? ClickMode::Always
+                                                              : ClickMode::Off;
+                engine.setMetronome(ctl.click, true);
+                say(ctl.click == ClickMode::Off       ? "CLICK OFF"
+                    : ctl.click == ClickMode::RecOnly ? "CLICK REC"
+                                                      : "CLICK ON");
+            } else {
+                ctl.tapHeld = true;
+                engine.tapTempo(clock());
+            }
+            return false;
+        }
+        if (b == Button::QUANTIZE) {
+            if (e.pressed) {
+                ctl.quantHeld = true;
+                ctl.quantStripTouched = false;
+            } else if (ctl.quantHeld) {
+                ctl.quantHeld = false;
+                if (!ctl.quantStripTouched) {  // un toque alterna; mantener + strip solo elige el grid
+                    ctl.quantOn = !ctl.quantOn;
+                    engine.setQuantize(ctl.quantOn, ctl.qGrid);
+                    say(ctl.quantOn ? std::string("QUANTIZE ") + mk2playui::gridName(ctl.qGrid)
+                                    : std::string("QUANTIZE OFF"));
+                }
+            }
+            quantHeld = ctl.quantHeld;
+            return false;
+        }
+        if (b == Button::NOTE_REPEAT) {
+            if (e.pressed) {
+                if (sh) {
+                    ctl.repeatLatch = !ctl.repeatLatch;
+                    say(ctl.repeatLatch ? "REPEAT HOLD" : "REPEAT FREE");
+                } else {
+                    ctl.repeatHeld = true;
+                }
+                applyRepeat();
+            } else if (ctl.repeatHeld) {
+                ctl.repeatHeld = false;
+                applyRepeat();
+            }
+            repeatHeld = ctl.repeatHeld;
+            return false;
+        }
+        if (!e.pressed) return false;
+        switch (b) {
+            case Button::PLAY:
+                doPlay();
+                break;
+            case Button::PLAY_START:
+                ctl.userStopped = false;
+                engine.playFromStart();
+                break;
+            case Button::STOP:
+                doStop();
+                break;
+            case Button::RECORD:
+                doRecord();
+                break;
+            case Button::OVERDUB:
+                if (!running) {
+                    say("PLAY FIRST");
+                } else {  // armar en marcha entra al instante en grabacion (sin cuenta previa)
+                    ctl.armed = !(st.transport == Transport::Recording);
+                    engine.setRecordArmed(ctl.armed);
+                    say(ctl.armed ? "OVERDUB" : "OVERDUB OFF");
+                }
+                break;
+            case Button::UNDO:
+                if (sh) doRedo();
+                else doUndo();
+                break;
+            case Button::PLUS:
+            case Button::MINUS:  // +-1 paso sobre el campo con foco (Loop solo parado: lo comprueba el campo)
+                adjustFocus(b == Button::PLUS ? 1 : -1, sh);
+                break;
+            case Button::NUDGE_LEFT: moveFocus(-1); break;
+            case Button::NUDGE_RIGHT: moveFocus(1); break;
+            case Button::JOG_PRESS:
+                if (sh) defaultAt(ctl.focus[static_cast<size_t>(ctl.mode)]);
+                else enterFocus();
+                break;
+            case Button::MAIN: setModeLocked(Mode::Main); break;
+            case Button::BROWSE: setModeLocked(Mode::Browse); break;
+            case Button::PROGRAM_SELECT: setModeLocked(Mode::Program); break;
+            case Button::PAD_MUTE:
+                setModeLocked(ctl.mode == Mode::PadMute ? (ctl.prevMode == Mode::PadMute ? Mode::Main : ctl.prevMode)
+                                                        : Mode::PadMute);
+                break;
+            case Button::TRACK_SELECT: say("M5"); break;
+            case Button::SAMPLE_SELECT: say("M3"); break;
+            case Button::ZOOM: say("M3"); break;
+            case Button::SAMPLE_START:
+            case Button::SAMPLE_END:
+                setModeLocked(Mode::Program);
+                ctl.focus[static_cast<size_t>(Mode::Program)] =
+                    fieldIndex(Mode::Program, b == Button::SAMPLE_START ? "start" : "end");
+                break;
+            case Button::LEVEL_16:
+                if (sh) {  // SHIFT + 16 LEVELS recorre el tipo: VEL -> TUNE -> FILTER -> DECAY
+                    setLevels16Type(static_cast<Levels16Type>((static_cast<int>(ctl.lv16) + 1) % 4));
+                } else {
+                    toggleLevels16();
+                }
+                break;
+            case Button::LOCATE:
+                engine.locate(0);
+                say("LOCATE");
+                break;
+            case Button::SEEK_BACK: seek(-1, st); break;
+            case Button::SEEK_FWD: seek(1, st); break;
+            case Button::TOUCH_STRIP_BTN: {
+                static const char* const kNames[5] = {"TUNE", "VOL", "FOCUS", "FILTER", "PITCH"};
+                releaseBend();
+                ctl.strip = static_cast<StripMode>((static_cast<int>(ctl.strip) + 1) % 5);
+                ctl.lastCutMsg.clear();
+                say(std::string("STRIP: ") + kNames[static_cast<int>(ctl.strip)]);
+                break;
+            }
+            case Button::BANK_AE:
+            case Button::BANK_BF:
+            case Button::BANK_CG:
+            case Button::BANK_DH: {
+                const int idx = b == Button::BANK_AE ? 0 : b == Button::BANK_BF ? 1 : b == Button::BANK_CG ? 2 : 3;
+                bank = idx + (sh ? 4 : 0);
+                break;
+            }
+            case Button::FULL_LEVEL:
+                fullLevel = !fullLevel.load();
+                break;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    void onEvent(const Event& e) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        QItem it;
+        it.e = e;
+        if (handle(e, it)) enqueue(std::move(it));
+    }
+
+    // ---- Controlador ----
+    bool attach(MidiTransport& t, bool startUiThread) {
+        {
+            std::lock_guard<std::mutex> lk(uiMu);
+            if (dev || !t.isOpen()) return false;
+            {
+                std::lock_guard<std::mutex> ql(qMu);
+                queue.clear();
+            }
+            for (auto& a : padSlot) a = -1;
+            shift = false;
+            quantHeld = false;
+            repeatHeld = false;
+            int splashPalette = 0;
+            {
+                std::lock_guard<std::mutex> cl(ctlMu);
+                ctl.tapHeld = ctl.quantHeld = ctl.repeatHeld = false;
+                ctl.modeHeld = ctl.copyHeld = ctl.tuneHeld = ctl.eraseHeld = false;
+                ctl.copyA = -1;
+                ctl.lastPressure.fill(-1);
+                splashPalette = ctl.palette;
+                engine.sampler().setMasterGainDb(static_cast<float>(ctl.volDb));
+            }
+            rt = UiRt{};
+            transport = &t;
+            dev = std::make_unique<Device>(t);
+            dev->onEvent([this](const Event& e) { onEvent(e); });
+            dev->allPadsOff();
+            dev->allLedsOff();
+            lcdc::drawSplash(fb, splashPalette);
+            sendFrame();
+
+            const std::int64_t now = clock();
+            rt.lastPadSend = now - 100 * kMs;
+            rt.lastClipped = engine.sampler().clippedBlocks();
+            rt.lastLoop = now;
+            rt.lastGc = now;
+            rt.lastDraw = now - 10 * kSec;
+            rt.splashEnd = now + 1000 * kMs;
+            connected = true;
+        }
+        if (startUiThread) {
+            uiRun = true;
+            uiThread = std::thread([this] { uiLoop(); });
+        }
+        return true;
+    }
+
+    void detach(bool deviceGone) {
+        uiRun = false;
+        qCv.notify_all();
+        if (uiThread.joinable()) uiThread.join();
+        std::lock_guard<std::mutex> lk(uiMu);
+        if (!dev) return;
+        dev->onEvent(nullptr);
+        {  // soltar lo que quedara mantenido para no dejar repeat/erase/notas colgados
+            std::lock_guard<std::mutex> cl(ctlMu);
+            for (auto& a : padSlot) {
+                const int slot = a.exchange(-1);
+                if (slot >= 0) engine.padUp(slot, clock());
+            }
+            engine.setErase(false);
+            releaseBend();
+            ctl.stripTouch = false;
+            if (ctl.repeatHeld) {
+                ctl.repeatHeld = false;
+                applyRepeat();
+            }
+            ctl.tapHeld = ctl.quantHeld = false;
+            ctl.modeHeld = ctl.copyHeld = ctl.tuneHeld = ctl.eraseHeld = false;
+            ctl.copyA = -1;
+            shift = false;
+            quantHeld = false;
+            repeatHeld = false;
+        }
+        // Con el dispositivo ausente o el transporte cerrado/muerto no se intenta la limpieza visual
+        // (cada envío fallaría o se reintentaría).
+        const bool skipCleanup = deviceGone || !transport || !transport->isOpen();
+        if (!skipCleanup) {
+            dev->allPadsOff();
+            dev->allLedsOff();
+            fb.clear({0, 0, 0});
+            dev->showFrame(fb);
+        }
+        dev.reset();  // quita el receptor del transporte
+        transport = nullptr;
+        connected = false;
+    }
+
+    void silence() {
+        engine.stop();
+        engine.allNotesOff();
+    }
+
+    // ---- Hilo de UI ----
+    void uiLoop() {
+        while (uiRun) {
+            std::deque<QItem> batch;
+            {
+                std::unique_lock<std::mutex> lk(qMu);
+                qCv.wait_for(lk, std::chrono::milliseconds(8), [this] { return !queue.empty() || !uiRun; });
+                batch.swap(queue);
+            }
+            uiStep(batch);
+        }
+    }
+
+    void pump() {
+        std::deque<QItem> batch;
+        {
+            std::lock_guard<std::mutex> lk(qMu);
+            batch.swap(queue);
+        }
+        uiStep(batch);
+    }
+
+    void sendFrame() {
+        if (!dev) return;
+        dev->showFrame(fb);
+        const LcdFrameStats st = dev->lastFrameStats();
+        if (st.skipped > 0 && !rt.skippedWarned) {
+            rt.skippedWarned = true;
+            warn(std::to_string(st.skipped) + " trozo(s) del LCD omitidos por superar " +
+                 std::to_string(kLcdMaxSysexSafe) + " B de SysEx");
+        }
+    }
+
+    void setLed(Button b, int v) {
+        int& cur = rt.ledShown[static_cast<size_t>(b)];
+        if (cur == v) return;
+        if (dev) dev->setButtonLed(b, static_cast<std::uint8_t>(v));
+        cur = v;
+    }
+
+    void showMsg(const std::string& m, std::int64_t now, int ms = kMsgMs) {
+        rt.tempMsg = m;
+        rt.msgUntil = now + ms * kMs;
+    }
+
+    void snapshotPage(PageSnap& ps) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        ps.view = view();
+        ps.selectedSlot = ctl.selectedSlot;
+        ps.levelsSlot = ctl.levelsSlot;
+        ps.palette = ctl.palette;
+        ps.strip = ctl.strip;
+        ps.levels16 = ctl.levels16;
+        ps.lv16 = ctl.lv16;
+        ps.tuneHeld = ctl.tuneHeld;
+        ps.copyHeld = ctl.copyHeld;
+        ps.muted = ctl.muted;
+        for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
+        ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
+    }
+
+    Rgb padColor(const PageSnap& ps, int bk, int p, bool has, Rgb hue, bool lvHas, Rgb lvHue) const {
+        if (ps.view.modeMenu) {  // mapa de modos
+            Mode m;
+            if (!lcdc::modeFromPad(p, m)) return Rgb{};
+            return m == ps.view.mode ? mkRgb(127, 127, 127) : mkRgb(0, 28, 70);
+        }
+        const PadVis& v = rt.vis[static_cast<size_t>(p)];
+        if (ps.levels16) {  // degradado del tipo: VEL brillo del pad, TUNE arcoiris, FILTER cian, DECAY ambar
+            if (!lvHas) return Rgb{};
+            const float t = static_cast<float>(p + 1) / 16.0f;
+            const float ramp = 0.12f + 0.88f * t;
+            Rgb base = lvHue;
+            switch (ps.lv16) {
+                case Levels16Type::Vel: break;
+                case Levels16Type::Tune: base = hueColor(p, 16); break;
+                case Levels16Type::Filter: base = mkRgb(0, 100, 127); break;
+                case Levels16Type::Decay: base = mkRgb(127, 70, 0); break;
+            }
+            if (v.flash) return base;
+            if (ps.lv16 == Levels16Type::Tune) return scaled(base, 0.45f);
+            return scaled(base, ramp);
+        }
+        if (!has) return Rgb{};
+        if (ps.muted[static_cast<size_t>(bk * 16 + p)]) return scaled(hue, 0.04f);
+        if (v.flash) return scaled(hue, 0.35f + 0.65f * static_cast<float>(v.vel) / 127.0f);
+        return scaled(hue, ps.view.mode == Mode::PadMute ? 0.6f : 0.25f);
+    }
+
+    void uiStep(std::deque<QItem>& batch) {
+        std::lock_guard<std::mutex> lk(uiMu);
+        Sampler& sampler = engine.sampler();
+        const std::int64_t now = clock();
+        const double dt = static_cast<double>(now - rt.lastLoop) * 1e-9;
+        rt.lastLoop = now;
+        auto& vis = rt.vis;
+
+        if (!rt.helpShown && now >= rt.splashEnd) {
+            rt.helpShown = true;
+            showMsg("MODE+PAD = PAGINA", now, 2000);
+        }
+        const int curBank = bank.load();
+        PageSnap ps;
+        snapshotPage(ps);
+        for (const QItem& it : batch) {
+            const Event& e = it.e;
+            if (!it.msg.empty()) {
+                showMsg(it.msg, now);
+                continue;
+            }
+            if (e.kind != EventKind::Pad || it.slot < 0 || it.slot >= kSlots) continue;
+            const int bk = it.slot / kPadsPerBank;
+            const auto p = static_cast<size_t>(e.pad);
+            const bool visible = ps.levels16 || bk == curBank;
+            if (e.pressed) {
+                if (opt.verbose) {
+                    char b[64];
+                    std::snprintf(b, sizeof(b), "PAD %c%-2d vel %3d%s", 'A' + bk, it.slot % kPadsPerBank + 1, it.vel,
+                                  sampleAt(it.slot) ? "" : " (vacio)");
+                    log(b);
+                }
+                rt.lastVel = it.vel;
+                if (visible && !ps.muted[static_cast<size_t>(it.slot)]) {
+                    vis[p].flash = true;
+                    vis[p].held = true;
+                    vis[p].vel = it.vel;
+                    vis[p].hitAt = now;
+                }
+            } else if (visible) {
+                vis[p].held = false;
+                if (ps.noteOn[static_cast<size_t>(it.slot)]) vis[p].flash = false;
+            }
+        }
+
+        const EngineStatus est = engine.snapshotStatus();
+        const bool seqRunning = est.transport == Transport::Playing || est.transport == Transport::Recording;
+
+        // Cambio de banco -> repintar pads y avisar.
+        if (curBank != rt.shownBank) {
+            if (rt.shownBank >= 0) showMsg(std::string("BANK ") + static_cast<char>('A' + curBank), now);
+            rt.shownBank = curBank;
+            for (auto& v : vis) v = PadVis{};
+            for (int p = 0; p < 16; ++p)
+                rt.lastTrig[static_cast<size_t>(p)] = engine.triggerCount(curBank * 16 + p);
+        }
+
+        // Disparos de la secuencia/repeat en el banco visible -> destello.
+        for (int p = 0; p < 16; ++p) {
+            const auto pi = static_cast<size_t>(p);
+            const std::uint32_t c = engine.triggerCount(curBank * 16 + p);
+            if (c != rt.lastTrig[pi]) {
+                rt.lastTrig[pi] = c;
+                PadVis& v = vis[pi];
+                if (!v.flash) v.vel = 110;
+                v.flash = true;
+                v.hitAt = now;
+            }
+        }
+
+        // LEDs de botones.
+        {
+            static const Button bankBtn[4] = {Button::BANK_AE, Button::BANK_BF, Button::BANK_CG, Button::BANK_DH};
+            for (int i = 0; i < 4; ++i) setLed(bankBtn[i], i == curBank % 4 ? 2 : 1);
+            setLed(Button::SHIFT, shift.load() ? 2 : 0);
+            setLed(Button::FULL_LEVEL, fullLevel.load() ? 2 : 0);
+            setLed(Button::PLAY, est.transport == Transport::Stopped ? 0 : 2);
+            int rec = 0;
+            if (est.transport == Transport::Recording) rec = 2;
+            else if (est.transport == Transport::CountIn) rec = (now / kMs / 125) % 2 == 0 ? 2 : 0;
+            else if (est.recordArmed) rec = 1;
+            setLed(Button::RECORD, rec);
+            setLed(Button::OVERDUB, est.transport == Transport::Recording ? 2 : (seqRunning ? 1 : 0));
+            setLed(Button::ERASE, est.eraseHeld ? 2 : 0);
+            setLed(Button::UNDO, est.undoAvailable ? 1 : 0);
+            setLed(Button::QUANTIZE, est.quantize ? 2 : 0);
+            setLed(Button::NOTE_REPEAT, est.noteRepeat ? 2 : 0);
+            const Mode md = ps.view.mode;
+            setLed(Button::MAIN, md == Mode::Main ? 2 : 0);
+            setLed(Button::BROWSE, md == Mode::Browse ? 2 : 0);
+            setLed(Button::PROGRAM_SELECT, md == Mode::Program ? 2 : 0);
+            setLed(Button::PAD_MUTE, md == Mode::PadMute ? 2 : 0);
+            setLed(Button::LEVEL_16, ps.levels16 ? 2 : 0);
+            setLed(Button::TUNE, ps.tuneHeld ? 2 : 0);
+            setLed(Button::COPY, ps.copyHeld ? 2 : 0);
+            setLed(Button::MODE, ps.view.modeMenu ? 2 : 0);
+        }
+
+        // Destellos: terminan a los ~120 ms (los pads NoteOn mantenidos siguen encendidos).
+        for (int p = 0; p < 16; ++p) {
+            PadVis& v = vis[static_cast<size_t>(p)];
+            const bool sustained = v.held && ps.noteOn[static_cast<size_t>(curBank * 16 + p)];
+            if (v.flash && !sustained && now - v.hitAt >= kFlashMs * kMs) v.flash = false;
+        }
+        if (now - rt.lastPadSend >= 16 * kMs) {
+            std::array<Rgb, 16> cols;
+            bool lvHas = false;
+            Rgb lvHue;
+            {
+                std::lock_guard<std::mutex> sl(smpMu);
+                for (int p = 0; p < 16; ++p) {
+                    const size_t si = static_cast<size_t>(curBank * 16 + p);
+                    cols[static_cast<size_t>(p)] = padColor(ps, curBank, p, samples[si] != nullptr, hues[si], false, Rgb{});
+                }
+                if (ps.levels16) {
+                    lvHas = samples[static_cast<size_t>(ps.levelsSlot)] != nullptr;
+                    lvHue = hues[static_cast<size_t>(ps.levelsSlot)];
+                }
+            }
+            if (ps.levels16)
+                for (int p = 0; p < 16; ++p)
+                    cols[static_cast<size_t>(p)] = padColor(ps, curBank, p, false, Rgb{}, lvHas, lvHue);
+            bool changed = rt.padsForce;
+            for (size_t p = 0; p < 16 && !changed; ++p) changed = !sameRgb(cols[p], rt.lastPads[p]);
+            if (changed && dev) dev->setPads(cols);
+            rt.lastPads = cols;
+            rt.padsForce = false;
+            rt.lastPadSend = now;
+        }
+
+        // LEDs del strip 57..65: afinacion o posicion reciente (en PITCH, con el centro marcado), o avance del loop.
+        {
+            std::array<std::uint8_t, kStripLedCount> v{};
+            if (now >= tuneShowUntil.load() && now < posShowUntil.load()) {
+                const int led = posLed.load();
+                if (posView.load() == 2) v[4] = 40;  // centro del pitch
+                for (int i = 0; i < kStripLedCount; ++i)
+                    if (i == led) v[static_cast<size_t>(i)] = 127;
+            } else if (now < tuneShowUntil.load()) {
+                const int led = stripToLed(ps.selParams.tuneSemis);
+                for (int i = 0; i < kStripLedCount; ++i)
+                    v[static_cast<size_t>(i)] = i == led ? 127 : (std::abs(i - led) == 1 ? 15 : 0);
+            } else if (seqRunning && est.loopTicks > 0) {
+                const int led = std::min(
+                    kStripLedCount - 1,
+                    static_cast<int>(static_cast<std::uint64_t>(est.tick) * kStripLedCount / est.loopTicks));
+                v[static_cast<size_t>(led)] = 127;
+                if (led > 0) v[static_cast<size_t>(led - 1)] = 15;
+            }
+            if (!rt.stripShownValid || v != rt.stripShown) {
+                if (dev) dev->setStripLeds(v);
+                rt.stripShown = v;
+                rt.stripShownValid = true;
+            }
+        }
+        // LEDs 103..110: grid actual si quantize/repeat activos o se mantiene QUANTIZE/NOTE REPEAT.
+        {
+            const bool held = quantHeld.load() || repeatHeld.load();
+            std::array<std::uint8_t, kGridCount> v{};
+            if (held || est.quantize || est.noteRepeat) {
+                const int g = held ? gridSel.load()
+                                   : static_cast<int>(est.noteRepeat ? est.repeatGrid : est.quantizeGrid);
+                v[static_cast<size_t>(std::min(std::max(g, 0), kGridCount - 1))] = 127;
+            }
+            for (size_t i = 0; i < rt.gridShown.size(); ++i)
+                if (v[i] != rt.gridShown[i]) {
+                    if (dev) dev->setNoteRepeatLed(static_cast<int>(i), v[i]);
+                    rt.gridShown[i] = v[i];
+                }
+        }
+
+        if (now - rt.lastGc >= 500 * kMs) {
+            sampler.collectGarbage();
+            rt.lastGc = now;
+        }
+
+        const bool audioOff = !audioOk.load();
+
+        // Medidores con caida lenta; CLIP durante 1 s.
+        const float decay = static_cast<float>(std::exp(-3.0 * dt));
+        rt.meterL = std::max(sampler.peakL(), rt.meterL * decay);
+        rt.meterR = std::max(sampler.peakR(), rt.meterR * decay);
+        const std::uint64_t clipped = sampler.clippedBlocks();
+        if (clipped != rt.lastClipped) {
+            rt.lastClipped = clipped;
+            rt.clipUntil = now + kSec;
+        }
+
+        // Modelo del LCD
+        lcdc::Model m;
+        m.palette = ps.palette;
+        m.mode = ps.view.mode;
+        m.modeMenu = ps.view.modeMenu;
+        m.focus = ps.view.focus;
+        m.fields = ps.view.fields;
+        m.transport = est.transport;
+        m.countInBeat = static_cast<int>(est.countInBeat);
+        m.armed = est.recordArmed;
+        m.bar = static_cast<int>(est.bar);
+        m.beat = static_cast<int>(est.beat);
+        m.progressPx = est.loopTicks > 0 ? static_cast<int>(static_cast<std::uint64_t>(est.tick) * 154 / est.loopTicks) : 0;
+        m.repeat = est.noteRepeat;
+        m.clip = now < rt.clipUntil;
+        m.audioOff = audioOff;
+        m.slotLabel = slotLabel(ps.selectedSlot);
+        m.padName = nameAt(ps.selectedSlot);
+        m.vel = rt.lastVel;
+        m.levels16 = ps.levels16;
+        m.message = now < rt.msgUntil ? rt.tempMsg : std::string();
+        if (m.mode == Mode::Program) {
+            m.titleLeft = "PAD " + m.slotLabel;
+            m.titleRight = m.padName;
+        } else if (m.mode == Mode::PadMute) {
+            m.titleLeft = "PAD MUTE";
+            m.titleRight = std::string("BANK ") + static_cast<char>('A' + curBank);
+            for (int p = 0; p < 16; ++p) {
+                m.mutes[static_cast<size_t>(p)] = ps.muted[static_cast<size_t>(curBank * 16 + p)];
+                m.names[static_cast<size_t>(p)] = nameAt(curBank * 16 + p);
+            }
+        } else {
+            m.titleLeft = ps.view.title;
+        }
+        if (m.mode == Mode::Main && !m.modeMenu) {
+            const int slot = ps.selectedSlot;
+            const auto smp = sampleAt(slot);
+            if (slot != rt.waveSlot || smp != rt.wavePtr) {
+                rt.waveSlot = slot;
+                rt.wavePtr = smp;
+                rt.wave.clear();
+                std::vector<float> pk;
+                if (peaks(slot, lcdc::kWaveBuckets, pk)) {
+                    float mx = 0.0f;
+                    for (float x : pk) mx = std::max(mx, x);
+                    for (float x : pk)
+                        rt.wave.push_back(static_cast<std::uint8_t>(mx > 0.0f ? std::lround(x / mx * 255.0f) : 0));
+                }
+            }
+            m.wave = rt.wave;
+            const std::uint32_t c = engine.triggerCount(slot);
+            if (rt.selTrigSlot != slot) {
+                rt.selTrigSlot = slot;
+                rt.selTrig = c;
+                rt.selHitAt = 0;
+            } else if (c != rt.selTrig) {
+                rt.selTrig = c;
+                rt.selHitAt = now;
+            }
+            if (rt.selHitAt > 0 && smp && smp->sampleRate > 0) {
+                const double frames = static_cast<double>(smp->frames());
+                const double en = ps.selParams.sampleEnd > 0 ? std::min<double>(ps.selParams.sampleEnd, frames) : frames;
+                const double len = std::max(1.0, en - static_cast<double>(ps.selParams.sampleStart));
+                const double dur = len / smp->sampleRate / std::pow(2.0, ps.selParams.tuneSemis / 12.0);
+                const double el = static_cast<double>(now - rt.selHitAt) * 1e-9;
+                if (el < dur) m.cursorPx = static_cast<int>(el / dur * 156.0);
+            }
+        }
+
+        if (now >= rt.splashEnd) {
+            const std::int64_t since = now - rt.lastDraw;
+            const bool changed = !rt.haveDrawn || m != rt.drawn;
+            if ((changed && since >= 100 * kMs) || since >= kSec) {
+                lcdc::draw(fb, m);
+                sendFrame();
+                rt.drawn = m;
+                rt.haveDrawn = true;
+                rt.lastDraw = clock();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> sl(statusMu);
+            cache.meterL = rt.meterL;
+            cache.meterR = rt.meterR;
+            cache.clip = m.clip;
+            cache.message = m.message;
+        }
+    }
+
+    int cpuPercent() const {
+        return std::min(std::max(static_cast<int>(std::lround(load.load() * 100.0f)), 0), 100);
+    }
+
+    GrooveboxStatus status() {
+        GrooveboxStatus s;
+        {
+            std::lock_guard<std::mutex> sl(statusMu);
+            s.lastPad = cache.lastPad;
+            s.message = (!connected.load() && clock() < hostMsgUntil) ? hostMsg : cache.message;
+            s.lastBank = cache.lastBank;
+            s.lastVelocity = cache.lastVel;
+            s.lastPadName = cache.name;
+            s.meterL = cache.meterL;
+            s.meterR = cache.meterR;
+            s.clip = cache.clip;
+        }
+        const EngineStatus est = engine.snapshotStatus();
+        s.transport = est.transport;
+        s.bpm = est.tempo;
+        s.bar = static_cast<int>(est.bar);
+        s.beat = static_cast<int>(est.beat);
+        s.countInBeat = static_cast<int>(est.countInBeat);
+        s.lengthBars = est.lengthBars;
+        s.loopPos = est.loopTicks > 0
+                        ? std::min(std::max(static_cast<double>(est.tick) / static_cast<double>(est.loopTicks), 0.0), 1.0)
+                        : 0.0;
+        s.swing = est.swing;
+        s.erase = est.eraseHeld;
+        s.undoAvailable = est.undoAvailable;
+        s.undoDepth = est.undoDepth;
+        s.redoDepth = est.redoDepth;
+        s.redoAvailable = est.redoDepth > 0;
+        s.recordArmed = est.recordArmed;
+        s.quantize = est.quantize;
+        s.quantizeGrid = est.quantizeGrid;
+        s.repeat = est.noteRepeat;
+        s.repeatGrid = est.repeatGrid;
+        s.clickMode = est.clickMode;
+        s.bank = bank.load();
+        s.fullLevel = fullLevel.load();
+        s.shift = shift.load();
+        s.voices = engine.sampler().activeVoices();
+        s.cpuPercent = cpuPercent();
+        s.audioOk = audioOk.load();
+        s.sampleRate = rate.load();
+        s.bufferFrames = bufFrames.load();
+        s.latencyMs = latency.load();
+        s.controllerConnected = connected.load();
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            s.volumeDb = ctl.volDb;
+            s.selectedSlot = ctl.selectedSlot;
+            s.stripMode = ctl.strip;
+            s.levels16 = ctl.levels16;
+            s.levels16Type = ctl.lv16;
+            s.lcdPalette = ctl.palette;
+            for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
+        }
+        return s;
+    }
+
+    // ---- Datos ----
+    GrooveboxOptions opt;
+    Engine engine;
+
+    // Compartido entre hilos MIDI / UI / audio / anfitrión
+    std::atomic<int> bank{0};
+    std::atomic<bool> shift{false};
+    std::atomic<bool> fullLevel{false};
+    std::atomic<bool> quantHeld{false};   // QUANTIZE mantenido (LEDs del grid)
+    std::atomic<bool> repeatHeld{false};  // NOTE REPEAT mantenido
+    std::atomic<int> gridSel{static_cast<int>(Grid::Q16)};  // grid elegido con el strip
+    std::array<std::atomic<int>, 16> padSlot;  // slot golpeado por cada pad (-1 = suelto)
+    std::atomic<float> load{0.0f};             // carga de render suavizada (0..1+)
+    std::atomic<int> rate{48000};
+    std::atomic<int> bufFrames{0};
+    std::atomic<double> latency{0.0};
+    std::atomic<bool> audioOk{true};
+    std::atomic<bool> connected{false};
+
+    std::mutex ctlMu;  // Ctl + padParams + llamadas de control al Engine desde MIDI/anfitrión
+    Ctl ctl;
+    std::array<PadParams, kSlots> padParams;  // fuente de verdad de los parametros de cada pad (ctlMu)
+    std::atomic<std::int64_t> tuneShowUntil{0};  // el strip muestra la afinacion hasta este instante
+    std::atomic<std::int64_t> posShowUntil{0};   // ... o la posicion (FILTER/PITCH/VOL/FOCO) hasta este instante
+    std::atomic<int> posLed{0};                  // LED 0..8 de esa posicion
+    std::atomic<int> posView{1};                 // 1 posicion, 2 pitch (con el centro marcado)
+
+    std::mutex qMu;
+    std::condition_variable qCv;
+    std::deque<QItem> queue;
+
+    std::mutex uiMu;  // dev, fb, rt
+    std::unique_ptr<Device> dev;
+    MidiTransport* transport = nullptr;
+    Framebuffer fb;
+    mutable std::mutex smpMu;  // samples + names + hues (hoja: no se toma otro lock dentro)
+    std::array<Rgb, kSlots> hues;
+    std::array<std::shared_ptr<const Sample>, kSlots> samples;
+    std::array<std::string, kSlots> names;
+    UiRt rt;
+    std::thread uiThread;
+    std::atomic<bool> uiRun{false};
+
+    mutable std::mutex statusMu;
+    UiCache cache;
+    std::string hostMsg;  // mensaje temporal sin controlador
+    std::int64_t hostMsgUntil = 0;
+};
+
+// ---------------------------------------------------------------------------
+Groovebox::Groovebox(GrooveboxOptions opt) : p_(std::make_unique<Impl>(std::move(opt))) {}
+Groovebox::~Groovebox() = default;
+
+void Groovebox::prepareAudio(int sampleRate, int maxBlockFrames, double outputLatencyMs) {
+    p_->prepareAudio(sampleRate, maxBlockFrames, outputLatencyMs);
+}
+void Groovebox::setOutputLatencyMs(double ms) {
+    p_->latency = ms;
+    p_->engine.setLatencyCompensationMs(ms);
+}
+void Groovebox::renderAudio(float* outStereo, int frames) { p_->render(outStereo, frames); }
+void Groovebox::setAudioOk(bool ok) { p_->audioOk = ok; }
+
+void Groovebox::loadTestKit(int bank) { p_->loadTestKit(bank); }
+bool Groovebox::loadKitFolder(const std::string& dir, int bank, std::vector<std::string>& errors, int* loaded) {
+    return p_->loadKitFolder(dir, bank, errors, loaded);
+}
+
+bool Groovebox::attachController(MidiTransport& t, bool startUiThread) { return p_->attach(t, startUiThread); }
+void Groovebox::detachController(bool deviceGone) { p_->detach(deviceGone); }
+void Groovebox::pumpUi() { p_->pump(); }
+void Groovebox::silence() { p_->silence(); }
+
+void Groovebox::play() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doPlay();
+}
+void Groovebox::stop() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doStop();
+}
+void Groovebox::toggleRecord() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doRecord();
+}
+void Groovebox::setBpm(double bpm) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doSetBpm(bpm, p_->clock());
+}
+
+void Groovebox::setMode(Mode m) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setModeLocked(m);
+}
+bool Groovebox::setModeById(const std::string& id) {
+    Mode m;
+    if (!modeFromId(id, m)) return false;
+    setMode(m);
+    return true;
+}
+void Groovebox::focusField(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    std::vector<Field> f;
+    p_->focusIndex(index, f);
+}
+void Groovebox::adjustField(int index, int delta, bool fine) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->adjustAt(index, delta, fine);
+}
+void Groovebox::fieldDefault(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->defaultAt(index);
+}
+void Groovebox::pressEnter() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->enterFocus();
+}
+void Groovebox::toggleSlotMute(int slot) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->toggleMute(slot);
+}
+void Groovebox::setLcdPalette(int palette) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.palette = std::min(std::max(palette, 0), 2);
+}
+void Groovebox::selectSlot(int slot) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->selectSlotLocked(slot);
+}
+PageView Groovebox::page() const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    return p_->view();
+}
+void Groovebox::hostPadDown(int slot, int vel) { p_->hostPadDown(slot, vel); }
+void Groovebox::hostPadUp(int slot) { p_->hostPadUp(slot); }
+void Groovebox::hostPadDownMod(int slot, int vel, int tune, int cutoff, int length) {
+    p_->hostPadDownMod(slot, vel, tune, cutoff, length);
+}
+void Groovebox::hostToggleLevels16() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->toggleLevels16();
+}
+bool Groovebox::hostSetLevels16Type(const std::string& id) {
+    Levels16Type t;
+    if (!levels16TypeFromId(id, t)) return false;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setLevels16Type(t);
+    return true;
+}
+void Groovebox::hostPlayFromStart() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.userStopped = false;
+    p_->engine.playFromStart();
+}
+void Groovebox::hostToggleFullLevel() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->fullLevel = !p_->fullLevel.load();
+}
+void Groovebox::hostSetNoteRepeat(bool active, Grid g) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.repeatLatch = active;
+    p_->ctl.rGrid = g;
+    p_->applyRepeat();  // activo si el latch o el NOTE REPEAT mantenido del MK2 lo piden
+}
+void Groovebox::hostTapTempo() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.tapTempo(p_->clock());
+}
+void Groovebox::hostSetQuantize(bool on, Grid g) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.quantOn = on;
+    p_->ctl.qGrid = g;
+    p_->engine.setQuantize(on, g);
+}
+void Groovebox::hostSetSwing(float percent) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setSwingValue(static_cast<double>(percent));
+}
+void Groovebox::hostSetClickMode(int mode) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.click = mode <= 0 ? ClickMode::Off : mode == 1 ? ClickMode::RecOnly : ClickMode::Always;
+    p_->engine.setMetronome(p_->ctl.click, true);
+    p_->say(p_->ctl.click == ClickMode::Off       ? "CLICK OFF"
+            : p_->ctl.click == ClickMode::RecOnly ? "CLICK REC"
+                                                  : "CLICK ON");
+}
+void Groovebox::hostUndo() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doUndo();
+}
+void Groovebox::hostRedo() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doRedo();
+}
+void Groovebox::hostSetErase(bool held) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.setErase(held);
+}
+void Groovebox::hostClearSequence() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->doClear();
+}
+void Groovebox::hostSetLengthBars(int bars) {
+    if (bars != 1 && bars != 2 && bars != 4 && bars != 8) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (p_->engine.snapshotStatus().transport != Transport::Stopped) {
+        p_->say("STOP FIRST");
+        return;
+    }
+    p_->ctl.bars = bars;
+    p_->engine.setLengthBars(bars);
+    p_->say("LEN " + std::to_string(bars) + (bars == 1 ? " BAR" : " BARS"));
+}
+
+std::string Groovebox::slotName(int slot) const {
+    if (slot < 0 || slot >= kSlots) return {};
+    std::lock_guard<std::mutex> lk(p_->smpMu);
+    return p_->names[static_cast<size_t>(slot)];
+}
+
+SlotSampleInfo Groovebox::slotInfo(int slot) const {
+    SlotSampleInfo r;
+    const auto s = p_->sampleAt(slot);
+    if (!s || s->frames() == 0) return r;
+    r.valid = true;
+    r.frames = static_cast<std::int64_t>(s->frames());
+    r.sampleRate = s->sampleRate;
+    r.channels = s->channels;
+    r.seconds = s->sampleRate > 0 ? static_cast<double>(r.frames) / s->sampleRate : 0.0;
+    return r;
+}
+
+bool Groovebox::slotPeaks(int slot, int buckets, std::vector<float>& out) const {
+    return p_->peaks(slot, buckets, out);
+}
+
+std::uint32_t Groovebox::triggerCount(int slot) const { return p_->engine.triggerCount(slot); }
+
+void Groovebox::setBank(int bank) { p_->bank = std::min(std::max(bank, 0), kBanks - 1); }
+
+GrooveboxStatus Groovebox::status() const { return p_->status(); }
+Engine& Groovebox::engine() { return p_->engine; }
+
+}  // namespace mk2::app

@@ -1,0 +1,240 @@
+// Sampler de pads estilo MPC: 8 bancos x 16 pads = 128 slots, 32 voces.
+//
+// Modelo de hilos
+//   - Hilos de control (MIDI, UI...): prepare, setSample, setPadParams, noteOn, noteOff,
+//     allNotesOff, setMasterGainDb, collectGarbage. Todos toman un mutex (lado productor de la
+//     cola de comandos; varios productores se serializan) y NUNCA se llaman desde render.
+//   - Hilo de audio: solo render(). Sin locks, sin reservas, sin E/S, sin excepciones.
+//     Al inicio de cada bloque vacía la cola de comandos (SPSC lock-free).
+//
+// Propiedad de los samples (punto delicado)
+//   - Solo los slots del hilo de audio (slots_[i].sample) poseen un shared_ptr. Las voces usan
+//     punteros crudos (const Sample*), que son válidos mientras el slot siga con ese sample.
+//   - setSample() mete el shared_ptr nuevo en el comando (mover un shared_ptr no reserva ni
+//     libera). El hilo de audio lo intercambia en el slot y, para el sample viejo:
+//       * si alguna voz de ese slot aún lo está leyendo, la detiene con un fade de 3 ms y deja
+//         el shared_ptr viejo en la lista fija `retired_` hasta que ninguna voz lo use;
+//       * si nadie lo usa, lo envía directamente a la cola de basura.
+//     La cola de basura (audio -> control) la vacía collectGarbage() en el hilo que lo llama,
+//     así que el destructor del Sample (liberar memoria) nunca corre en el hilo de audio.
+//   - Cada setSample genera exactamente UN elemento de basura (nulo si el slot estaba vacío).
+//     setSample cuenta los pendientes y no admite más de la capacidad de la cola de basura, así
+//     que la cola de basura nunca puede llenarse.
+#pragma once
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
+#include "mk2/engine/sample.hpp"
+#include "mk2/engine/spsc_queue.hpp"
+#include "mk2/engine/svf.hpp"
+
+namespace mk2 {
+
+constexpr int kBanks = 8;
+constexpr int kPadsPerBank = 16;
+constexpr int kSlots = kBanks * kPadsPerBank;  // 128
+constexpr int kMaxVoices = 32;
+
+struct PadParams {
+    enum PlayMode { OneShot, NoteOn };  // NoteOn: suena mientras se mantiene (noteOff = release)
+
+    float gainDb = 0.0f;
+    float pan = 0.0f;         // -1..1, ley de potencia constante
+    float tuneSemis = 0.0f;   // -24..+24
+    PlayMode mode = OneShot;
+    bool poly = true;         // false: un golpe nuevo corta (con fade) la voz anterior del pad
+    int chokeGroup = 0;       // 0 = ninguno
+    float attackMs = 0.0f;
+    float decayMs = 0.0f;
+    float sustain = 1.0f;     // 0..1
+    float releaseMs = 30.0f;
+    float velSens = 1.0f;     // gain = lerp(1, (vel/127)^1.6, velSens)
+    uint32_t sampleStart = 0; // en frames; 0 = desde el inicio
+    uint32_t sampleEnd = 0;   // en frames; 0 = hasta el final
+
+    // Filtro por voz (SVF TPT de 12 dB). Con filterType Off no cuesta nada. Las voces que ya suenan
+    // leen cutoffHz/reso/filterEnv* de estos parametros (suavizados), no solo las nuevas.
+    FilterType filterType = FilterType::Off;
+    float cutoffHz = 20000.0f;       // 20..20000
+    float reso = 0.0f;               // 0..1 -> Q 0,5..12
+    float filterEnvAmt = 0.0f;       // -4..+4 octavas (en el pico de la envolvente)
+    float filterEnvDecayMs = 200.0f; // envolvente AD del filtro: ataque 1 ms, decay configurable
+};
+
+// Modificadores por golpe (se graban con el evento de la secuencia).
+//   tune:   semitonos -24..+24 sobre el tune del pad (0 = sin cambio)
+//   cutoff: 0 = el del pad; 1..255 = corte absoluto en escala log de 40 Hz a 18 kHz. Si el pad tiene
+//           el filtro en Off, el golpe se filtra como LP.
+//   length: 0 = completo; 1..255 = fraccion (length/255) de la duracion del sample, tras la cual hay
+//           un release de 10 ms
+struct HitMods {
+    int8_t tune = 0;
+    uint8_t cutoff = 0;
+    uint8_t length = 0;
+};
+
+// Byte de corte (1..255) <-> Hz (40 Hz .. 18 kHz, logaritmico).
+inline float cutoffFromByte(uint8_t b) {
+    if (b == 0) return 0.0f;
+    return 40.0f * std::pow(450.0f, static_cast<float>(b - 1) / 254.0f);
+}
+inline uint8_t cutoffToByte(float hz) {
+    if (!(hz > 40.0f)) return 1;
+    const float x = std::log(hz / 40.0f) / std::log(450.0f);
+    const long b = 1 + std::lround(static_cast<double>(x) * 254.0);
+    return static_cast<uint8_t>(b < 1 ? 1 : (b > 255 ? 255 : b));
+}
+
+class Sampler {
+public:
+    Sampler();
+    ~Sampler();
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+
+    // --- Control (cualquier hilo salvo el de audio) ---
+    // Llamar con el audio detenido: reinicia voces y colas.
+    void prepare(int sampleRate, int maxBlockFrames);
+    // Devuelve false si el slot es inválido o la cola está llena (se descarta el comando).
+    bool setSample(int slot, std::shared_ptr<const Sample> sample);
+    bool setPadParams(int slot, const PadParams& params);
+    bool noteOn(int slot, uint8_t velocity, const HitMods& mods = HitMods());  // velocity 0 = noteOff
+    bool noteOff(int slot);
+    bool allNotesOff();
+    void setMasterGainDb(float db);
+    // Pitch bend en vivo del slot, en semitonos (-24..+24, 0 = sin bend). Afecta a las voces que ya
+    // suenan en ese slot y a las nuevas mientras siga activo; suavizado de ~5 ms.
+    bool setSlotPitchBend(int slot, float semitones);
+    // Libera, en el hilo que llama, los samples que el hilo de audio ya soltó.
+    void collectGarbage();
+
+    // --- Tiempo real ---
+    // Escribe `frames` frames estéreo intercalados (sobrescribe el buffer). Equivale a
+    // beginBlock() + renderPart(): un callback completo.
+    void render(float* outInterleavedStereo, int frames);
+
+    // --- API de audio sin cola (SOLO hilo de audio, entre llamadas a render/renderPart) ---
+    // Permite al Engine dividir un callback en sub-bloques y disparar notas en la muestra
+    // exacta: beginBlock(); [noteOnNow...; renderPart(out+2*off, n);]*
+    //
+    // Decisión sobre las estadísticas: peakL/peakR y clippedBlocks se acumulan por CALLBACK
+    // (de beginBlock al siguiente beginBlock), no por llamada a renderPart. Así el pico es el
+    // máximo de todos los trozos y un callback con saturación cuenta UN bloque aunque se haya
+    // dividido. La cola de comandos (noteOn/setSample/...) solo se vacía en beginBlock, es
+    // decir, una vez por callback y antes de cualquier noteOnNow del mismo callback. Llamar a
+    // render() varias veces por callback también es seguro, pero cada llamada cuenta como un
+    // callback para las estadísticas (el pico es el del último trozo).
+    // La ganancia master avanza por muestra con pendiente fija (~5 ms por unidad), por lo
+    // que la salida no depende de cómo se trocee el bloque.
+    void beginBlock();
+    void renderPart(float* outInterleavedStereo, int frames);
+    void noteOnNow(int slot, uint8_t velocity, const HitMods& mods = HitMods());  // velocity 0 = noteOffNow
+    void noteOffNow(int slot);                   // suelta las voces NoteOn del slot
+    void allNotesOffNow();
+    // Modo de reproducción del slot (lo último aplicado en el hilo de audio).
+    PadParams::PlayMode padMode(int slot) const;
+
+    // --- Estadísticas (atómicas, legibles desde cualquier hilo) ---
+    int activeVoices() const { return activeVoices_.load(std::memory_order_relaxed); }
+    float peakL() const { return peakL_.load(std::memory_order_relaxed); }
+    float peakR() const { return peakR_.load(std::memory_order_relaxed); }
+    // Bloques cuyo pico antes del soft-clip superó 1.0.
+    uint64_t clippedBlocks() const { return clippedBlocks_.load(std::memory_order_relaxed); }
+
+private:
+    enum class CmdType : uint8_t { NoteOn, NoteOff, AllOff, SetSample, SetParams, SetBend };
+    struct Command {
+        CmdType type = CmdType::NoteOn;
+        uint8_t vel = 0;
+        int slot = 0;
+        float f = 0.0f;
+        HitMods mods;
+        PadParams params;
+        std::shared_ptr<const Sample> sample;
+    };
+    enum class Stage : uint8_t { Attack, Decay, Sustain, Release };
+    struct Voice {
+        bool active = false;
+        bool fading = false;  // fade rápido (robo, choke, mono, cambio de sample)
+        Stage stage = Stage::Sustain;
+        PadParams::PlayMode mode = PadParams::OneShot;
+        int slot = 0;
+        int chokeGroup = 0;
+        const Sample* sample = nullptr;  // puntero crudo; ver "Propiedad de los samples"
+        double pos = 0.0, endPos = 0.0, step = 1.0;
+        double stepBase = 1.0;      // paso sin pitch bend
+        float bend = 0.0f;          // pitch bend actual (semitonos, suavizado)
+        float cutMod = 0.0f;        // corte absoluto del golpe en Hz (0 = el del pad)
+        int64_t lenLeft = 0;        // muestras hasta el release por "length" (0 = sin limite)
+        int lenRelSamples = 1;      // release de 10 ms de "length"
+        int ctlLeft = 0;            // muestras hasta recalcular bend/filtro (cada kCtlPeriod)
+        FilterType fType = FilterType::Off;
+        bool fInit = false;
+        bool fEnvAtk = true;
+        float fEnv = 0.0f;          // envolvente AD del filtro 0..1
+        float fLog2 = 0.0f;         // log2 del corte suavizado
+        float fLastLog2 = -1.0f, fLastReso = -1.0f;
+        SvfCoef fc;
+        SvfState fl, fr;
+        float gl = 0.0f, gr = 0.0f;
+        float level = 0.0f, atkInc = 0.0f, decDec = 0.0f, relDec = 0.0f, sustain = 1.0f;
+        int relSamples = 1;
+        int fadeLeft = 0, fadeTotal = 1;
+        uint64_t age = 0;
+    };
+    struct Slot {
+        std::shared_ptr<const Sample> sample;
+        PadParams params;
+    };
+
+    static constexpr size_t kCmdCap = 1024;
+    static constexpr size_t kGarbageCap = 1024;
+    static constexpr int kPool = kMaxVoices * 2;  // 32 vivas + hasta 32 en fade de salida
+    static constexpr int kMaxRetired = 64;
+    static constexpr int kCtlPeriod = 16;  // muestras entre recalculos de bend y coeficientes del filtro
+
+    bool pushCommand(Command&& c);
+    void applyCommand(Command& c);
+    void applySetSample(int slot, std::shared_ptr<const Sample>&& np);
+    void startVoice(int slot, uint8_t vel, const HitMods& mods);
+    void updateVoiceCtl(Voice& v);
+    void releaseSlot(int slot);
+    void fadeKill(Voice& v);
+    void releaseVoice(Voice& v);
+    void sweepRetired();
+    void renderVoice(Voice& v, float* out, int frames);
+    int liveVoices() const;
+
+    // Lado control
+    std::mutex ctlMutex_;
+    size_t garbageOutstanding_ = 0;  // protegido por ctlMutex_
+    SpscQueue<Command, kCmdCap> cmdQueue_;                         // control -> audio
+    SpscQueue<std::shared_ptr<const Sample>, kGarbageCap> garbage_;  // audio -> control
+
+    // Solo hilo de audio
+    Slot slots_[kSlots];
+    Voice voices_[kPool];
+    float slotBend_[kSlots] = {};
+    float ctlCoefCut_ = 0.15f;   // suavizado del corte por recalculo (~2 ms)
+    float ctlCoefBend_ = 0.06f;  // suavizado del bend por recalculo (~5 ms)
+    std::shared_ptr<const Sample> retired_[kMaxRetired];
+    uint64_t voiceCounter_ = 0;
+    float masterCur_ = 1.0f;
+    float masterStep_ = 1.0f / 240.0f;  // pendiente máxima por muestra (5 ms por unidad)
+    float blkPkL_ = 0.0f, blkPkR_ = 0.0f;  // acumuladores del callback actual
+    bool blkClipped_ = false;
+
+    int sampleRate_ = 48000;
+    int fadeSamples_ = 144;  // 3 ms
+    std::atomic<float> masterTarget_{1.0f};
+
+    std::atomic<int> activeVoices_{0};
+    std::atomic<float> peakL_{0.0f}, peakR_{0.0f};
+    std::atomic<uint64_t> clippedBlocks_{0};
+};
+
+}  // namespace mk2

@@ -1,0 +1,236 @@
+// Groovebox: toda la lógica de mk2play (MK2 + Engine) como clase portable. Sin Windows ni Android:
+// solo C++17 estándar y la librería mk2. El anfitrión (mk2play en Windows, la app Android...)
+// abre el audio y el transporte MIDI y se los presta.
+//
+// Hilos
+//   - Audio (del anfitrión): renderAudio() -> Engine::process(out, frames, nowNs()); mide la carga.
+//   - Entrada MIDI (del transporte): pads y TODOS los controles del Engine se llaman directamente
+//     desde el callback con el mismo reloj que el audio, de modo que el orden de los comandos
+//     respeta el orden de los eventos MIDI. Nunca se envía MIDI de salida desde aquí.
+//   - UI interno (attachController con startUiThread = true): cola de eventos, LEDs, pads RGB, LCD,
+//     jog (volumen), strip (afinación), destellos (también los de la secuencia), collectGarbage.
+//   - Acciones del anfitrión (play, stop...): cualquier hilo salvo el de audio.
+//
+// Reloj: un único nowNs() (std::chrono::steady_clock: QPC en Windows, CLOCK_MONOTONIC en Android)
+// para audio y MIDI. GrooveboxOptions::clock permite inyectar otro (tests).
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "mk2/engine/engine.hpp"
+#include "mk2/transport.hpp"
+
+namespace mk2::app {
+
+// Reloj monótono en ns, común a audio y MIDI.
+std::int64_t nowNs();
+
+// Texto de ayuda de los controles del MK2 ("Controles (MK2, canal 1):" y una línea por control),
+// terminado en salto de línea. Lo reutilizan mk2play --help y la app Android.
+const char* controlsHelp();
+
+// --- Modelo de paginas (como una MPC): cada modo es una pagina con campos y un foco ---
+enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings };
+constexpr int kModeCount = 13;
+const char* modeId(Mode m);     // "main", "sample", "recin", "browse", "program", "seq", "step", "song", ...
+const char* modeTitle(Mode m);  // "MAIN", "SAMPLE", ...
+bool modeFromId(const std::string& id, Mode& out);
+
+// El boton del strip recorre TUNE -> VOL -> FOCO -> FILTER -> PITCH.
+enum class StripMode { Tune, Vol, Focus, Filter, Pitch };
+const char* stripModeId(StripMode m);  // "tune", "vol", "focus", "filter", "pitch"
+
+// Tipo de 16 LEVELS: que varia entre los 16 pads (sobre el ultimo slot seleccionado).
+enum class Levels16Type { Vel, Tune, Filter, Decay };
+const char* levels16TypeId(Levels16Type t);  // "vel", "tune", "filter", "decay"
+bool levels16TypeFromId(const std::string& id, Levels16Type& out);
+
+struct PageField {
+    std::string id, label, value;
+    bool editable = false;
+};
+struct PageView {
+    Mode mode = Mode::Main;
+    std::string title;
+    int focus = 0;
+    bool modeMenu = false;  // MODE mantenido en el MK2
+    std::vector<PageField> fields;
+};
+
+struct GrooveboxOptions {
+    double bpm = 90;       // tempo inicial (30..300)
+    bool verbose = false;  // un mensaje por golpe de pad (vía log)
+    // Mensajes informativos (sin salto de línea final) y avisos (sin el prefijo "AVISO: ").
+    // Pueden llamarse desde el hilo de UI o el de MIDI; deben ser rápidos.
+    std::function<void(const std::string&)> log;
+    std::function<void(const std::string&)> warn;
+    // Reloj inyectable en ns (vacío = nowNs()). Se usa en audio, MIDI y UI.
+    std::function<std::int64_t()> clock;
+};
+
+struct GrooveboxStatus {
+    // Secuenciador (en vivo)
+    Transport transport = Transport::Stopped;
+    double bpm = kDefaultTempo;
+    int bar = 1, beat = 1, countInBeat = 0;
+    int lengthBars = kDefaultLengthBars;
+    double loopPos = 0.0;  // posicion normalizada en el loop, 0..1 (barra de progreso)
+    float swing = 50.0f;   // 50..75 %
+    bool recordArmed = false;
+    bool erase = false;          // ERASE mantenido (MK2 o UI)
+    bool undoAvailable = false;  // hay algo que deshacer (undoDepth > 0)
+    int undoDepth = 0;           // niveles de undo disponibles (0..16)
+    int redoDepth = 0;           // niveles de redo disponibles (0..16)
+    bool redoAvailable = false;  // redoDepth > 0
+    bool quantize = false;
+    Grid quantizeGrid = Grid::Q16;
+    bool repeat = false;
+    Grid repeatGrid = Grid::Q16;
+    ClickMode clickMode = ClickMode::Off;
+    // Pads
+    int bank = 0;  // banco visible 0..7 (A..H)
+    bool fullLevel = false;
+    bool shift = false;
+    int lastPad = -1;       // 0..15 del último golpe (-1 = ninguno), MK2 o anfitrión
+    int lastBank = 0;       // banco de ese golpe
+    int lastVelocity = 0;   // velocity efectiva (tras FULL LEVEL)
+    std::string lastPadName;
+    // Audio
+    int voices = 0;
+    int cpuPercent = 0;  // carga de render suavizada, 0..100
+    int volumeDb = 0;    // -40..6
+    float meterL = 0.0f, meterR = 0.0f;
+    bool clip = false;   // CLIP reciente (1 s)
+    bool audioOk = true;
+    int sampleRate = 48000;
+    int bufferFrames = 0;
+    double latencyMs = 0.0;
+    // Controlador y mensaje temporal del LCD (vacío = ninguno)
+    bool controllerConnected = false;
+    std::string message;
+    // Paginas y pads
+    int selectedSlot = 0;                 // slot seleccionado (absoluto 0..127)
+    StripMode stripMode = StripMode::Tune;
+    bool levels16 = false;
+    Levels16Type levels16Type = Levels16Type::Vel;
+    int lcdPalette = 0;                   // 0 verde, 1 ambar, 2 azul
+    std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
+};
+
+// Datos del sample de un slot (valid = false si esta vacio).
+struct SlotSampleInfo {
+    bool valid = false;
+    std::int64_t frames = 0;
+    int sampleRate = 0;
+    int channels = 0;
+    double seconds = 0.0;
+};
+
+class Groovebox {
+public:
+    explicit Groovebox(GrooveboxOptions opt = {});
+    ~Groovebox();  // apaga limpio: para el transporte, corta las notas y suelta el controlador
+    Groovebox(const Groovebox&) = delete;
+    Groovebox& operator=(const Groovebox&) = delete;
+
+    // --- Audio (el anfitrión abre el dispositivo) ---
+    // Con el audio detenido: prepara el Engine (reinicia todo) y reaplica tempo inicial, click en
+    // modo "solo al grabar" y la compensación de latencia. Con sampleRate <= 0 usa 48000.
+    void prepareAudio(int sampleRate, int maxBlockFrames, double outputLatencyMs);
+    void setOutputLatencyMs(double ms);  // seguro con el audio en marcha
+    // Hilo de audio: Engine::process(out, frames, nowNs()) + medida de CPU. Sin locks ni reservas.
+    void renderAudio(float* outStereo, int frames);
+    // false = AUDIO OFF en el LCD y en status(). Por defecto true.
+    void setAudioOk(bool ok);
+
+    // --- Kit (tras prepareAudio, o recargar al cambiar la frecuencia) ---
+    // Kit sintetizado en los 16 slots del banco (0..7).
+    void loadTestKit(int bank = 0);
+    // Hasta 16 .wav de `dir` en el banco. Devuelve false si falla la carpeta (errors[0] describe
+    // el fallo); si no, errors lleva un mensaje por archivo fallido. `loaded` (opcional) = nº de
+    // samples cargados.
+    bool loadKitFolder(const std::string& dir, int bank, std::vector<std::string>& errors,
+                       int* loaded = nullptr);
+
+    // --- Controlador (el anfitrión abre el transporte y se lo presta; debe sobrevivir al detach) ---
+    // Crea el Device, instala el receptor, apaga pads/LEDs, envía el splash y, si startUiThread,
+    // arranca el hilo de UI. Con false el anfitrión (o un test) llama a pumpUi(). false si ya hay
+    // un controlador o el transporte no está abierto.
+    bool attachController(MidiTransport& t, bool startUiThread = true);
+    // Para el hilo de UI, apaga pads/LEDs/LCD, quita el receptor. Idempotente. Con deviceGone = true
+    // (dispositivo desenchufado) o si el transporte ya no está abierto, se salta la limpieza por MIDI.
+    void detachController(bool deviceGone = false);
+    // Un paso del bucle de UI (cola de eventos, LEDs, pads, LCD) con el reloj de las opciones.
+    // Solo para attachController(t, false); sin controlador solo actualiza el estado.
+    void pumpUi();
+
+    // Para el transporte y corta las notas (primer paso del apagado; el anfitrión deja pasar
+    // ~100 ms antes de parar el audio).
+    void silence();
+
+    // --- Acciones desde la UI anfitriona (botones en pantalla) ---
+    void play();
+    void stop();  // como el botón STOP (un segundo STOP con el transporte parado rebobina)
+    void toggleRecord();
+    void setBpm(double bpm);
+    void setBank(int bank);
+
+    // Golpes y ajustes desde la UI anfitriona (cualquier hilo salvo el de audio; mutex corto, sin
+    // bloquear). `slot` es ABSOLUTO (0..127 = banco*16 + pad). hostPadDown sigue el mismo camino que un
+    // pad del MK2 (FULL LEVEL, grabacion, repeat, erase, ultimo pad/nombre/velocity en status()).
+    void hostPadDown(int slot, int vel);
+    void hostPadUp(int slot);
+    // Golpe con modificadores explicitos (tune -24..24 st, cutoff 0..255 = 0 el del pad / log 40 Hz..18 kHz,
+    // length 0..255 = fraccion del sample). Es para que la tablet aplique ella misma 16 LEVELS (slot =
+    // el slot de 16 LEVELS); no reinterpreta el pad con 16 LEVELS. Se graba con los modificadores.
+    void hostPadDownMod(int slot, int vel, int tune, int cutoff, int length);
+    void hostToggleLevels16();                   // como el boton 16 LEVELS
+    bool hostSetLevels16Type(const std::string& id);  // "vel", "tune", "filter", "decay"
+    void hostPlayFromStart();
+    void hostToggleFullLevel();
+    // Latch desde la UI; el NOTE REPEAT mantenido del MK2 sigue activandolo (activo si cualquiera lo pide).
+    void hostSetNoteRepeat(bool active, Grid g);
+    void hostTapTempo();
+    void hostSetQuantize(bool on, Grid g);
+    void hostSetSwing(float percent);  // 50..75
+    void hostSetClickMode(int mode);   // 0 off, 1 rec, 2 on (como SHIFT+TAP)
+    void hostUndo();                   // como UNDO: un nivel (hasta 16)
+    void hostRedo();                   // como SHIFT+UNDO
+    void hostSetErase(bool held);      // como ERASE: true al pulsar, false al soltar
+    void hostClearSequence();          // como SHIFT+ERASE (deshacible)
+    void hostSetLengthBars(int bars);  // 1/2/4/8, solo parado (en marcha avisa STOP FIRST)
+
+    // --- Paginas (la fuente de verdad es Groovebox: el MK2 y la tablet llegan al mismo estado) ---
+    void setMode(Mode m);
+    bool setModeById(const std::string& id);
+    void focusField(int index);                              // solo campos editables
+    void adjustField(int index, int delta, bool fine);       // tambien enfoca ese campo
+    void fieldDefault(int index);                            // valor por defecto (tambien enfoca)
+    void pressEnter();                                       // "enter" del campo con foco
+    void toggleSlotMute(int slot);                           // slot absoluto
+    void setLcdPalette(int palette);                         // 0 verde, 1 ambar, 2 azul
+    void selectSlot(int slot);                               // selecciona sin sonar
+    PageView page() const;
+
+    // --- Info de samples (seguro desde cualquier hilo; los picos se calculan fuera del audio) ---
+    std::string slotName(int slot) const;  // "" si esta vacio
+    SlotSampleInfo slotInfo(int slot) const;
+    // Pico absoluto por bloque (0..1; estereo = media de canales). false si el slot esta vacio.
+    bool slotPeaks(int slot, int buckets, std::vector<float>& out) const;
+    // Disparos acumulados del slot (secuencia, repeat, pads); la UI destella al cambiar.
+    std::uint32_t triggerCount(int slot) const;
+
+    GrooveboxStatus status() const;  // copia; solo locks cortos
+    Engine& engine();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace mk2::app

@@ -1,0 +1,1473 @@
+// Pruebas del secuenciador (Engine + Sequence + API de audio del Sampler).
+// Mini framework copiado de test_engine.cpp. Todo offline y determinista: process() se llama
+// con hostTimeNs sintético que avanza frames/rate; los instantes exactos se verifican con el
+// hook del Engine (frame absoluto, slot, vel) y con un sample de impulso en la salida.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "mk2/engine/engine.hpp"
+#include "mk2/engine/sampler.hpp"
+#include "mk2/engine/sequence.hpp"
+
+using namespace mk2;
+
+// ---------------------------------------------------------------------------
+// Contador de reservas (solo cuenta con g_countAllocs activo)
+// ---------------------------------------------------------------------------
+static std::atomic<bool> g_countAllocs{false};
+static std::atomic<long> g_allocCount{0};
+static std::atomic<long> g_freeCount{0};
+
+void* operator new(std::size_t n) {
+    if (g_countAllocs.load(std::memory_order_relaxed)) g_allocCount.fetch_add(1);
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept {
+    if (p && g_countAllocs.load(std::memory_order_relaxed)) g_freeCount.fetch_add(1);
+    std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
+void* operator new[](std::size_t n) { return operator new(n); }
+void operator delete[](void* p) noexcept { operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { operator delete(p); }
+
+// ---------------------------------------------------------------------------
+// Framework
+// ---------------------------------------------------------------------------
+namespace {
+
+struct TestCase {
+    const char* name;
+    void (*fn)();
+};
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+struct Registrar {
+    Registrar(const char* n, void (*f)()) { registry().push_back({n, f}); }
+};
+int g_failures = 0;
+
+template <typename T>
+std::string repr(const T& v) {
+    return std::to_string(static_cast<long long>(v));
+}
+
+}  // namespace
+
+#define TEST(name)                            \
+    static void name();                       \
+    static Registrar reg_##name(#name, name); \
+    static void name()
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            ++g_failures;                                                                \
+            std::fprintf(stderr, "%s:%d: CHECK fallo: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                                \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                      \
+    do {                                                                                    \
+        const auto& va_ = (a);                                                              \
+        const auto& vb_ = (b);                                                              \
+        if (!(va_ == vb_)) {                                                                \
+            ++g_failures;                                                                   \
+            std::fprintf(stderr, "%s:%d: CHECK_EQ fallo: %s == %s\n  izq: %s\n  der: %s\n", \
+                         __FILE__, __LINE__, #a, #b, repr(va_).c_str(), repr(vb_).c_str()); \
+        }                                                                                   \
+    } while (0)
+
+#define CHECK_NEAR(a, b, tol)                                                               \
+    do {                                                                                    \
+        const double va_ = static_cast<double>(a);                                          \
+        const double vb_ = static_cast<double>(b);                                          \
+        if (!(std::fabs(va_ - vb_) <= (tol))) {                                             \
+            ++g_failures;                                                                   \
+            std::fprintf(stderr, "%s:%d: CHECK_NEAR fallo: %s ~ %s (%g vs %g, tol %g)\n",   \
+                         __FILE__, __LINE__, #a, #b, va_, vb_, static_cast<double>(tol));   \
+        }                                                                                   \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int kSr = 48000;
+constexpr double kCenter = 0.70710678118654752;  // cos(pi/4): ganancia del pan central
+
+struct Hit {
+    int64_t frame;
+    Engine::HookKind kind;
+    int slot;
+    int vel;
+};
+
+struct ModHit {
+    int64_t frame;
+    int slot;
+    HitMods m;
+};
+
+struct Rig {
+    Engine eng;
+    std::vector<Hit> hits;
+    std::vector<ModHit> modHits;  // modificadores con que suena cada NoteOn (ModHook)
+    std::vector<float> audioL;  // si capture
+    std::vector<float> buf;
+    bool capture = false;
+    bool recordHits = true;
+    int64_t frame = 0;
+    int64_t blockStart = 0;
+
+    Rig() : buf(8192 * 2) {
+        eng.prepare(kSr, 8192);
+        eng.setHook(&Rig::hook, this);
+        eng.setModHook(&Rig::modHook, this);
+        eng.setMetronome(false, false);
+    }
+    static void modHook(void* ctx, int off, int slot, const HitMods& m) {
+        Rig* r = static_cast<Rig*>(ctx);
+        if (r->recordHits) r->modHits.push_back({r->blockStart + off, slot, m});
+    }
+    static void hook(void* ctx, int off, Engine::HookKind k, int slot, int vel) {
+        Rig* r = static_cast<Rig*>(ctx);
+        if (r->recordHits) r->hits.push_back({r->blockStart + off, k, slot, vel});
+    }
+    static int64_t hostAt(int64_t f) {
+        return 1000000000LL + static_cast<int64_t>(std::llround(static_cast<double>(f) * 1e9 / kSr));
+    }
+    int64_t at(int64_t f) const { return hostAt(f); }
+
+    void run(int frames) {
+        blockStart = frame;
+        eng.process(buf.data(), frames, hostAt(frame));
+        if (capture)
+            for (int i = 0; i < frames; ++i) audioL.push_back(buf[static_cast<size_t>(2 * i)]);
+        frame += frames;
+    }
+    // Avanza hasta el frame absoluto `target` en bloques de `block`.
+    void runTo(int64_t target, int block = 441) {
+        while (frame < target) run(static_cast<int>(std::min<int64_t>(block, target - frame)));
+    }
+    std::vector<int64_t> frames(Engine::HookKind k, int slot = -1) const {
+        std::vector<int64_t> v;
+        for (const Hit& h : hits)
+            if (h.kind == k && (slot < 0 || h.slot == slot)) v.push_back(h.frame);
+        return v;
+    }
+    std::vector<Hit> hitsOf(Engine::HookKind k, int slot) const {
+        std::vector<Hit> v;
+        for (const Hit& h : hits)
+            if (h.kind == k && h.slot == slot) v.push_back(h);
+        return v;
+    }
+    // Lee la secuencia mediante copySequence mientras otro hilo "de control" espera.
+    std::vector<SeqEvent> readSeq() {
+        std::vector<SeqEvent> out;
+        std::atomic<bool> done{false};
+        bool ok = false;
+        std::thread t([&] {
+            ok = eng.copySequence(out, 5000);
+            done = true;
+        });
+        while (!done.load()) {
+            run(64);
+            std::this_thread::yield();
+        }
+        t.join();
+        CHECK(ok);
+        return out;
+    }
+};
+
+std::shared_ptr<Sample> impulse() {
+    auto s = std::make_shared<Sample>();
+    s->name = "impulse";
+    s->sampleRate = kSr;
+    s->channels = 1;
+    s->data.assign(100, 0.0f);
+    s->data[0] = 1.0f;
+    return s;
+}
+
+std::shared_ptr<Sample> makeConst(size_t frames, float value) {
+    auto s = std::make_shared<Sample>();
+    s->name = "const";
+    s->sampleRate = kSr;
+    s->channels = 1;
+    s->data.assign(frames, value);
+    return s;
+}
+
+SeqEvent ev(uint32_t tick, int slot, int vel = 127, uint32_t dur = 0) {
+    SeqEvent e;
+    e.tick = tick;
+    e.slot = static_cast<uint16_t>(slot);
+    e.vel = static_cast<uint8_t>(vel);
+    e.durTicks = dur;
+    e.pass = 0;
+    return e;
+}
+
+std::vector<int64_t> v64(std::initializer_list<int64_t> l) { return std::vector<int64_t>(l); }
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Sequence / Grid
+// ---------------------------------------------------------------------------
+TEST(grid_ticks_and_order) {
+    CHECK_EQ(static_cast<int>(Grid::Q4), 0);
+    CHECK_EQ(static_cast<int>(Grid::Q4T), 1);
+    CHECK_EQ(static_cast<int>(Grid::Q32T), 7);
+    const uint32_t want[8] = {960, 640, 480, 320, 240, 160, 120, 80};
+    for (int i = 0; i < 8; ++i) CHECK_EQ(gridTicks(static_cast<Grid>(i)), want[i]);
+    CHECK_EQ(kTicksPerBar, 3840u);
+}
+
+TEST(sequence_insert_erase_sorted) {
+    Sequence s;
+    CHECK_EQ(s.insert(ev(500, 1)), 0);
+    CHECK_EQ(s.insert(ev(100, 2)), 0);
+    CHECK_EQ(s.insert(ev(500, 3)), 2);  // tras el de su mismo tick
+    CHECK_EQ(s.insert(ev(300, 4)), 1);
+    CHECK_EQ(s.size(), 4u);
+    CHECK_EQ(s[0].slot, 2);
+    CHECK_EQ(s[1].slot, 4);
+    CHECK_EQ(s[2].slot, 1);
+    CHECK_EQ(s[3].slot, 3);
+    CHECK_EQ(s.lowerBound(300), 1u);
+    CHECK_EQ(s.lowerBound(501), 4u);
+    CHECK_EQ(s.eraseRange(100, 500, -1), 2u);  // [100,500): ticks 100 y 300
+    CHECK_EQ(s.size(), 2u);
+    CHECK_EQ(s.eraseRange(0, 1000, 3), 1u);
+    CHECK_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].slot, 1);
+    CHECK_EQ(s.eraseSlot(1), 1u);
+    CHECK(s.empty());
+    Sequence a, b;
+    a.insert(ev(10, 1));
+    a.insert(ev(20, 2));
+    b.copyFrom(a);
+    CHECK_EQ(b.size(), 2u);
+    SeqEvent tmp[4];
+    CHECK_EQ(b.copyTo(tmp, 4), 2u);
+    CHECK_EQ(tmp[1].slot, 2);
+    const SeqEvent unsorted[3] = {ev(30, 1), ev(10, 2), ev(30, 3)};
+    CHECK_EQ(b.assign(unsorted, 3), 3u);
+    CHECK_EQ(b[0].slot, 2);
+    CHECK_EQ(b[1].slot, 1);
+    CHECK_EQ(b[2].slot, 3);  // estable
+}
+
+TEST(sequence_capacity_8192_plus_1) {
+    Sequence s;
+    uint32_t x = 12345;
+    int accepted = 0, rejected = 0;
+    for (uint32_t i = 0; i < kMaxSeqEvents + 1; ++i) {
+        x = x * 1664525u + 1013904223u;
+        const int idx = s.insert(ev(x % 7680u, static_cast<int>(i % 128)));
+        if (idx >= 0) ++accepted;
+        else ++rejected;
+    }
+    CHECK_EQ(accepted, 8192);
+    CHECK_EQ(rejected, 1);
+    CHECK_EQ(s.size(), 8192u);
+    bool sorted = true;
+    for (uint32_t i = 1; i < s.size(); ++i)
+        if (s[i].tick < s[i - 1].tick) sorted = false;
+    CHECK(sorted);
+    // Lo que no cabe no corrompe: sigue pudiendo borrar e insertar.
+    CHECK(s.insert(ev(1, 1)) < 0);
+    s.removeAt(0);
+    CHECK_EQ(s.size(), 8191u);
+    CHECK(s.insert(ev(1, 1)) >= 0);
+    CHECK_EQ(s.size(), 8192u);
+}
+
+// ---------------------------------------------------------------------------
+// Sampler: API de audio sin cola y sub-bloques
+// ---------------------------------------------------------------------------
+TEST(sampler_noteOnNow_exact_offset) {
+    Sampler sm;
+    sm.prepare(kSr, 256);
+    sm.setSample(0, impulse());
+    std::vector<float> buf(2 * 128, 0.0f);
+    sm.beginBlock();  // aplica setSample
+    sm.renderPart(buf.data(), 37);
+    sm.noteOnNow(0, 127);
+    sm.renderPart(buf.data() + 2 * 37, 91);
+    for (int i = 0; i < 128; ++i) {
+        const double want = (i == 37) ? kCenter : 0.0;
+        CHECK_NEAR(buf[static_cast<size_t>(2 * i)], want, 1e-5);
+        CHECK_NEAR(buf[static_cast<size_t>(2 * i + 1)], want, 1e-5);
+    }
+    sm.noteOnNow(0, 0);   // vel 0 = noteOff, no revienta
+    sm.noteOnNow(-1, 5);  // slot inválido
+    sm.noteOffNow(999);
+}
+
+TEST(sampler_chunked_render_equals_single_block) {
+    std::vector<float> a(2 * 1000), b(2 * 1000);
+    for (int pass = 0; pass < 2; ++pass) {
+        Sampler sm;
+        sm.prepare(kSr, 1000);
+        auto s = std::make_shared<Sample>();
+        s->sampleRate = 44100;
+        s->channels = 1;
+        for (int i = 0; i < 5000; ++i) s->data.push_back(0.5f * std::sin(0.05f * static_cast<float>(i)));
+        sm.setSample(3, s);
+        sm.setMasterGainDb(-9.0f);  // la rampa master no debe depender del troceo
+        sm.noteOn(3, 100);
+        std::vector<float>& o = pass == 0 ? a : b;
+        if (pass == 0) {
+            sm.render(o.data(), 1000);
+        } else {
+            sm.beginBlock();
+            int pos = 0;
+            for (int n : {1, 7, 300, 2, 690}) {
+                sm.renderPart(o.data() + 2 * pos, n);
+                pos += n;
+            }
+            CHECK_EQ(pos, 1000);
+        }
+    }
+    bool same = true;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i]) same = false;
+    CHECK(same);
+}
+
+TEST(sampler_stats_accumulate_per_callback) {
+    Sampler sm;
+    sm.prepare(kSr, 256);
+    auto s = makeConst(100, 0.8f);
+    sm.setSample(0, s);
+    std::vector<float> buf(2 * 256);
+    sm.noteOn(0, 127);
+    sm.beginBlock();
+    sm.renderPart(buf.data(), 50);  // suena
+    const float pk1 = sm.peakL();
+    CHECK(pk1 > 0.5f);
+    sm.renderPart(buf.data() + 100, 150);  // el resto: silencio
+    CHECK(sm.peakL() >= pk1);              // el pico del callback se conserva
+    // Saturación: un callback troceado cuenta un solo bloque.
+    Sampler sm2;
+    sm2.prepare(kSr, 256);
+    for (int i = 0; i < 32; ++i) {
+        sm2.setSample(i, makeConst(1000, 0.2f));
+        sm2.noteOn(i, 127);
+    }
+    sm2.beginBlock();
+    sm2.renderPart(buf.data(), 100);
+    sm2.renderPart(buf.data() + 200, 100);
+    CHECK_EQ(sm2.clippedBlocks(), static_cast<uint64_t>(1));
+}
+
+// ---------------------------------------------------------------------------
+// Reproducción exacta
+// ---------------------------------------------------------------------------
+TEST(play_exact_sample_offsets_any_block_size) {
+    for (int mode = 0; mode < 3; ++mode) {
+        Rig r;
+        r.capture = true;
+        r.eng.sampler().setSample(0, impulse());
+        r.eng.setTempo(120.0);
+        const SeqEvent evs[3] = {ev(0, 0), ev(960, 0), ev(1920, 0)};
+        CHECK(r.eng.loadSequence(evs, 3));
+        r.eng.play();
+        uint32_t lcg = 777;
+        while (r.frame < 60000) {
+            int n = 128;
+            if (mode == 1) n = 441;
+            if (mode == 2) {
+                lcg = lcg * 1664525u + 1013904223u;
+                n = 1 + static_cast<int>((lcg >> 16) % 1000u);
+            }
+            r.run(n);
+        }
+        CHECK(r.frames(Engine::HookKind::NoteOn) == v64({0, 24000, 48000}));
+        // El impulso aparece exactamente en esas muestras del audio de salida.
+        for (size_t i = 0; i < r.audioL.size(); ++i) {
+            const bool spike = i == 0 || i == 24000 || i == 48000;
+            if (spike) CHECK_NEAR(r.audioL[i], kCenter, 1e-5);
+            else if (std::fabs(r.audioL[i]) > 1e-6f) {
+                CHECK_EQ(static_cast<int>(i), -1);
+                break;
+            }
+        }
+    }
+}
+
+TEST(play_loop_wrap_last_tick_and_zero) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    const SeqEvent evs[2] = {ev(0, 0), ev(7679, 0)};
+    r.eng.loadSequence(evs, 2);
+    r.eng.play();
+    r.runTo(384100, 441);
+    // lazo = 7680 ticks = 192000 muestras; tick 7679 = muestra 191975.
+    CHECK(r.frames(Engine::HookKind::NoteOn) == v64({0, 191975, 192000, 383975, 384000}));
+}
+
+TEST(play_tempo_change_keeps_coherence) {
+    // Bloques de 500: el cambio entra en la muestra 30000 (tick 1200 a 120 BPM).
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        const SeqEvent evs[4] = {ev(0, 0), ev(960, 0), ev(1920, 0), ev(2880, 0)};
+        r.eng.loadSequence(evs, 4);
+        r.eng.play();
+        r.runTo(30000, 500);
+        r.eng.setTempo(60.0);  // 0,02 ticks/muestra
+        r.runTo(140000, 500);
+        // 1920 -> 30000 + 720/0.02 = 66000; 2880 -> 66000 + 960/0.02 = 114000
+        CHECK(r.frames(Engine::HookKind::NoteOn) == v64({0, 24000, 66000, 114000}));
+    }
+    // Bloques de 441: el cambio entra en 29988 (tick 1199,52).
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        const SeqEvent evs[3] = {ev(0, 0), ev(960, 0), ev(1920, 0)};
+        r.eng.loadSequence(evs, 3);
+        r.eng.play();
+        r.runTo(29988, 441);
+        r.eng.setTempo(240.0);  // 0,08 ticks/muestra
+        r.runTo(60000, 441);
+        const int64_t want = 29988 + static_cast<int64_t>(std::ceil((1920.0 - 29988 * 0.04) / 0.08 - 1e-6));
+        CHECK(r.frames(Engine::HookKind::NoteOn) == v64({0, 24000, want}));
+    }
+}
+
+TEST(play_note_duration_schedules_noteoff) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    const SeqEvent evs[1] = {ev(960, 7, 100, 480)};  // dura 480 ticks = 12000 muestras
+    r.eng.loadSequence(evs, 1);
+    r.eng.play();
+    r.runTo(60000, 300);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 7) == v64({24000}));
+    CHECK(r.frames(Engine::HookKind::NoteOff, 7) == v64({36000}));
+}
+
+TEST(transport_stop_rewind_and_notes_off) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.sampler().setSample(0, makeConst(kSr * 2, 0.5f));
+    const SeqEvent evs[1] = {ev(0, 0)};
+    r.eng.loadSequence(evs, 1);
+    r.eng.play();
+    r.runTo(10000, 500);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Playing);
+    CHECK(r.eng.snapshotStatus().tick == 400u);
+    r.eng.stop();
+    r.run(500);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Stopped);
+    CHECK_EQ(r.eng.snapshotStatus().tick, 400u);  // stop no rebobina
+    CHECK(r.eng.sampler().activeVoices() == 1);   // la muestra OneShot sigue sonando
+    r.eng.stopAndRewind();                         // segundo stop
+    r.run(500);
+    CHECK_EQ(r.eng.snapshotStatus().tick, 0u);
+    r.run(500);
+    CHECK_EQ(r.eng.sampler().activeVoices(), 0);
+    r.eng.play();  // continúa desde 0
+    r.run(500);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Playing);
+    r.eng.playFromStart();
+    r.run(1);
+    CHECK(r.eng.snapshotStatus().tick == 0u);
+    // setLengthBars solo con el transporte parado
+    r.eng.setLengthBars(1);
+    r.run(10);
+    CHECK_EQ(r.eng.snapshotStatus().lengthBars, 2);
+    r.eng.stop();
+    r.eng.setLengthBars(3);  // inválido
+    r.run(10);
+    CHECK_EQ(r.eng.snapshotStatus().lengthBars, 2);
+    r.eng.setLengthBars(8);
+    r.run(10);
+    CHECK_EQ(r.eng.snapshotStatus().lengthBars, 8);
+    CHECK_EQ(r.eng.snapshotStatus().loopTicks, 8u * 3840u);
+}
+
+// ---------------------------------------------------------------------------
+// Grabación
+// ---------------------------------------------------------------------------
+namespace {
+
+// Rig grabando desde el inicio (sin cuenta previa) a 120 BPM.
+void startRecording(Rig& r) {
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, false);
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+}
+
+// Pulsa un pad en un frame absoluto (avanza hasta ahí) y deja la pulsación en cola.
+void hitAt(Rig& r, int64_t frame, int slot, uint8_t vel = 100) {
+    r.runTo(frame, 1000);
+    r.eng.padDown(slot, vel, r.at(frame));
+}
+
+}  // namespace
+
+TEST(record_tick_with_and_without_latency_compensation) {
+    for (int lat = 0; lat < 2; ++lat) {
+        Rig r;
+        startRecording(r);
+        if (lat) r.eng.setLatencyCompensationMs(10.0);  // 480 muestras = 19,2 ticks
+        hitAt(r, 10000, 3, 100);                         // 10000 * 0,04 = tick 400
+        r.run(1000);
+        // El pad suena de inmediato en el offset de su timestamp (frame 10000).
+        CHECK(r.frames(Engine::HookKind::NoteOn, 3) == v64({10000}));
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(1));
+        if (s.size() == 1) {
+            CHECK_EQ(s[0].tick, lat ? 381u : 400u);  // 380,8 -> 381
+            CHECK_EQ(s[0].slot, 3);
+            CHECK_EQ(s[0].vel, 100);
+            CHECK_EQ(s[0].durTicks, 0u);
+        }
+    }
+}
+
+TEST(record_mid_block_timestamp_offsets_sound_and_tick) {
+    Rig r;
+    startRecording(r);
+    r.runTo(9000, 1000);
+    r.eng.padDown(2, 90, r.at(10000));  // cae a 1000 muestras dentro del siguiente bloque
+    r.run(3000);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 2) == v64({10000}));
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].tick, 400u);
+    // Un timestamp anterior al bloque suena en el offset 0 del siguiente process.
+    Rig q;
+    startRecording(q);
+    q.runTo(5000, 1000);
+    q.eng.padDown(2, 90, q.at(4500));
+    q.run(1000);
+    CHECK(q.frames(Engine::HookKind::NoteOn, 2) == v64({5000}));
+    q.eng.stop();
+    const auto s2 = q.readSeq();
+    if (s2.size() == 1) CHECK_EQ(s2[0].tick, 180u);  // 4500 * 0,04: el tick sí refleja el instante real
+}
+
+TEST(record_quantize_16_8t_and_swing) {
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.setQuantize(true, Grid::Q16);  // 240 ticks
+        hitAt(r, 6250, 1);                   // tick 250 -> 240
+        hitAt(r, 11750, 2);                  // tick 470 -> 480
+        r.run(1000);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(2));
+        if (s.size() == 2) {
+            CHECK_EQ(s[0].tick, 240u);
+            CHECK_EQ(s[1].tick, 480u);
+        }
+    }
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.setQuantize(true, Grid::Q8T);  // 320 ticks
+        hitAt(r, 11750, 1);                  // 470 -> 320
+        hitAt(r, 13000, 2);                  // 520 -> 640 (|520-640|=120 < |520-320|=200)
+        r.run(1000);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(2));
+        if (s.size() == 2) {
+            CHECK_EQ(s[0].tick, 320u);
+            CHECK_EQ(s[1].tick, 640u);
+        }
+    }
+    {
+        Rig r;  // swing 66 % en 1/16: los pasos impares se retrasan 0,32 * 240 = 76,8 ticks
+        startRecording(r);
+        r.eng.setQuantize(true, Grid::Q16);
+        r.eng.setSwing(66.0f);
+        hitAt(r, 8000, 1);   // tick 320 -> paso 1 (impar) en 316,8 -> 317
+        hitAt(r, 12500, 2);  // tick 500 -> paso 2 (par) en 480
+        hitAt(r, 19000, 3);  // tick 760 -> paso 3 (impar) en 720+76,8 = 796,8 -> 797 (|760-797|<|760-720|... ver abajo)
+        r.run(1000);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(3));
+        if (s.size() == 3) {
+            CHECK_EQ(s[0].tick, 317u);
+            CHECK_EQ(s[1].tick, 480u);
+            // candidatos: 480, 796,8 (paso 3), 960: 760 queda a 36,8 de 796,8 y a 200 de 960
+            CHECK_EQ(s[2].tick, 797u);
+        }
+    }
+}
+
+TEST(record_not_retriggered_in_same_pass_but_next_lap) {
+    Rig r;
+    startRecording(r);
+    hitAt(r, 10000, 3, 100);
+    r.runTo(205000, 441);
+    // 1) suena al pulsar (frame 10000); 2) NO se redispara en la misma pasada; 3) sí en la
+    // siguiente vuelta: 192000 + 10000.
+    CHECK(r.frames(Engine::HookKind::NoteOn, 3) == v64({10000, 202000}));
+}
+
+TEST(record_noteon_pad_records_duration) {
+    Rig r;
+    PadParams p;
+    p.mode = PadParams::NoteOn;
+    r.eng.sampler().setPadParams(3, p);
+    startRecording(r);
+    hitAt(r, 10000, 3, 100);
+    r.runTo(12400, 400);
+    r.eng.padUp(3, r.at(12400));
+    r.runTo(205000, 441);
+    CHECK(r.frames(Engine::HookKind::NoteOff, 3).size() >= 2);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].durTicks, 96u);  // 2400 muestras * 0,04
+    // En la vuelta siguiente el noteOff cae a 204400.
+    const auto offs = r.frames(Engine::HookKind::NoteOff, 3);
+    CHECK(std::find(offs.begin(), offs.end(), 204400) != offs.end());
+    CHECK(std::find(offs.begin(), offs.end(), 12400) != offs.end());
+}
+
+TEST(record_oneshot_pad_keeps_zero_duration) {
+    Rig r;
+    startRecording(r);
+    hitAt(r, 10000, 3, 100);
+    r.runTo(12400, 400);
+    r.eng.padUp(3, r.at(12400));
+    r.run(100);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].durTicks, 0u);
+}
+
+TEST(pad_sounds_immediately_when_stopped_and_not_recorded) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.run(1000);
+    r.eng.padDown(9, 77, r.at(1000));
+    r.run(1000);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 9) == v64({1000}));
+    CHECK_EQ(r.hitsOf(Engine::HookKind::NoteOn, 9)[0].vel, 77);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Note repeat
+// ---------------------------------------------------------------------------
+TEST(note_repeat_running_6000_samples_with_pressure) {
+    for (int withPressure = 0; withPressure < 2; ++withPressure) {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setNoteRepeat(true, Grid::Q16);
+        r.eng.play();
+        r.runTo(1000, 1000);
+        r.eng.padDown(5, 80, r.at(1000));
+        r.runTo(3000, 1000);
+        if (withPressure) r.eng.padPressure(5, 100);
+        r.runTo(30000, 441);
+        r.eng.padUp(5, r.at(30000));
+        r.runTo(40000, 441);
+        const auto h = r.hitsOf(Engine::HookKind::NoteOn, 5);
+        // alineado al loop: tick 40 -> el primer golpe cae en el tick 240 = muestra 6000
+        // padUp en la muestra 30000 se ejecuta antes que el golpe de ese instante: 4 golpes
+        CHECK_EQ(h.size(), static_cast<size_t>(4));
+        std::vector<int64_t> fr;
+        for (const Hit& x : h) fr.push_back(x.frame);
+        for (size_t i = 0; i < fr.size(); ++i) CHECK_EQ(fr[i], 6000 * static_cast<int64_t>(i + 1));
+        for (const Hit& x : h) CHECK_EQ(x.vel, withPressure ? 100 : 80);
+        // Soltar el pad corta el repeat.
+        CHECK(r.frames(Engine::HookKind::NoteOff, 5).size() >= 1);
+    }
+}
+
+TEST(note_repeat_stopped_free_clock_6000_samples) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setNoteRepeat(true, Grid::Q16);
+    r.runTo(1000, 1000);
+    r.eng.padDown(5, 80, r.at(1000));
+    r.runTo(3000, 1000);
+    r.eng.padPressure(5, 100);
+    r.runTo(26000, 333);
+    r.eng.padUp(5, r.at(26000));
+    r.runTo(40000, 333);
+    const auto h = r.hitsOf(Engine::HookKind::NoteOn, 5);
+    // El reloj libre arranca en el primer pad: 1000, 7000, 13000, 19000, 25000
+    CHECK_EQ(h.size(), static_cast<size_t>(5));
+    for (size_t i = 0; i < h.size(); ++i) CHECK_EQ(h[i].frame, 1000 + 6000 * static_cast<int64_t>(i));
+    if (h.size() == 5) {
+        CHECK_EQ(h[0].vel, 80);  // sin presión previa: velocity inicial
+        CHECK_EQ(h[1].vel, 100);
+        CHECK_EQ(h[4].vel, 100);
+    }
+    // Nada se grabó (parado).
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+}
+
+TEST(note_repeat_is_recorded_when_recording) {
+    Rig r;
+    startRecording(r);
+    r.eng.setNoteRepeat(true, Grid::Q16);
+    r.runTo(100, 100);
+    r.eng.padDown(4, 90, r.at(100));
+    r.runTo(30000, 441);
+    r.eng.padUp(4, r.at(30000));
+    r.run(100);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    // golpes en los ticks 240, 480, 720, 960 (muestras 6000..24000); el de 30000 lo gana el padUp
+    CHECK_EQ(s.size(), static_cast<size_t>(4));
+    for (size_t i = 0; i < s.size(); ++i) CHECK_EQ(s[i].tick, 240u * (static_cast<uint32_t>(i) + 1));
+}
+
+// ---------------------------------------------------------------------------
+// Cuenta previa y metrónomo
+// ---------------------------------------------------------------------------
+TEST(countin_four_clicks_then_record_and_count_in_hits_not_recorded) {
+    Rig r;
+    r.capture = true;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, true);  // sin click durante grabación; cuenta previa sí
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+    r.runTo(50000, 441);
+    CHECK(r.eng.snapshotStatus().transport == Transport::CountIn);
+    CHECK_EQ(r.eng.snapshotStatus().countInBeat, 3u);  // 50000/24000 = 2,08 -> tiempo 3
+    r.eng.padDown(6, 100, r.at(50000));  // durante la cuenta previa
+    r.runTo(100000, 441);
+    // 4 clicks exactos: compás completo = 96000 muestras
+    CHECK(r.frames(Engine::HookKind::Click) == v64({0, 24000, 48000, 72000}));
+    CHECK(r.eng.snapshotStatus().transport == Transport::Recording);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);  // el golpe de la cuenta previa no se grabó
+    CHECK(r.frames(Engine::HookKind::NoteOn, 6) == v64({50000}));  // pero sí sonó
+    // acento solo en el primero
+    CHECK_EQ(r.hits[0].kind == Engine::HookKind::Click ? r.hits[0].slot : -1, 1);
+    int accents = 0;
+    for (const Hit& h : r.hits)
+        if (h.kind == Engine::HookKind::Click && h.slot == 1) ++accents;
+    CHECK_EQ(accents, 1);
+    // el click se oye: nivel ~ -12 dBFS
+    float pk = 0.0f;
+    for (size_t i = 0; i < 720; ++i) pk = std::max(pk, std::fabs(r.audioL[i]));
+    CHECK(pk > 0.2f && pk <= 0.26f);
+    // Tras la cuenta previa se graba, con tick relativo al inicio (96000 -> tick 0)
+    hitAt(r, 100000, 6);
+    r.run(1000);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].tick, 160u);
+    CHECK_EQ(r.frames(Engine::HookKind::Click).size(), static_cast<size_t>(4));
+}
+
+TEST(metronome_click_modes_off_reconly_always) {
+    // RecOnly: sin click al reproducir; click al pasar a grabar (en el siguiente tiempo).
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setMetronome(ClickMode::RecOnly, false);
+        r.eng.play();
+        r.runTo(60000, 441);
+        CHECK_EQ(r.frames(Engine::HookKind::Click).size(), static_cast<size_t>(0));
+        CHECK(r.eng.snapshotStatus().clickMode == ClickMode::RecOnly);
+        r.eng.setRecordArmed(true);  // en marcha: Playing -> Recording
+        r.run(441);
+        CHECK(r.eng.snapshotStatus().transport == Transport::Recording);
+        r.runTo(130000, 441);
+        CHECK(r.frames(Engine::HookKind::Click) == v64({72000, 96000, 120000}));
+        r.eng.setRecordArmed(false);  // vuelve a Playing: se acaban los clicks
+        r.run(441);
+        const size_t n = r.frames(Engine::HookKind::Click).size();
+        r.runTo(250000, 441);
+        CHECK_EQ(r.frames(Engine::HookKind::Click).size(), n);
+    }
+    // Always: click tanto al reproducir como al grabar.
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setMetronome(ClickMode::Always, false);
+        r.eng.play();
+        r.runTo(60000, 441);
+        CHECK(r.frames(Engine::HookKind::Click) == v64({0, 24000, 48000}));
+        r.eng.setRecordArmed(true);
+        r.run(441);
+        r.runTo(100000, 441);
+        CHECK(r.frames(Engine::HookKind::Click) == v64({0, 24000, 48000, 72000, 96000}));
+        CHECK(r.eng.snapshotStatus().clickMode == ClickMode::Always);
+    }
+    // Off con cuenta previa: 4 clicks de la cuenta y ninguno después, ni grabando.
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setMetronome(ClickMode::Off, true);
+        r.eng.setRecordArmed(true);
+        r.eng.play();
+        r.runTo(250000, 441);
+        CHECK(r.eng.snapshotStatus().transport == Transport::Recording);
+        CHECK(r.frames(Engine::HookKind::Click) == v64({0, 24000, 48000, 72000}));
+        CHECK(r.eng.snapshotStatus().clickMode == ClickMode::Off);
+    }
+    // RecOnly con cuenta previa: cuenta + clicks grabando.
+    {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setMetronome(ClickMode::RecOnly, true);
+        r.eng.setRecordArmed(true);
+        r.eng.play();
+        r.runTo(130000, 441);
+        CHECK(r.frames(Engine::HookKind::Click) == v64({0, 24000, 48000, 72000, 96000, 120000}));
+    }
+}
+
+TEST(metronome_click_pitch_and_accent_while_playing) {
+    Rig r;
+    r.capture = true;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(true, false);
+    r.eng.play();
+    r.runTo(100000, 441);
+    const auto c = r.frames(Engine::HookKind::Click);
+    CHECK(c == v64({0, 24000, 48000, 72000, 96000}));
+    CHECK_EQ(r.hits[0].slot, 1);
+    CHECK_EQ(r.hits[1].slot, 0);
+    CHECK_EQ(r.hits[4].slot, 1);  // tiempo 1 del compás siguiente
+    auto crossings = [&](size_t from) {
+        int n = 0;
+        for (size_t i = from + 1; i < from + 720; ++i)
+            if ((r.audioL[i - 1] < 0.0f) != (r.audioL[i] < 0.0f)) ++n;
+        return n;
+    };
+    CHECK_NEAR(crossings(0), 45, 3);      // 1500 Hz durante 15 ms
+    CHECK_NEAR(crossings(24000), 30, 3);  // 1000 Hz
+}
+
+// ---------------------------------------------------------------------------
+// Erase, undo, capacidad
+// ---------------------------------------------------------------------------
+TEST(erase_only_held_slot_in_traversed_span) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    std::vector<SeqEvent> evs;
+    for (uint32_t b = 0; b < 8; ++b) {
+        evs.push_back(ev(b * 960, 1));
+        evs.push_back(ev(b * 960, 2));
+    }
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.eng.play();
+    r.runTo(30000, 441);  // tick 1200
+    r.eng.setErase(true);
+    r.eng.padDown(1, 100, r.at(30000));
+    r.runTo(82000, 441);  // tick 3280: pasan los ticks 1920 y 2880
+    r.eng.setErase(false);
+    r.eng.padUp(1, r.at(82000));
+    r.runTo(110000, 441);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1) == v64({0, 24000, 96000}));  // 0, 960, 3840
+    CHECK_EQ(r.frames(Engine::HookKind::NoteOn, 2).size(), static_cast<size_t>(5));  // ticks 0..3840 intactos
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 14u);
+    CHECK(r.eng.snapshotStatus().undoAvailable);
+    // El pad en erase no sonó.
+    for (const Hit& h : r.hitsOf(Engine::HookKind::NoteOn, 1)) CHECK(h.frame != 30000);
+    // undo restaura (los eventos borrados son solo del slot 1)
+    r.eng.stop();
+    r.eng.undo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 16u);
+}
+
+TEST(undo_redo_pass_and_clear) {
+    Rig r;
+    startRecording(r);
+    hitAt(r, 1000, 1);
+    hitAt(r, 2000, 2);
+    hitAt(r, 3000, 3);
+    r.runTo(10000, 1000);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 3u);
+    // Segunda pasada: una nota más
+    r.runTo(192000 + 500, 1000);
+    hitAt(r, 192000 + 600, 4);
+    r.run(1000);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    r.eng.undo();  // deshace SOLO la segunda pasada
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 3u);
+    r.eng.redo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    r.eng.clearSequence();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+    CHECK(r.eng.snapshotStatus().undoAvailable);
+    r.eng.undo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    r.eng.redo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+}
+
+TEST(slot_mute_silences_live_sequence_repeat_and_recording) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    const std::vector<SeqEvent> evs = {ev(0, 1), ev(960, 1), ev(0, 2)};
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.eng.setSlotMute(1, true);
+    r.eng.play();
+    r.runTo(60000, 441);  // pasa el tick 960 (24000) del slot 1
+    CHECK(r.eng.slotMuted(1));
+    CHECK(!r.eng.slotMuted(2));
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1).empty());     // secuencia silenciada
+    CHECK(!r.frames(Engine::HookKind::NoteOn, 2).empty());    // el resto suena
+    // En vivo
+    r.eng.padDown(1, 100, r.at(r.frame));
+    r.run(441);
+    r.eng.padUp(1, r.at(r.frame));
+    r.run(441);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1).empty());
+    // Repeat
+    r.eng.stop();
+    r.eng.setNoteRepeat(true, Grid::Q16);
+    r.eng.padDown(1, 100, r.at(r.frame));
+    r.runTo(r.frame + 12000, 441);
+    r.eng.padUp(1, r.at(r.frame));
+    r.run(441);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1).empty());
+    r.eng.setNoteRepeat(false, Grid::Q16);
+    // Sin grabar los golpes silenciados
+    r.eng.playFromStart();
+    r.eng.setRecordArmed(true);
+    r.run(441);
+    r.eng.padDown(1, 100, r.at(r.frame));
+    r.run(441);
+    r.eng.padUp(1, r.at(r.frame));
+    r.run(441);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 3u);  // los 3 de la secuencia, ninguno nuevo
+    // Quitar el mute: vuelve a sonar y a grabarse
+    r.eng.setSlotMute(1, false);
+    r.run(64);
+    CHECK(!r.eng.slotMuted(1));
+    r.eng.padDown(1, 100, r.at(r.frame));
+    r.run(441);
+    CHECK(!r.frames(Engine::HookKind::NoteOn, 1).empty());
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+}
+
+TEST(locate_moves_playhead_without_stopping) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.play();
+    r.runTo(30000, 441);  // tick ~1200
+    CHECK(r.eng.snapshotStatus().tick > 1000u);
+    r.eng.locate(0);
+    r.run(100);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Playing);
+    CHECK(r.eng.snapshotStatus().tick < 10u);
+    r.eng.locate(3840);  // un compas
+    r.run(100);
+    CHECK(r.eng.snapshotStatus().tick >= 3840u && r.eng.snapshotStatus().tick < 3850u);
+    r.eng.locate(999999);  // se limita al loop
+    r.run(10);
+    CHECK(r.eng.snapshotStatus().tick < 2u * kTicksPerBar);
+    // Parado: mueve el cabezal sin arrancar
+    r.eng.stop();
+    r.eng.locate(960);
+    r.run(10);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Stopped);
+    CHECK_EQ(r.eng.snapshotStatus().tick, 960u);
+}
+
+TEST(erase_slot_removes_events_with_undo) {
+    Rig r;
+    const std::vector<SeqEvent> evs = {ev(0, 1), ev(960, 2), ev(1920, 1), ev(2880, 3)};
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    r.eng.eraseSlot(1);
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 2u);
+    r.eng.eraseSlot(9);  // sin eventos: no cambia nada
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 2u);
+    r.eng.undo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+}
+
+TEST(undo_without_snapshot_is_noop) {
+    Rig r;
+    r.eng.undo();
+    r.run(64);
+    CHECK(!r.eng.snapshotStatus().undoAvailable);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+}
+
+TEST(multi_level_undo_redo_16_levels) {
+    Rig r;
+    // 20 operaciones: la i deja i eventos en la secuencia (cada una guarda un snapshot de undo).
+    for (uint32_t i = 1; i <= 20; ++i) {
+        std::vector<SeqEvent> evs;
+        for (uint32_t k = 0; k < i; ++k) evs.push_back(ev(k * 10, 1));
+        CHECK(r.eng.loadSequence(evs.data(), evs.size()));
+        r.run(64);
+        CHECK_EQ(r.eng.snapshotStatus().eventCount, i);
+    }
+    auto st = r.eng.snapshotStatus();
+    CHECK_EQ(st.undoDepth, 16);  // de 20 snapshots solo se conservan los 16 mas recientes
+    CHECK_EQ(st.redoDepth, 0);
+    CHECK(st.undoAvailable);
+    for (int i = 1; i <= 16; ++i) {  // restauran en orden inverso
+        r.eng.undo();
+        r.run(64);
+        st = r.eng.snapshotStatus();
+        CHECK_EQ(st.eventCount, static_cast<uint32_t>(20 - i));
+        CHECK_EQ(st.undoDepth, 16 - i);
+        CHECK_EQ(st.redoDepth, i);
+    }
+    r.eng.undo();  // el 17: no hay mas niveles
+    r.run(64);
+    st = r.eng.snapshotStatus();
+    CHECK_EQ(st.eventCount, 4u);
+    CHECK_EQ(st.undoDepth, 0);
+    CHECK_EQ(st.redoDepth, 16);
+    CHECK(!st.undoAvailable);
+    for (uint32_t i = 1; i <= 3; ++i) {  // redo rehace en orden
+        r.eng.redo();
+        r.run(64);
+        CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u + i);
+    }
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 3);
+    CHECK_EQ(r.eng.snapshotStatus().redoDepth, 13);
+    // Un cambio nuevo vacia la pila de redo
+    const std::vector<SeqEvent> two = {ev(0, 1), ev(100, 2)};
+    CHECK(r.eng.loadSequence(two.data(), two.size()));
+    r.run(64);
+    st = r.eng.snapshotStatus();
+    CHECK_EQ(st.eventCount, 2u);
+    CHECK_EQ(st.redoDepth, 0);
+    CHECK_EQ(st.undoDepth, 4);
+    r.eng.redo();  // nada que rehacer
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 2u);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 4);
+}
+
+TEST(undo_levels_one_snapshot_per_pass_erase_slot_and_clear) {
+    Rig r;
+    startRecording(r);
+    hitAt(r, 1000, 1);
+    hitAt(r, 2000, 2);
+    hitAt(r, 3000, 3);
+    r.runTo(10000, 1000);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 1);  // una sola pasada = un snapshot
+    r.runTo(192000 + 500, 1000);
+    hitAt(r, 192000 + 600, 4);
+    hitAt(r, 192000 + 2600, 5);
+    r.run(1000);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 2);  // la segunda pasada, otro (aunque anada 2 notas)
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 5u);
+    r.eng.stop();
+    r.eng.eraseSlot(2);
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 3);
+    r.eng.eraseSlot(99);  // sin eventos: no guarda snapshot
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 3);
+    r.eng.clearSequence();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 4);
+    r.eng.clearSequence();  // ya vacia: no guarda snapshot
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 4);
+    for (int i = 0; i < 4; ++i) r.eng.undo();
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);  // el primer snapshot (secuencia vacia)
+    CHECK_EQ(r.eng.snapshotStatus().redoDepth, 4);
+}
+
+TEST(hit_mods_are_recorded_replayed_clamped_and_kept_by_note_repeat) {
+    Rig r;
+    r.eng.sampler().setSample(1, impulse());
+    r.eng.sampler().setSample(2, impulse());
+    startRecording(r);
+    HitMods m;
+    m.tune = -5;
+    m.cutoff = 120;
+    m.length = 77;
+    r.runTo(10000, 1000);
+    r.eng.padDown(1, 100, m, r.at(10000));
+    r.run(1000);
+    r.eng.padUp(1, r.at(r.frame));
+    r.runTo(20000, 1000);
+    r.eng.padDown(2, 90, r.at(20000));  // sin modificadores
+    r.run(1000);
+    // En vivo suena con los modificadores del golpe
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(2));
+    if (r.modHits.size() == 2) {
+        CHECK_EQ(r.modHits[0].slot, 1);
+        CHECK_EQ(r.modHits[0].frame, 10000);
+        CHECK(r.modHits[0].m.tune == -5 && r.modHits[0].m.cutoff == 120 && r.modHits[0].m.length == 77);
+        CHECK(r.modHits[1].m.tune == 0 && r.modHits[1].m.cutoff == 0 && r.modHits[1].m.length == 0);
+    }
+    // Y se graban con el evento
+    r.eng.stop();
+    const auto seq = r.readSeq();
+    CHECK_EQ(seq.size(), static_cast<size_t>(2));
+    if (seq.size() == 2) {
+        CHECK(seq[0].slot == 1 && seq[0].tune == -5 && seq[0].cutoff == 120 && seq[0].length == 77);
+        CHECK(seq[1].slot == 2 && seq[1].tune == 0 && seq[1].cutoff == 0 && seq[1].length == 0);
+    }
+    // La reproduccion usa los mismos modificadores
+    r.eng.setRecordArmed(false);
+    r.eng.playFromStart();
+    r.modHits.clear();
+    r.runTo(r.frame + 40000, 441);
+    int seen = 0;
+    for (const auto& h : r.modHits) {
+        if (h.slot == 1) {
+            ++seen;
+            CHECK(h.m.tune == -5 && h.m.cutoff == 120 && h.m.length == 77);
+        } else if (h.slot == 2) {
+            CHECK(h.m.tune == 0 && h.m.cutoff == 0 && h.m.length == 0);
+        }
+    }
+    CHECK(seen >= 1);
+    // Los modificadores de tune se limitan a +-24
+    r.eng.stop();
+    r.modHits.clear();
+    HitMods big;
+    big.tune = 99;
+    r.eng.padDown(1, 100, big, r.at(r.frame));
+    r.run(256);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+    if (!r.modHits.empty()) CHECK_EQ(r.modHits[0].m.tune, 24);
+}
+
+TEST(note_repeat_uses_the_mods_of_the_hit_that_started_it) {
+    Rig r;
+    r.eng.sampler().setSample(1, impulse());
+    r.eng.sampler().setSample(2, impulse());
+    startRecording(r);
+    r.eng.setNoteRepeat(true, Grid::Q16);
+    HitMods m;
+    m.tune = 7;
+    m.cutoff = 200;
+    m.length = 30;
+    r.runTo(1000, 500);
+    r.eng.padDown(1, 100, m, r.at(1000));
+    r.runTo(40000, 441);
+    r.eng.padUp(1, r.at(r.frame));
+    r.eng.padDown(2, 100, r.at(r.frame));  // otro pad sin modificadores
+    r.runTo(r.frame + 20000, 441);
+    r.eng.padUp(2, r.at(r.frame));
+    r.run(441);
+    int n1 = 0, n2 = 0;
+    for (const auto& h : r.modHits) {
+        if (h.slot == 1) {
+            ++n1;
+            CHECK(h.m.tune == 7 && h.m.cutoff == 200 && h.m.length == 30);
+        } else if (h.slot == 2) {
+            ++n2;
+            CHECK(h.m.tune == 0 && h.m.cutoff == 0 && h.m.length == 0);
+        }
+    }
+    CHECK(n1 >= 4);
+    CHECK(n2 >= 2);
+    r.eng.stop();
+    const auto seq = r.readSeq();  // los golpes del repeat se graban con los modificadores
+    int rec1 = 0;
+    for (const auto& e : seq)
+        if (e.slot == 1) {
+            ++rec1;
+            CHECK(e.tune == 7 && e.cutoff == 200 && e.length == 30);
+        }
+    CHECK(rec1 >= 4);
+}
+
+TEST(engine_capacity_overflow_is_dropped_and_reported) {
+    Rig r;
+    r.recordHits = false;
+    r.eng.setLengthBars(8);
+    r.eng.setTempo(300.0);
+    r.eng.setNoteRepeat(true, Grid::Q32T);
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+    r.run(64);
+    for (int s = 0; s < 16; ++s) r.eng.padDown(s, 100, r.at(r.frame));
+    r.runTo(650000, 4096);  // 8 compases a 300 BPM = 307200 muestras; 2+ vueltas
+    const EngineStatus st = r.eng.snapshotStatus();
+    CHECK_EQ(st.eventCount, 8192u);
+    CHECK(st.droppedEvents > 0);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(8192));
+    bool sorted = true;
+    for (size_t i = 1; i < s.size(); ++i)
+        if (s[i].tick < s[i - 1].tick) sorted = false;
+    CHECK(sorted);
+}
+
+// ---------------------------------------------------------------------------
+// tapTempo, export
+// ---------------------------------------------------------------------------
+TEST(tap_tempo) {
+    Rig r;
+    const int64_t ms = 1000000LL;
+    for (int i = 0; i < 4; ++i) r.eng.tapTempo(10000 * ms + i * 500 * ms);
+    r.run(64);
+    CHECK_NEAR(r.eng.snapshotStatus().tempo, 120.0, 1e-6);
+    // Pasan más de 2 s: se reinicia la serie (no se promedia con los intervalos viejos).
+    r.eng.tapTempo(14000 * ms);
+    r.eng.tapTempo(14400 * ms);
+    r.run(64);
+    CHECK_NEAR(r.eng.snapshotStatus().tempo, 150.0, 1e-6);
+    // Un solo golpe nuevo no cambia nada.
+    r.eng.tapTempo(30000 * ms);
+    r.run(64);
+    CHECK_NEAR(r.eng.snapshotStatus().tempo, 150.0, 1e-6);
+    // Límites 30..300
+    r.eng.setTempo(1000.0);
+    r.run(64);
+    CHECK_NEAR(r.eng.snapshotStatus().tempo, 300.0, 1e-9);
+    r.eng.setTempo(1.0);
+    r.run(64);
+    CHECK_NEAR(r.eng.snapshotStatus().tempo, 30.0, 1e-9);
+}
+
+TEST(copy_sequence_protocol_and_timeout) {
+    Rig r;
+    std::vector<SeqEvent> out;
+    out.push_back(ev(1, 1));
+    // Sin hilo de audio: vence el timeout y `out` no se toca.
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!r.eng.copySequence(out, 30));
+    const auto dt = std::chrono::steady_clock::now() - t0;
+    CHECK(dt >= std::chrono::milliseconds(25));
+    CHECK_EQ(out.size(), static_cast<size_t>(1));
+    // Con audio en otro hilo.
+    const SeqEvent evs[3] = {ev(5, 1, 90, 7), ev(10, 2), ev(10, 3)};
+    CHECK(r.eng.loadSequence(evs, 3));
+    r.run(64);
+    const auto got = r.readSeq();
+    CHECK_EQ(got.size(), static_cast<size_t>(3));
+    if (got.size() == 3) {
+        CHECK_EQ(got[0].tick, 5u);
+        CHECK_EQ(got[0].vel, 90);
+        CHECK_EQ(got[0].durTicks, 7u);
+        CHECK_EQ(got[2].slot, 3);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cero reservas en process
+// ---------------------------------------------------------------------------
+TEST(process_does_not_allocate_with_everything_active) {
+    Rig r;
+    r.recordHits = false;
+    r.eng.setHook(nullptr, nullptr);
+    for (int i = 0; i < 4; ++i) r.eng.sampler().setSample(i, makeConst(kSr, 0.1f));
+    PadParams p;
+    p.mode = PadParams::NoteOn;
+    r.eng.sampler().setPadParams(1, p);
+    PadParams pf;  // filtro con envolvente en los pads 0, 2 y 3
+    pf.filterType = FilterType::LP;
+    pf.cutoffHz = 900.0f;
+    pf.reso = 0.8f;
+    pf.filterEnvAmt = 2.0f;
+    for (int i : {0, 2, 3}) r.eng.sampler().setPadParams(i, pf);
+    std::vector<SeqEvent> evs;
+    for (uint32_t i = 0; i < 64; ++i) {
+        evs.push_back(ev(i * 120, static_cast<int>(i % 4), 100, i % 3 ? 0 : 200));
+        if (i % 5 == 0) {  // algunos golpes con modificadores
+            evs.back().tune = static_cast<int8_t>(static_cast<int>(i % 7) - 3);
+            evs.back().cutoff = static_cast<uint8_t>(40 + i);
+            evs.back().length = static_cast<uint8_t>(20 + i);
+        }
+    }
+    r.run(256);  // calentamiento
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.run(256);
+
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    r.eng.setTempo(140.0);
+    r.eng.setQuantize(true, Grid::Q16);
+    r.eng.setSwing(60.0f);
+    r.eng.setMetronome(true, true);
+    r.eng.setLatencyCompensationMs(5.0);
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+    for (int b = 0; b < 40; ++b) r.run(512);  // cuenta previa + grabación
+    r.eng.padDown(0, 100, r.at(r.frame));
+    r.eng.padDown(1, 90, r.at(r.frame));
+    r.run(300);
+    r.eng.padUp(1, r.at(r.frame));
+    r.run(300);
+    {
+        HitMods hm;
+        hm.tune = 3;
+        hm.cutoff = 150;
+        hm.length = 90;
+        r.eng.padDown(3, 100, hm, r.at(r.frame));
+        r.eng.setSlotPitchBend(3, 1.5f);
+        r.run(300);
+        r.eng.setSlotPitchBend(3, 0.0f);
+        r.eng.padUp(3, r.at(r.frame));
+        r.run(300);
+    }
+    r.eng.setNoteRepeat(true, Grid::Q32);
+    r.eng.padDown(2, 100, r.at(r.frame));
+    r.eng.padPressure(2, 110);
+    for (int b = 0; b < 100; ++b) r.run(128);
+    r.eng.padUp(2, r.at(r.frame));
+    r.eng.setNoteRepeat(false, Grid::Q16);
+    r.eng.setErase(true);
+    r.eng.padDown(0, 100, r.at(r.frame));
+    for (int b = 0; b < 100; ++b) r.run(512);
+    r.eng.setErase(false);
+    r.eng.padUp(0, r.at(r.frame));
+    r.eng.undo();
+    r.run(256);
+    r.eng.undo();
+    r.run(256);
+    r.eng.redo();
+    r.run(256);
+    r.eng.tapTempo(5000000000LL);
+    r.eng.tapTempo(5500000000LL);
+    r.eng.clearSequence();
+    r.run(256);
+    r.eng.undo();
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.run(256);
+    r.eng.stop();
+    r.eng.stopAndRewind();
+    r.eng.allNotesOff();
+    r.run(256);
+    r.eng.playFromStart();
+    r.run(256);
+    (void)r.eng.snapshotStatus();
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    r.eng.sampler().collectGarbage();
+}
+
+TEST(trigger_count_increments_on_sequence_pad_and_repeat) {
+    Rig r;
+    r.eng.sampler().setSample(0, impulse());
+    r.eng.setTempo(120.0);
+    CHECK_EQ(r.eng.triggerCount(0), 0u);
+    CHECK_EQ(r.eng.triggerCount(5), 0u);
+    CHECK_EQ(r.eng.triggerCount(-1), 0u);
+    CHECK_EQ(r.eng.triggerCount(kSlots), 0u);
+    // Secuencia: 3 eventos del slot 0 en el primer segundo.
+    const SeqEvent evs[3] = {ev(0, 0), ev(960, 0), ev(1920, 0)};
+    CHECK(r.eng.loadSequence(evs, 3));
+    r.eng.play();
+    r.runTo(60000);  // 1.25 s: los 3 eventos (0, 0.5 s, 1.0 s)
+    CHECK_EQ(r.eng.triggerCount(0), 3u);
+    CHECK_EQ(r.eng.triggerCount(1), 0u);
+    r.eng.stop();
+    r.run(128);
+    // Pad golpeado a mano (parado): cuenta en su slot.
+    r.eng.padDown(7, 100, r.at(r.frame));
+    r.run(128);
+    r.eng.padUp(7, r.at(r.frame));
+    r.run(128);
+    CHECK_EQ(r.eng.triggerCount(7), 1u);
+    CHECK_EQ(r.eng.triggerCount(0), 3u);
+    // Note repeat parado (reloj libre, 1/16 a 120 BPM = 6000 muestras): varios golpes.
+    r.eng.setNoteRepeat(true, Grid::Q16);
+    r.eng.padDown(9, 100, r.at(r.frame));
+    r.runTo(r.frame + 13000);
+    r.eng.padUp(9, r.at(r.frame));
+    r.run(128);
+    CHECK(r.eng.triggerCount(9) >= 3u);
+}
+
+// ---------------------------------------------------------------------------
+// Rendimiento
+// ---------------------------------------------------------------------------
+TEST(perf_32_voices_dense_sequence) {
+    Rig r;
+    r.recordHits = false;
+    r.eng.setHook(nullptr, nullptr);
+    auto s = std::make_shared<Sample>();
+    s->name = "perf";
+    s->channels = 2;
+    s->sampleRate = 44100;
+    const size_t n = 44100u * 14u;
+    s->data.resize(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s->data[2 * i] = 0.01f * std::sin(static_cast<float>(i) * 0.05f);
+        s->data[2 * i + 1] = 0.01f * std::sin(static_cast<float>(i) * 0.031f);
+    }
+    std::shared_ptr<const Sample> cs = s;
+    for (int i = 0; i < 16; ++i) {
+        r.eng.sampler().setSample(i, cs);
+        PadParams p;
+        p.tuneSemis = 0.1f * static_cast<float>(i);
+        r.eng.sampler().setPadParams(i, p);
+    }
+    // 1/32 (120 ticks) en 16 slots durante 2 compases = 64 pasos * 16 = 1024 eventos
+    std::vector<SeqEvent> evs;
+    for (uint32_t step = 0; step < 64; ++step)
+        for (int slot = 0; slot < 16; ++slot) evs.push_back(ev(step * 120, slot, 100));
+    r.eng.setTempo(300.0);  // el peor caso: 4 veces más golpes por segundo que a 75 BPM
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.eng.play();
+    r.run(128);
+    const int blocks = (10 * kSr) / 128;
+    const auto t0 = std::chrono::steady_clock::now();
+    float sink = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        r.run(128);
+        sink += r.buf[0];
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(t1 - t0).count();
+    const double audioSecs = static_cast<double>(blocks) * 128.0 / kSr;
+    std::printf("  rendimiento: secuencia 1/32 x16 slots a 300 BPM, %d voces, %.2f s de audio en %.1f ms = %.2f%% de tiempo real (sink %g)\n",
+                r.eng.sampler().activeVoices(), audioSecs, secs * 1000.0, 100.0 * secs / audioSecs,
+                static_cast<double>(sink));
+    CHECK_EQ(r.eng.sampler().activeVoices(), kMaxVoices);
+    CHECK(secs < audioSecs);
+}
+
+// ---------------------------------------------------------------------------
+int main() {
+    for (const auto& t : registry()) {
+        const int before = g_failures;
+        std::printf("[ RUN  ] %s\n", t.name);
+        t.fn();
+        std::printf("[ %s ] %s\n", g_failures == before ? " OK " : "FAIL", t.name);
+    }
+    std::printf("%zu pruebas, %d fallos\n", registry().size(), g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

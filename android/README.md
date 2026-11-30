@@ -1,0 +1,168 @@
+# MK2 Groovebox (Android)
+
+App Android que ejecuta en la tablet el mismo núcleo C++ que mk2play en Windows
+(`mk2::app::Groovebox`, en `../core`) con el Akai MPC Studio MK2 conectado por USB a la tablet.
+Audio con AAudio, MIDI con AMidi (el dispositivo lo abre Kotlin con `MidiManager`), motor dentro de un
+foreground service para que siga sonando al cambiar de app.
+
+## Requisitos
+
+- Android SDK en `%LOCALAPPDATA%\Android\Sdk` con plataforma `android-37.0`, NDK `30.0.16248370` y CMake `4.1.2`.
+- JDK 17 o superior. Probado con el JBR de Android Studio (OpenJDK 25):
+  `set JAVA_HOME=C:\Program Files\Android\Android Studio\jbr`
+- `android\local.properties` con `sdk.dir=C\:/Users/<tú>/AppData/Local/Android/Sdk` (barras normales; el archivo no va a git).
+- Tablet con Android 10 (API 29) o superior, arm64-v8a. La primera compilación descarga Gradle, AGP, Kotlin y AndroidX.
+
+## Versiones elegidas
+
+| Componente | Versión | Motivo |
+|---|---|---|
+| Gradle | 9.9.3 (wrapper) | Última estable; se ejecuta con Java 25 |
+| Android Gradle Plugin | 9.5.3 | Última estable; soporta hasta API 37; Kotlin integrado (no hay plugin `kotlin-android`) |
+| Kotlin | 2.4.21 | Última estable; la fija el plugin del compilador de Compose |
+| Compose BOM | 2026.09.00 (Compose 1.12.1) | La 2026.11.01 (Compose 1.13) exige compileSdk 37.1, que no está instalado |
+| compileSdk | 37 (android-37.0) | `core-ktx 1.19.1` y Compose 1.12 lo exigen |
+| targetSdk / minSdk | 35 / 29 | La tablet es API 35; AMidi requiere 29 |
+| ABI | arm64-v8a | Solo la tablet |
+| STL | `c++_static` | Un único `libmk2jni.so`, sin `libc++_shared.so` |
+
+Las versiones están en `gradle/libs.versions.toml`.
+
+## Compilar, instalar y depurar
+
+```
+cd android
+gradlew.bat assembleDebug
+```
+
+APK: `app\build\outputs\apk\debug\app-debug.apk`.
+
+Depuración inalámbrica (Opciones de desarrollador > Depuración inalámbrica):
+
+```
+adb pair <ip>:<puerto_de_emparejamiento>
+adb connect 192.168.10.32:39255
+adb -s 192.168.10.32:39255 install -r app\build\outputs\apk\debug\app-debug.apk
+adb -s 192.168.10.32:39255 shell pm grant dev.mk2.groovebox android.permission.POST_NOTIFICATIONS
+adb -s 192.168.10.32:39255 shell am start -n dev.mk2.groovebox/.MainActivity
+adb -s 192.168.10.32:39255 logcat -d -s MK2 AndroidRuntime:E
+```
+
+Con el MK2 en la tablet la depuración por Wi-Fi sigue funcionando (el USB queda para el MK2).
+
+## Kit de samples
+
+La app muestra la ruta del kit y carga los `.wav` de esa carpeta en el banco A (hasta 16, orden alfabético;
+el kit sintetizado pasa al banco B). Se cargan al arrancar y con "Recargar kit":
+
+```
+adb push mi_carpeta\. /sdcard/Android/data/dev.mk2.groovebox/files/kit/
+```
+
+(o `adb push carpeta /sdcard/Android/data/dev.mk2.groovebox/files/kit/`, según la versión de adb, comprueba que los
+WAV queden directamente dentro de `kit/`).
+
+## Puertos MIDI del MK2
+
+Android registra el MK2 como "Akai Professional MPC Studio" con **3 puertos de entrada y 3 de salida sin nombre**
+(en Windows hay "Public" y "MIDI Port"). Elección de puertos, por orden:
+
+1. Un puerto cuyo nombre contenga "Public" (por si otra versión de Android los nombra).
+2. La elección guardada (selectores 0/1/2 de la tarjeta MK2; se guarda en SharedPreferences y reconecta).
+3. Por defecto **0/0** (confirmado en hardware con este MK2: pads, sonido, LEDs, LCD y grabación funcionan).
+
+La autodetección por actividad (la app escucha los 3 puertos de salida y el que reciba una nota del canal 10, 0x99, se
+guarda como salida; la entrada usa el mismo índice salvo que la hayas fijado) solo corre con el botón "Detectar puerto
+tocando un pad" o si el attach con 0/0 falla. Sin actividad en 10 s se usa la elección guardada o 0/0. En logcat (tag `MK2`)
+quedan el `MidiDeviceInfo` completo y cada puerto (tipo, número, nombre).
+
+## Reconexión en caliente
+
+En la Lenovo TB330FU (ZUI, Android 15) ni los callbacks de `MidiManager` ni los broadcasts USB son fiables. El mecanismo
+principal es un **watchdog por sondeo cada 1 s** (`MidiController`): mira `UsbManager.getDeviceList()` (VID 0x09E8, PID 74;
+el `deviceName` /dev/bus/usb/... cambia en cada enchufe), cierra el `MidiDevice` si el USB desaparece o cambia, y reconecta
+cuando el MK2 vuelve a estar listado en `MidiManager`. También reconecta si el núcleo nativo informa error de envío o
+recepción (como mucho cada 2 s) y abandona un `openDevice` que no responde en 3 s. Callbacks y broadcasts solo aceleran el
+siguiente tick. Líneas de logcat esperables (`adb logcat -s MK2`):
+
+- Desenchufar: `USB: N dispositivos; MK2 (vid 0x09E8): ausente`, `MIDI: desconectando (USB ausente (sondeo))`
+  (a veces antes `onDeviceRemoved` o `USB: broadcast ...DETACHED`).
+- Enchufar: `USB: ... MK2 ...: /dev/bus/usb/001/NNN`, `MIDI: MidiManager lista 1: id=...` (o `... no lista el MK2: reintentando`
+  mientras el servidor no está listo), `MIDI: openDevice ...`, `MIDI: openDevice correcto`,
+  `MIDI: conectado, puertos MK2->app=0 app->MK2=0 (...)`.
+
+## Checklist de pruebas con el MK2 en la tablet
+
+Ya confirmado en hardware (puertos 0/0): pads con sonido, LEDs, LCD, grabación y funcionamiento en segundo plano.
+
+- [x] Detección y puertos 0/0 por defecto.
+- [x] Pads, sonido, LEDs, LCD y grabación.
+- [x] Segundo plano: cambiar de app; el sonido y el MK2 siguen; la notificación "MK2 Groovebox activa" tiene "Detener".
+- [ ] Hot-plug: desenchufar el MK2 (la tarjeta pasa a "MK2 no conectado" sin cortar el audio) y volver a enchufar (reconecta
+      solo en 1-3 s, sin pulsar nada; los pads, LEDs y LCD vuelven). Repetirlo 3 veces y revisar que `dumpsys midi` no acumule
+      "Device Connections" de la app.
+- [ ] Botón "Detectar puerto tocando un pad": la tarjeta pide un pad y, al tocarlo, guarda el puerto.
+- [ ] Controles: PLAY/STOP/REC, TAP, jog (volumen y SHIFT+jog = BPM), strip, note repeat, undo.
+- [ ] Latencia percibida: tocar un pad y comparar; revisar "Latencia" y "Underruns" en la tarjeta de audio.
+- [ ] Detener: la acción de la notificación apaga audio y MIDI (el MK2 queda con pads y LCD apagados) y cierra el servicio.
+- [ ] Auriculares: conectar y desconectar con la app sonando; el audio se reabre (si no, "Audio parado" en la tarjeta).
+- [ ] Pantalla: se mantiene encendida con la app delante.
+
+## Notas técnicas y riesgos
+
+- `src/main/cpp/jni_bridge.cpp`: estado global C++ con mutex; ningún JNI desde el hilo de audio. Orden de arranque y apagado
+  como `core/demo/mk2play.cpp` (reintento de frecuencia incluido).
+- Troceo de SysEx (LCD) en `core/transport/amidi` (1015 bytes por paquete): no se había probado con el MK2 real en la tablet.
+- Reconexión en caliente: ver arriba; la versión por sondeo está pendiente de la prueba física.
+
+## Interfaz (Jetpack Compose, "estilo C")
+
+Chasis de consola digital de los 90 más LCD monocromo de sampler clásico; diseño a 1280x800 dp horizontal
+(`sensorLandscape`, modo inmersivo con gesto desde el borde, pantalla siempre encendida; se ignora la escala de fuente).
+
+- `ui/theme/`: colores (`Colors.kt`), fuentes (`Type.kt`), paletas del LCD (`LcdPalette.kt`: verde, ámbar, azul) y fondo (`Chassis.kt`).
+- `ui/components/`: `Led`, `HardKey` (actúa al pulsar, se hunde 2 dp, háptico, táctil >= 44 dp), `ModeBar`, `Lcd` (+ texto,
+  título, fila de teclas F, `LcdWaveform`, `LcdProgress`), `FKeyRow`, `PadButton`.
+- `ui/screens/`: `PadsScreen` (modo main), `PageScreen` (página genérica: program y el resto de modos), `PadMuteScreen`, `PlaceholderScreen` (envoltorio de `PageScreen` sin campos para nativo antiguo), `TransportRow`.
+- `ui/components/` también: `ModeMap` (mapa de modos 4x4), `FieldGestures` (gestos de campo), `PaletteMenu`.
+- `ui/state/`: `Mk2Ui` (estado y bucle de lectura), `UiStatus` (parseo defensivo de `statusJson`), `Mk2Backend` (real y falso para previews).
+- `ui/DiagScreen.kt`: la antigua pantalla de estado (MK2, audio, kit, "Iniciar motor"), con la tecla DIAG de la cabecera.
+- Previews `@Preview` a 1280x800 en `PadsScreen.kt`, `PlaceholderScreen.kt` y `Mk2App.kt`, con datos falsos.
+
+Decisiones:
+- **Lectura de estado**: cada ~33 ms (solo con la actividad visible, `repeatOnLifecycle(STARTED)`); la lectura y el parseo van en
+  `Dispatchers.Default` y los estados de Compose se escriben en el hilo principal. El estado está repartido (`core`, `audio`,
+  `loopPos`, `names`, `flash`...) y `loopPos` y el destello se leen al dibujar, de modo que LCD y pads se recomponen por separado.
+- **Velocity**: FULL LEVEL = 127. Modo por defecto PRESIÓN (menú del LCD: PRESIÓN / POSICIÓN / FIJA 100, VENTANA 0/5/10/15 ms
+  y LOG TOQUES ON/OFF; todo en SharedPreferences). Al tocar el pad se ilumina al instante, pero `padDown` se dispara tras una
+  ventana de pico (10 ms por defecto) con la presión máxima vista. Dedo: calibración adaptativa con los últimos 32 picos
+  (pLo = percentil 5, mín. 0,03; pHi = percentil 95, mín. pLo+0,08; por defecto 0,07 y 0,30 con menos de 8 toques), curva x^0,7
+  hacia 25..127; si la presión es casi constante cae a POSICIÓN (queda en el log). Lápiz: presión x 127. Los primeros 20 toques
+  (o todos con LOG TOQUES) se registran en logcat, tag MK2: pressureDown, pressurePeak, msAlPico, pLo, pHi y vel.
+- **Teclas rápidas** (entre las teclas F y el transporte): QUANTIZE, SWING (50/54/58/62/66), LENGTH (1/2/4/8, solo en parado),
+  CLICK (off/rec/on), UNDO (toque = undo con la profundidad en la tecla, pulsación larga ~400 ms = redo) y ERASE (mantener).
+- **Pads**: cada pad gestiona sus punteros (varios a la vez); `padDown/padUp` se llaman directo desde el hilo principal para la
+  mínima latencia. El resto de órdenes salen por un único hilo en orden.
+- **Destello**: si sube `triggerCounts(bank)`, el pad se ilumina 120 ms (secuencia o MK2).
+- **LCD**: arrastrar sobre Tempo cambia los BPM (±1 por 12 dp; con dos dedos ±0,1). Mantener pulsado el LCD abre el menú de paleta
+  (se guarda en SharedPreferences `mk2_ui`, clave `lcd_theme`).
+- **Sincronía de modo (M1-T)**: el MK2 manda. La pantalla visible es `page.mode` del estado (`statusJson.page`); si el
+  nativo es antiguo y no trae `page`, vale el modo local de la ModeBar. Tocar la ModeBar llama a `setMode` (PADS=main,
+  SAMPLE=sample, SEQ=seq, BROWSE=browse, MIXER=mixer, REC IN=recin, PGM=program). La tecla MODOS de la cabecera abre el mapa
+  de 13 modos (4x4, como MODE+pad en el MK2); se marca cuando el modo no tiene tecla en la barra (padmute, trackmute,
+  nextseq, step, song, settings). Con `page.modeMenu` (MODE pulsado en el MK2) el mapa sale solo como superposición.
+  La cabecera muestra "STRIP: TUNE/VOL/FOCO/FILTER/PITCH" (`stripMode`). El pad seleccionado sigue a `selectedSlot` y la paleta a
+  `lcdPalette` (cuando cambia); elegir paleta en el menú del LCD llama a `setLcdPalette`.
+- **Edición de campos por toque**: en `PageScreen` y en el LCD de PADS, tocar un campo lo enfoca (`focusField`), arrastrar en
+  vertical lo ajusta (`adjustField`, 1 paso por 14 dp, arriba = más; con dos dedos, fino) y el doble toque llama a
+  `fieldDefault`. El campo con foco va en vídeo inverso. Teclas F de página: ◄ CAMPO, CAMPO ►, −, +, DEFAULT, ENTER.
+  En PADS se mapean los ids `tempo`, `loop`, `tc`, `swing`, `click`, `vol` y `pad`; sin página, Tempo conserva el arrastre antiguo de BPM.
+- **PROGRAM**: onda del pad seleccionado con marcadores Start/End (campos `start` y `end`; la duración sale de un campo
+  `length`/`dur`/`duration`; sin él, sin marcadores) y mini rejilla de 16 pads (`selectSlot`, sin sonido).
+- **PAD MUTE**: rejilla 4x4; tocar llama a `toggleSlotMute`. En PADS los pads silenciados (`padMutes`) se atenúan y con
+  `levels16` cada pad muestra su velocity (n x 8, tope 127; estimación de la UI).
+- 16 LV (F4): toque = `toggleLevels16`, pulsación larga = recorre VEL/TUNE/FILTER/DECAY (`setLevels16Type`); cada pad muestra el valor de su nivel. Mantener el LCD abre el menú con BORRAR SECUENCIA (dos toques). En PROGRAM, si los campos no caben, el LCD muestra una ventana de filas que sigue al foco (^/v) y la onda dibuja una curva orientativa del filtro si `ftype` no es OFF.
+- Pendiente: OVER DUB real (ahora llama a `toggleRecord`), nombre de kit en "Pgm" (se muestra "A kit").
+
+Fuentes (licencia SIL OFL 1.1, textos en `app/src/main/assets/licenses/`): VT323 (The VT323 Project Authors) e
+IBM Plex Sans Condensed (IBM Corp.), de https://github.com/google/fonts.

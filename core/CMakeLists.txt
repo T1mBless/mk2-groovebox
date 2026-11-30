@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.20)
+project(mk2 VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(MK2_BUILD_TESTS "Compilar las pruebas" ON)
+option(MK2_BUILD_DEMO "Compilar la demo (solo Windows)" ON)
+
+function(mk2_set_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endfunction()
+
+# --- Librería portable (sin dependencias de plataforma) ---
+add_library(mk2 STATIC
+  src/protocol.cpp
+  src/png.cpp
+  src/framebuffer.cpp
+  src/device.cpp
+  src/engine/sample.cpp
+  src/engine/sampler.cpp
+  src/engine/sequence.cpp
+  src/engine/engine.cpp
+  src/engine/test_kit.cpp
+  src/engine/kit_loader.cpp
+  app/groovebox.cpp
+  include/mk2/engine/sample.hpp
+  include/mk2/engine/spsc_queue.hpp
+  include/mk2/engine/svf.hpp
+  include/mk2/engine/sampler.hpp
+  include/mk2/engine/sequence.hpp
+  include/mk2/engine/engine.hpp
+  include/mk2/engine/test_kit.hpp
+  include/mk2/engine/kit_loader.hpp
+  include/mk2/app/groovebox.hpp
+  include/mk2/app/mk2play_ui.hpp
+  include/mk2/app/lcd_c.hpp
+  include/mk2/protocol.hpp
+  include/mk2/png.hpp
+  include/mk2/framebuffer.hpp
+  include/mk2/transport.hpp
+  include/mk2/device.hpp)
+target_include_directories(mk2 PUBLIC include)
+mk2_set_warnings(mk2)
+
+# --- Transporte WinMM (solo Windows) ---
+if(WIN32)
+  add_library(mk2_winmm STATIC
+    transport/winmm/winmm_transport.cpp
+    transport/winmm/winmm_transport.hpp)
+  target_include_directories(mk2_winmm PUBLIC transport/winmm)
+  target_link_libraries(mk2_winmm PUBLIC mk2 winmm)
+  mk2_set_warnings(mk2_winmm)
+
+  # --- Backend de audio WASAPI (mk2_wasapi, wasapi_tone, wasapi_selftest) ---
+  add_subdirectory(audio/wasapi)
+endif()
+
+# --- Backends Android (AMidi requiere API 29, AAudio API 26; cada uno se omite si no aplica) ---
+if(ANDROID)
+  add_subdirectory(transport/amidi)
+  add_subdirectory(audio/aaudio)
+endif()
+
+if(MK2_BUILD_TESTS)
+  enable_testing()
+  add_executable(mk2_tests tests/test_main.cpp)
+  target_link_libraries(mk2_tests PRIVATE mk2)
+  target_include_directories(mk2_tests PRIVATE demo)
+  target_compile_definitions(mk2_tests PRIVATE
+    MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
+  mk2_set_warnings(mk2_tests)
+  add_test(NAME mk2_tests COMMAND mk2_tests)
+
+  add_executable(mk2_engine_tests tests/test_engine.cpp)
+  target_link_libraries(mk2_engine_tests PRIVATE mk2)
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mk2_engine_tests PRIVATE Threads::Threads)
+  endif()
+  target_compile_definitions(mk2_engine_tests PRIVATE
+    MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
+  mk2_set_warnings(mk2_engine_tests)
+  add_test(NAME mk2_engine_tests COMMAND mk2_engine_tests)
+
+  add_executable(mk2_sequencer_tests tests/test_sequencer.cpp)
+  target_link_libraries(mk2_sequencer_tests PRIVATE mk2)
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mk2_sequencer_tests PRIVATE Threads::Threads)
+  endif()
+  mk2_set_warnings(mk2_sequencer_tests)
+  add_test(NAME mk2_sequencer_tests COMMAND mk2_sequencer_tests)
+
+  add_executable(mk2_groovebox_tests tests/test_groovebox.cpp)
+  target_link_libraries(mk2_groovebox_tests PRIVATE mk2)
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mk2_groovebox_tests PRIVATE Threads::Threads)
+  endif()
+  mk2_set_warnings(mk2_groovebox_tests)
+  add_test(NAME mk2_groovebox_tests COMMAND mk2_groovebox_tests)
+endif()
+
+if(MK2_BUILD_DEMO AND WIN32)
+  add_executable(mk2demo demo/mk2demo.cpp)
+  target_link_libraries(mk2demo PRIVATE mk2_winmm mk2)
+  mk2_set_warnings(mk2demo)
+
+  add_executable(mk2play demo/mk2play.cpp)
+  target_link_libraries(mk2play PRIVATE mk2_winmm mk2_wasapi mk2)
+  target_include_directories(mk2play PRIVATE demo)
+  mk2_set_warnings(mk2play)
+endif()

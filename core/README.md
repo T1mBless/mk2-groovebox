@@ -1,0 +1,287 @@
+# mk2 — librería C++ para el Akai MPC Studio MK2
+
+Librería C++17 portable (sin dependencias externas) para hablar con el MPC Studio MK2 por MIDI:
+decodifica botones, pads, jog y touch strip, y controla los LEDs, el color RGB de los pads y la
+pantalla LCD de 160x80. El protocolo está descrito en `docs/protocol.md`.
+
+## Estructura
+
+| Ruta | Contenido |
+|---|---|
+| `include/mk2/protocol.hpp` | Constantes, `Button`, `len7`/`pack7`/`unpack7`, constructores de mensajes, `decode`, `StripTracker` |
+| `include/mk2/png.hpp` | `encodePngRgb`: PNG RGB 8 bits propio (zlib "stored", sin compresión) |
+| `include/mk2/framebuffer.hpp` | `Framebuffer` 160x80 RGB888, primitivas, fuente 5x7 propia, `toLcdMessages()` |
+| `include/mk2/transport.hpp` | Interfaz abstracta `MidiTransport` |
+| `include/mk2/device.hpp` | `Device`: API de alto nivel sobre un `MidiTransport` |
+| `transport/winmm/` | Transporte WinMM (solo Windows) |
+| `demo/mk2demo.cpp` | Demo de consola para Windows |
+| `include/mk2/app/groovebox.hpp`, `app/groovebox.cpp` | `mk2::app::Groovebox`: toda la lógica de mk2play (pads, bancos, transporte, LEDs, LCD, volumen/BPM) como clase portable; el anfitrión le presta audio y transporte MIDI (`prepareAudio`/`renderAudio`, `attachController`) y puede leer `status()`. Compartida por mk2play y la app Android |
+| `include/mk2/app/lcd_c.hpp` | LCD del MK2 en "estilo C" (dos tonos con paleta, barra de título inverso, páginas MAIN/lista/MODE/PADMUTE/provisional); lo usa `Groovebox` |
+| `include/mk2/app/mk2play_ui.hpp` | UI antigua del LCD (ya no la usa `Groovebox`; se conservan sus ayudas de texto y el test de layout) |
+| `demo/mk2play.cpp` | Envoltorio fino de Windows (argumentos, WinMM, WASAPI, Ctrl+C) sobre `Groovebox` |
+| `tests/test_groovebox.cpp` | Pruebas de `Groovebox` con transporte falso y sin audio real (`mk2_groovebox_tests`) |
+| `include/mk2/engine/sampler.hpp` | Sampler de 128 slots y 32 voces (cola SPSC; API de audio `noteOnNow`/`renderPart`) |
+| `include/mk2/engine/svf.hpp` | Filtro de estado variable TPT (Simper/Zavalishin) de 12 dB: LP, HP y BP (lo usa el `Sampler`, una instancia por voz) |
+| `include/mk2/engine/sequence.hpp`, `engine.hpp` | Secuenciador estilo MPC exacto a nivel de muestra (`Sequence`, `Grid`, `Engine`) |
+| `tests/test_engine.cpp`, `tests/test_sequencer.cpp` | Pruebas del sampler y del secuenciador |
+| `tests/test_main.cpp` | Pruebas con mini framework propio |
+
+`protocol`, `png`, `framebuffer` y `device` no usan APIs de Windows (portables, p. ej. a Android NDK);
+solo `transport/winmm` y la demo dependen de Windows.
+
+## Ejemplo
+
+```cpp
+#include "mk2/device.hpp"
+#include "winmm_transport.hpp"
+
+mk2::WinMmTransport transport;
+if (!transport.open("MPC Studio Public")) { /* transport.lastError() */ }
+
+mk2::Device dev(transport);
+dev.onEvent([](const mk2::Event& e) {      // hilo de entrada: no bloquear
+    if (e.kind == mk2::EventKind::Pad && e.pressed) { /* e.pad, e.value */ }
+    if (e.kind == mk2::EventKind::Strip)            { /* e.pos14 0..16383 */ }
+});
+
+dev.setPad(0, 127, 0, 0);                  // RGB 0..127
+dev.setButtonLed(mk2::Button::PLAY, 2);    // 0 off, 1 tenue, 2 on
+
+mk2::Framebuffer fb;
+fb.drawText(4, 4, "HOLA MK2", {255, 255, 255}, 2);
+dev.showFrame(fb);
+```
+
+Notas de la API:
+
+- `open(filter)`: el filtro son tokens separados por espacios que deben aparecer (sin distinguir
+  mayúsculas) en el nombre del puerto. Los puertos que contienen "Private" nunca se abren.
+- `Device` emite un único `EventKind::Strip` (con `pos14`) al llegar el LSB; `StripMsb`/`StripLsb`
+  no se reenvían.
+- Los envíos están protegidos con mutex. Nunca envíes desde el callback de entrada si puedes
+  evitarlo: un SysEx largo puede tardar decenas de ms. La demo encola los eventos y responde desde
+  el hilo principal.
+- Los constructores de mensajes recortan los valores fuera de rango (RGB a 127, pad a 0..15).
+
+## Compilar y probar (Windows)
+
+```
+cmake -S core -B core/build -G "Visual Studio 18 2026" -A x64
+cmake --build core/build --config Release
+ctest --test-dir core/build -C Release --output-on-failure
+```
+
+Opciones: `-DMK2_BUILD_TESTS=OFF`, `-DMK2_BUILD_DEMO=OFF`. Las pruebas no necesitan el MK2 y
+escriben `core/build/lcd_test.syx` y `lcd_test.rgb`, que se validan con
+`tools\.venv\Scripts\python.exe tools\mk2probe.py syx-inspect core\build\lcd_test.syx` y
+`tools\.venv\Scripts\python.exe -I core\tests\check_lcd_syx.py core\build\lcd_test.syx core\build\lcd_test.rgb`
+(reconstruye el LCD con Pillow y lo compara pixel a pixel).
+
+## Demo
+
+```
+core\build\Release\mk2demo.exe --list            # lista puertos MIDI
+core\build\Release\mk2demo.exe                   # abre "MPC Studio Public"
+core\build\Release\mk2demo.exe --port "MIDI Port" # otro filtro
+```
+
+Pads iluminados según velocity (azul a rojo), LED de botón mientras se pulsa, jog 0–127 y barra
+del strip en el LCD y los LEDs del strip. Ctrl+C apaga todo y cierra. Si el puerto está ocupado
+(p. ej. MPC 2 abierto) o no existe, muestra un error claro.
+
+## mk2play (groovebox jugable)
+
+Une el MK2, el `Engine` (sampler + secuenciador, `mk2/engine`) y la salida WASAPI: los pads tocan
+samples y se pueden grabar en un loop, con quantize, note repeat, erase, undo y metrónomo.
+
+```
+core\build\Release\mk2play.exe [--kit <carpeta>] [--bpm N] [--exclusive] [--buffer N] [--port <filtro>] [--list] [--verbose]
+```
+
+| Opción | Efecto |
+|---|---|
+| `--kit <carpeta>` | Banco A = hasta 16 `.wav` de la carpeta (orden alfabético, un pad por archivo); los errores por archivo se imprimen y el hueco queda vacío. El kit sintetizado pasa al banco B |
+| `--bpm N` | Tempo inicial, 30-300 (por defecto 90) |
+| `--exclusive` | WASAPI en modo exclusivo (si falla, compartido) |
+| `--buffer N` | Periodo de audio pedido en frames (por defecto el mínimo del sistema) |
+| `--port <filtro>` | Filtro del puerto MIDI (por defecto `MPC Studio Public`) |
+| `--list` | Lista los puertos MIDI y sale |
+| `--verbose` | Imprime cada golpe (`PAD A7 vel 96`) |
+
+Sin `--kit`, el banco A es el kit sintetizado (hats 4/5 en choke 1; bajos 12-15 monofónicos,
+NoteOn con release 80 ms). Los demás bancos están vacíos.
+
+### Controles
+
+Los LEDs de botón usan 0 apagado, 1 tenue, 2 encendido.
+
+| Control | Función | LED |
+|---|---|---|
+| Pads | Golpe con la velocity del pad (o 127 con FULL LEVEL). La presión (polytouch/aftertouch) cambia la velocity del note repeat. Parpadean al golpearlos y cuando los dispara la secuencia | |
+| BANK A-E / B-F / C-G / D-H | Banco A-D; con SHIFT, E-H | Banco actual 2, el resto 1 |
+| FULL LEVEL | Alterna velocity fija 127 | Encendido si activo |
+| PLAY | Reproduce desde la posición actual. Con REC armado: cuenta previa (1 compás) y graba | Encendido si el transporte no está parado |
+| PLAY START | Reproduce desde el inicio (y graba si REC está armado) | |
+| STOP | Para. Un segundo STOP con el transporte parado vuelve al inicio y corta las notas | |
+| RECORD | Arma/desarma la grabación | Tenue = armado; encendido = grabando; parpadeo (~4 Hz) = cuenta previa |
+| OVERDUB | En reproducción entra o sale de la grabación sin parar (arma y graba al instante, sin cuenta previa; es `setRecordArmed` en marcha). Parado: aviso `PLAY FIRST` | Encendido grabando, tenue reproduciendo |
+| ERASE (mantenido) | Mientras se mantiene, los pads que pulses borran sus eventos al pasar el cabezal (no suenan ni se graban) | Encendido mientras se mantiene |
+| UNDO | Deshace un nivel (hasta 16). Aviso `UNDO 3/16` (niveles que quedan). SHIFT + UNDO = **rehace** (`REDO`); cualquier cambio nuevo vacía el redo. Con SHIFT + ERASE se borra la secuencia (ver ERASE) | Tenue si hay algo que deshacer |
+| TAP TEMPO | Marca el tempo (media de los últimos 4 intervalos). TAP mantenido + jog = BPM ±1; TAP + SHIFT + jog = ±0,1. SHIFT + TAP recorre el metrónomo Off → Rec → On (por defecto Rec: click en la cuenta previa y al grabar; On: también al reproducir). La cuenta previa siempre está activa | |
+| QUANTIZE | Un toque alterna el quantize de grabación. Si mientras está pulsado se toca el strip, solo elige el grid y NO alterna | Encendido si activo |
+| NOTE REPEAT (mantenido) | Repite los pads mantenidos al grid actual. SHIFT + NOTE REPEAT lo deja fijo o lo libera | Encendido mientras está activo |
+| Touch strip | Con QUANTIZE o NOTE REPEAT mantenido: elige el grid (8 zonas: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T; vale para quantize y repeat). Sin ellos, según el modo del strip (botón del strip): TUNE afina el pad seleccionado de -12 a +12 semitonos (punto muerto de ±0,3 en el centro), VOL el master o FOCO el campo con foco | LEDs 103-110: el grid actual a 127 si quantize o repeat están activos o se mantienen sus botones. LEDs 57-65: avance del loop al reproducir (uno encendido con estela tenue); 1 s tras tocar el strip, la afinación |
+| MODE (mantenido) + pad | Cambia de página: 1 MAIN, 2 SAMPLE, 3 REC IN, 4 BROWSE, 5 PROGRAM, 6 SEQ, 7 STEP, 8 SONG, 9 MIXER, 10 PAD MUTE, 11 TRACK MUTE, 12 NEXT SEQ, 16 AJUSTES (13-15 sin uso). El LCD muestra el mapa y los pads se iluminan como mapa; mientras tanto los pads no suenan ni graban. Soltar MODE sin pad deja la página como estaba | MODE encendido mientras se mantiene |
+| MAIN · BROWSE · PROGRAM SELECT | Van a su página (BROWSE y PROGRAM son provisionales/PROGRAM real) | Encendido en su página |
+| PAD MUTE | Alterna el modo PAD MUTE (si ya estás, vuelve a la página anterior). En él cada golpe de pad silencia/activa ese slot (no suena ni en vivo ni en la secuencia ni con repeat, ni se graba); el LED del pad se apaga casi del todo si está silenciado | Encendido en PAD MUTE |
+| NUDGE < / > | Mueven el foco al campo editable anterior/siguiente de la página (dan la vuelta) | |
+| Jog | Ajusta el campo con foco; **SHIFT + jog = fino**; pulsar el jog = "enter" del campo (si lo tiene); **SHIFT + pulsar el jog = valor por defecto** del campo. TAP mantenido + jog = BPM ±1 (+SHIFT ±0,1) en cualquier página. MAIN: Tempo (jog ±1, fino ±0,1), Loop, Tc, Swing, Click, Vol (master, dB; sustituye al antiguo jog=volumen), Pad y `l16` (tipo de 16 LEVELS: VEL/TUNE/FILT/DECAY). PROGRAM: Pad, Sample, Len, Tune, Vol, Pan, Mode, Poly, Choke, Atk, Dec, Sus, Rel, Start, End, VelSens y el filtro: `ftype` (OFF/LP/HP/BP), `cutoff` (20 Hz a 20 kHz, un clic = 1/3 de octava, fino 1/12), `reso` (0..100 %), `fenv` (±4,0 octavas, paso 0,5, fino 0,1) y `fdecay` (ms) | |
+| PLUS / MINUS | ±1 paso sobre el campo con foco (con el foco en Loop siguen cambiando la longitud 1-2-4-8, solo parado; en marcha avisa `STOP FIRST`) | |
+| SAMPLE START / SAMPLE END | Abren PROGRAM con el foco en Start / End del pad seleccionado | |
+| TUNE (mantenido) + jog o strip | Afina el pad seleccionado (jog ±1 st, SHIFT ±0,1; mensaje `TUNE +3 st`) | Encendido mientras se mantiene |
+| COPY (mantenido) + pad A + pad B | Copia el pad A (sample y parámetros) al B (`COPY A06>A09`); los pads no suenan | Encendido mientras se mantiene |
+| ERASE (mantenido) + pad, parado | Borra todos los eventos de ese pad de la secuencia (con UNDO). En marcha: como antes | |
+| SHIFT + ERASE | Borra TODA la secuencia (`CLEAR`; se recupera con UNDO). No deja ERASE mantenido | |
+| 16 LEVELS | Alterna: los 16 pads tocan el último pad seleccionado variando según el **tipo** (pad k = 0..15; todo se graba con sus modificadores): **VEL** velocity (k+1)·8−1 (7 … 127); **TUNE** +k semitonos (pad 1 = tono original; velocity del golpe, o 100); **FILTER** corte 80·2^(k/2) Hz (80 Hz … 14,5 kHz; si el pad tiene el filtro en OFF suena como LP); **DECAY** `length` = (k+1)/16 de la duración del sample (+ release de 10 ms). SHIFT + 16 LEVELS recorre el tipo (`16L: TUNE`); también se cambia con el campo `l16` de MAIN. Los LEDs de los pads muestran un degradado del tipo | Encendido si activo |
+| LOCATE · SEEK << >> | Al inicio sin parar · un compás atrás / adelante (dentro del loop, sin dar la vuelta) | |
+| TRACK SELECT · SAMPLE SELECT · ZOOM | Pendientes: muestran `M5`, `M3` y `M3` | |
+| Botón del touch strip | Recorre el modo del strip: TUNE (afina el pad seleccionado), VOL (master), FOCO (el campo con foco, de 0 a 1 sobre su rango), FILTER (corte del pad seleccionado, 40 Hz a 18 kHz en escala log; si el filtro estaba en OFF lo pone en LP; aviso `CUT 1.2k`) y PITCH (pitch bend en vivo del pad seleccionado: ±2 st relativos al primer contacto, ±0,5 con SHIFT; al soltar el dedo —nota 78 off— vuelve a 0); mensaje `STRIP: TUNE` | Los LEDs del strip muestran la posición del dedo (en PITCH, también el centro) |
+
+El LCD (160x80, "estilo C": dos tonos con paleta verde/ámbar/azul, se redibuja como mucho cada 100 ms y solo si
+cambia) sigue a la página activa. **MAIN**: título `MAIN` + posición `B002.3`, TEMPO grande, estado (`REC`, `CNT 3`,
+`PLAY`, `STOP`, `ARM`), pad seleccionado con su velocity, `Q1/16 SW56 CK REC RPT`, mini onda del pad con cursor al sonar,
+`LOOP`/`VOL` y la barra del loop. Con 16 LEVELS activo (o con el foco en `l16`) la fila del pad muestra `16L <tipo>` en lugar del nombre. El campo con foco va en vídeo inverso. **PROGRAM**: `PAD A06` + nombre del sample y la
+lista de campos con desplazamiento. **MODE** (mantenido): rejilla 4x4 con la disposición física de los pads. **PAD MUTE**:
+rejilla 4x4 con los nombres (5 letras) y los silenciados en inverso con una `M`. El resto: `EN CONSTRUCCION` y el hito
+(`M2`..`M6`). Los avisos de ~1,5 s (`LEN 4 BARS`, `UNDO`, `TEMPO 92.0`, `CLICK REC`, `STOP FIRST`, `BANK B`, `GRID 1/8`,
+`TUNE +3 st`, `STRIP: VOL`...) van en una línea inversa abajo. Se quitan VOX, CPU y los medidores (siguen en `status()`).
+Medido: un frame MAIN/PROGRAM/MODE ocupa ~1,8-2,1 KB de PNG en total (un frame en blanco ya son ~0,87 KB con este
+codificador) y cada trozo queda por debajo de 0,5 KB de SysEx.
+
+### Graba tu primer beat en 5 pasos
+
+1. Ejecuta `mk2play --bpm 100` (o marca el tempo con TAP TEMPO) y, si quieres, elige la longitud con
+   PLUS/MINUS con el foco en Loop (parado). El click ya suena al grabar (modo Rec); con SHIFT + TAP lo pasas a On (siempre) u Off. Ajusta el tempo con el jog (foco en Tempo; SHIFT = fino) o con TAP mantenido + jog.
+2. Pulsa QUANTIZE (un toque) para que lo grabado caiga en la rejilla; para cambiar el grid, mantén
+   QUANTIZE y desliza el dedo por el touch strip (1/16 por defecto).
+3. Pulsa RECORD (LED tenue) y luego PLAY: sonarán 4 clicks de cuenta previa (parpadeo del LED) y
+   empieza a grabar.
+4. Toca el kick, la caja y los hats en los pads; el loop se repite y lo grabado suena en la
+   siguiente vuelta. Para hats rápidos mantén NOTE REPEAT mientras golpeas el pad.
+5. Pulsa RECORD de nuevo para dejar de grabar (sigue sonando) o STOP. Si algo no te gusta: UNDO, o
+   mantén ERASE y pulsa el pad que quieres quitar mientras el cabezal pasa por sus golpes. Con
+   OVERDUB entras y sales de la grabación sin parar el loop.
+
+Para usar un kit propio: pon los `.wav` en una carpeta (nombres ordenados como quieras que caigan en
+los pads 1-16) y ejecuta `mk2play --kit C:\mis\samples`. Los WAV se remuestrean al reproducirse.
+
+Requiere el MK2 conectado y una salida de audio; si falta alguno sale con código 1 y un mensaje.
+Ctrl+C: para el transporte, corta las notas, para el audio, apaga pads y LEDs, pone el LCD en negro
+y cierra el MIDI. La latencia de salida estimada del audio se compensa al grabar
+(`setLatencyCompensationMs`).
+
+### API para una UI anfitriona (`Groovebox`)
+
+Sin necesidad de MK2 conectado (cualquier hilo salvo el de audio; mutex corto): `hostPadDown(slot, vel)` /
+`hostPadUp(slot)` (slot absoluto 0..127; mismo camino que un pad del MK2: FULL LEVEL, grabación, repeat,
+erase, último pad/nombre/velocity en `status()`), `hostPlayFromStart`, `hostToggleFullLevel`,
+`hostSetNoteRepeat(active, Grid)` (latch; activo si lo pide la UI o el NOTE REPEAT del MK2),
+`hostTapTempo`, `hostSetQuantize(on, Grid)`, `hostSetLengthBars(1/2/4/8)` (solo parado). Páginas (el MK2 y la tablet llegan al mismo estado): `page()` (`PageView`: modo, título, foco, `modeMenu` y campos id/etiqueta/valor/editable), `setMode`/`setModeById`, `focusField`, `adjustField(index, delta, fine)` (enfoca), `fieldDefault`, `pressEnter`, `toggleSlotMute(slot)`, `selectSlot(slot)` (sin sonar) y `setLcdPalette(0..2)`. `GrooveboxStatus` añade `selectedSlot`, `stripMode` (`tune vol focus filter pitch`), `levels16`, `levels16Type` (`vel tune filter decay`), `undoDepth`, `redoDepth`, `redoAvailable`, `lcdPalette` y `padMutes` (banco visible). Con 16 LEVELS activo, `hostPadDown` del pad k aplica en el núcleo el slot y el tipo activo (VEL: velocity (k+1)·8−1; TUNE/FILTER/DECAY: modificadores del golpe con la velocity recibida). `hostUndo` (un nivel), `hostRedo`, `hostClearSequence`, `hostToggleLevels16`, `hostSetLevels16Type(id)` y `hostPadDownMod(slot, vel, tune, cutoff, length)` (modificadores explícitos, recortados al rango; no reinterpreta el pad con 16 LEVELS). Ids de campos: MAIN `tempo loop tc swing click vol pad l16`; PROGRAM `pad sample len tune vol pan mode poly choke atk dec sus rel start end velsens ftype cutoff reso fenv fdecay` (`sample` y `len` no editables; start/end/len en segundos). Los grids de
+quantize y repeat son independientes salvo con el strip del MK2, que fija ambos.
+Info de samples: `slotName(slot)`, `slotInfo(slot)` (`SlotSampleInfo`: frames, sampleRate, channels,
+seconds), `slotPeaks(slot, buckets, out)` (pico 0..1 por bloque; 512 buckets en ~0,02 ms) y
+`triggerCount(slot)`. `GrooveboxStatus` añade `loopPos` (0..1) y `swing`; sin controlador, `message`
+recoge los avisos del host (`STOP FIRST`, `LEN 4 BARS`...).
+
+## Engine (secuenciador)
+
+`mk2::Engine` (`include/mk2/engine/engine.hpp`) posee un `Sampler` (`engine.sampler()`) y le añade
+transporte, grabación, note repeat, erase, undo y metrónomo. Es portable (sin APIs de plataforma).
+
+**Hilos.** `process(out, frames, hostTimeNs)` corre en el hilo de audio: sin reservas, sin locks, sin
+E/S, sin excepciones (comprobado con un `operator new` contador). El resto de métodos se llaman
+desde cualquier hilo: toman un mutex (productor) y encolan en una cola SPSC; el hilo de audio los
+ejecuta en orden, cada uno en su muestra. `hostTimeNs` es un reloj monótono en ns (QPC convertido) y
+debe ser el mismo en `process`, `padDown`, `padUp` y `tapTempo`. La UI lee `snapshotStatus()`
+(atomics relaxed, sin locks).
+
+**Tiempo.** PPQ 960, compás 4/4 (3840 ticks), loop de 1/2/4/8 compases (2 por defecto), tempo 30-300
+BPM (90). `ticksPerSample = bpm*960/(60*rate)`. Cada evento (secuencia, noteOff, click, repeat, fin
+de loop) se dispara en su muestra exacta: `process` parte el bloque en sub-bloques y llama a
+`Sampler::renderPart` entre eventos (tolerancia 1e-3 muestras por redondeo de doubles).
+
+```cpp
+mk2::Engine eng;
+eng.prepare(48000, 512);
+eng.sampler().setSample(0, kick);                  // samples/parámetros como antes
+eng.setTempo(120); eng.setRecordArmed(true); eng.play();   // cuenta previa y luego graba
+// hilo de audio: eng.process(out, frames, qpcNs);
+// hilo MIDI:     eng.padDown(slot, vel, qpcNs); eng.padUp(slot, qpcNs); eng.padPressure(slot, v);
+const mk2::EngineStatus st = eng.snapshotStatus(); // transporte, bar:beat:tick, tempo, eventos, undo...
+```
+
+| API | Notas |
+|---|---|
+| `prepare(rate, maxBlock)` | Con el audio parado; reinicia todo |
+| `padDown/padUp/padPressure` | `padDown` suena en el siguiente `process` (ver abajo) |
+| `play()`, `playFromStart()`, `stop()`, `stopAndRewind()`, `setRecordArmed(b)` | Armado + play = cuenta previa (si está activa) y luego overdub. `stopAndRewind`: parado vuelve al inicio y corta las notas. Armar/desarmar en marcha alterna Playing/Recording |
+| `setTempo`, `tapTempo(ns)`, `setLengthBars(1/2/4/8)` | Tap: media de los últimos 4 intervalos (4 taps a 500 ms = 120 BPM); se reinicia si pasan más de 2 s. Longitud solo con el transporte parado |
+| `setQuantize(on, Grid)`, `setSwing(50..75)` | Redondea a la rejilla más cercana; swing retrasa los pasos impares de 1/8 y 1/16 en `(swing-50)/50*grid` |
+| `setNoteRepeat(on, Grid)` | Cada pad mantenido se redispara en cada múltiplo del grid. En marcha: alineado al tick del loop (primer golpe en la siguiente línea de rejilla); parado/cuenta previa: reloj libre que empieza en el primer pad (golpe inmediato). Velocity = última `padPressure` posterior al `padDown`, si no la inicial. Se graban si se graba (no se les aplica swing) |
+| `setMetronome(ClickMode, countIn)` | `ClickMode`: `Off`, `RecOnly` (click en la cuenta previa y mientras se graba) o `Always` (también al reproducir). Existe un overload `setMetronome(bool, countIn)` (true = `Always`). Click procedural (seno con caída de 15 ms, 1500 Hz tiempo 1 y 1000 Hz resto, -12 dBFS) mezclado tras el sampler. Cuenta previa: 1 compás (4 clicks) si `countIn`, sea cual sea el modo. `EngineStatus::clickMode` (y `clickOn` = modo != Off) |
+| `triggerCount(slot)` | Contador (atómico relaxed) de disparos por slot desde el hilo de audio (secuencia, repeat y pads); la UI lo compara con su última lectura para destellar los pads |
+| `setErase(held)`, `clearSequence()`, `undo()`, `redo()`, `setLatencyCompensationMs(ms)` | Erase: con transporte en marcha borra los eventos de los slots mantenidos que pasa el cabezal; esos pads no suenan ni graban. **Undo/redo de 16 niveles** (`kUndoLevels`): snapshots preasignados que copian solo los eventos usados; se guarda uno antes de cada pasada de grabación que añade eventos (uno por pasada), de cada erase (uno por pulsación), de `eraseSlot`, de `clearSequence` (si había eventos) y de `loadSequence`. Con la pila llena se descarta el más antiguo; `undo`/`redo` sin niveles no hacen nada y cualquier cambio nuevo vacía la pila de redo. `EngineStatus::undoDepth`/`redoDepth` (`undoAvailable` = `undoDepth > 0`). Memoria: 32 snapshots + la secuencia ≈ 5,4 MB reservados en el constructor |
+| `padDown(slot, vel, HitMods, ns)` | Modificadores por golpe `HitMods {int8 tune, uint8 cutoff, uint8 length}`: `tune` ±24 st sobre el tune del pad; `cutoff` 0 = el del pad, 1..255 = corte absoluto log de 40 Hz a 18 kHz (si el pad tiene el filtro en Off suena como LP); `length` 0 = completo, 1..255 = fracción (length/255) de la duración, con release de 10 ms. Suenan, se graban en `SeqEvent` (`tune`, `cutoff`, `length`; el evento sigue midiendo 20 B) y se reproducen con ellos; el note repeat usa los del golpe que lo inició. `setModHook` (test) informa de los `HitMods` de cada NoteOn |
+| `setSlotPitchBend(slot, semitones)` | Pitch bend en vivo del slot (±24 st, 0 = sin bend): afecta a las voces activas y a las nuevas mientras siga activo, con suavizado de ~5 ms (la UI lo usa en el modo PITCH del strip y lo suelta a 0) |
+| `copySequence(vector&, timeoutMs)` | Exporta la secuencia: sube un ticket atómico y espera a que el hilo de audio copie a un buffer preasignado al inicio de su siguiente `process` (publica el ticket con release). Peticiones serializadas por mutex; con el audio parado devuelve `false` por timeout |
+| `setSlotMute(slot, b)`, `slotMuted(slot)` | Mute por slot por la cola (en orden con los golpes): no suena ni en vivo, ni desde la secuencia, ni con repeat, y sus golpes en vivo no se graban |
+| `locate(tick)` | Mueve el cabezal (se limita al loop) sin parar ni arrancar; en marcha suelta las notas pendientes y re-sincroniza cursor, click y repeat |
+| `eraseSlot(slot)` | Borra todos los eventos del slot (con snapshot de undo) |
+| `loadSequence(events, n)` | Importa (no bloquea): buffer preasignado + flag que el audio aplica al inicio del siguiente `process` (con snapshot de undo) |
+
+**Grabación.** Un `padDown` en el instante `t` se graba en
+`tick = tickPos + (t - tCursor - latComp)*ticksPerNs` (equivale a anclar `(hostTimeNs, tickPos)` al
+inicio del bloque), con wrap en el loop; con cuantización se aplica la rejilla/swing sobre ese tick.
+Cada evento lleva `pass` (pasada); uno recién grabado no se redispara hasta la siguiente vuelta. En
+slots `NoteOn`, `padUp` fija `durTicks` (diferencia de ticks, sin límite por wrap) y el noteOff se
+programa en una lista fija de 256 notas pendientes. La secuencia admite 8192 eventos; el que
+excede se descarta y se cuenta en `EngineStatus::droppedEvents`.
+
+**Sonido inmediato de `padDown`.** Independiente de la grabación: suena en el siguiente `process`,
+en el offset que da su timestamp si cae dentro del bloque (`t - hostTimeNs`) y en el offset 0 si es
+anterior (caso normal). La cuantización solo afecta a lo grabado. Con note repeat activo los golpes
+los genera el repeat; con erase mantenido el pad no suena.
+
+**Filtro por pad (Sampler).** `PadParams` añade `filterType` (`FilterType::Off/LP/HP/BP`), `cutoffHz` (20..20000), `reso` (0..1 → Q = 0,5·24^reso, de 0,5 a 12; siempre estable), `filterEnvAmt` (−4..+4 octavas) y `filterEnvDecayMs` (envolvente AD propia: ataque 1 ms, decay lineal). Un SVF TPT de 12 dB por voz (estéreo = dos estados); los coeficientes (`tan`) se recalculan cada 16 muestras con el corte suavizado en el dominio logarítmico (~2 ms), así que mover el corte en vivo no produce clics. Las voces **ya sonando** leen `cutoffHz/reso/filterEnv*/filterType` vivos del pad: cambiar los `PadParams` (`setPadParams`) las afecta también (no hace falta un camino aparte). Con `Off` no cuesta nada. El resultado no depende de cómo se trocea el bloque. Medido: 32 voces con filtro ≈ 5-6 % de tiempo real (sin filtro ≈ 3-4 %), test con tope del 10 %.
+
+**Sampler y sub-bloques.** Nuevo API de audio sin cola: `beginBlock()` (vacía la cola de comandos),
+`renderPart(out, n)`, `noteOnNow`, `noteOffNow`, `allNotesOffNow`, `padMode`. `render()` equivale a
+`beginBlock()+renderPart()`. `peakL/peakR` y `clippedBlocks` se acumulan por callback (de un
+`beginBlock` al siguiente): el pico es el máximo de todos los trozos y un callback saturado cuenta
+un bloque aunque esté troceado. La rampa de ganancia master pasó a pendiente fija por muestra
+(~5 ms por unidad) para que la salida no dependa del troceo. Llamar a `render()` varias veces por
+callback también es válido, pero cada llamada cuenta como un callback en las estadísticas.
+
+## LCD: compresión y límite de tamaño
+
+El MK2 **descarta los SysEx grandes del LCD**: en hardware, trozos de hasta 4231 B se muestran y
+de 8391 B o más se ignoran (el límite exacto está por medir; no se sabe si cuenta el SysEx o el PNG).
+Por eso `encodePngRgb` comprime por defecto (`PngCompression::Deflate`: LZ77 con ventana de 32 KB,
+Huffman fijo, filtros PNG adaptativos por fila; si no gana a "stored", emite stored).
+`PngCompression::Stored` sigue disponible.
+
+`Device::showFrame` aplica `kLcdMaxSysexSafe` (4200 B por SysEx):
+
+1. Si un trozo supera el límite, lo recodifica con color reducido 4-4-4 y luego 3-3-2.
+2. Si aun así no cabe, **no se envía** (se omite; el trozo queda como estaba en pantalla).
+3. `Device::lastFrameStats()` devuelve `LcdFrameStats`: `sysexBytes` (tamaño final de cada
+   trozo), `skipped`, `quantized`, `encodeMs` y `sendMs`.
+
+Una UI típica (texto y rectángulos) ocupa unos cientos de bytes por trozo; el ruido o las fotos
+no caben y se omiten.
+
+## Limitaciones
+
+- La compresión es Huffman fijo (sin árboles dinámicos): imágenes muy detalladas pueden no caber.
+- Pulsar el jog (nota 111) está sin confirmar.
+- Solo hay transporte WinMM; no hay hot-plug ni reconexión automática.

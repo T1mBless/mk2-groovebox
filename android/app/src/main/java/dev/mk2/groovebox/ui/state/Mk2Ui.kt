@@ -1,0 +1,408 @@
+package dev.mk2.groovebox.ui.state
+
+import android.content.SharedPreferences
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.mk2.groovebox.ui.components.PadTouch
+import dev.mk2.groovebox.ui.theme.LcdTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+enum class VelocityMode(val label: String) { PRESION("PRESIÓN"), POSICION("POSICIÓN"), FIJA("FIJA 100") }
+
+/**
+ * Estado de la UI y puerta única hacia el motor.
+ *
+ * Reparto de estado para que no se recomponga de más:
+ *  - [core]: transporte, BPM, banco, flags... (cambia poco; lo leen LCD, teclas F y transporte).
+ *  - [audio]: solo la cabecera.
+ *  - [loopPos]: se lee en el dibujado de la barra de progreso (nunca recompone).
+ *  - [names], [bank], [selectedSlot], [wave]: la cuadrícula de pads y el LCD.
+ *  - [flash]: un estado por pad que PadButton lee al dibujar (el destello no recompone).
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class Mk2Ui(
+    private val backend: Mk2Backend,
+    private val prefs: SharedPreferences? = null,
+) {
+    var core by mutableStateOf(UiStatus())
+        internal set
+    var audio by mutableStateOf(AudioInfo())
+        internal set
+    var bank by mutableIntStateOf(0)
+        internal set
+    var names by mutableStateOf(List(16) { "" })
+        internal set
+    /** Slot absoluto seleccionado (último pad tocado aquí o en el MK2) o -1. */
+    var selectedSlot by mutableIntStateOf(-1)
+        internal set
+    var wave by mutableStateOf(FloatArray(0))
+        internal set
+    var waveVersion by mutableIntStateOf(0)
+        private set
+    val loopPos = mutableFloatStateOf(0f)
+    val flash = Array(16) { mutableStateOf(false) }
+
+    var lcdTheme by mutableStateOf(
+        runCatching { LcdTheme.valueOf(prefs?.getString(PREF_LCD, null) ?: "VERDE") }.getOrDefault(LcdTheme.VERDE),
+    )
+        private set
+
+    /** Cambia la paleta solo aquí (guarda la preferencia, sin avisar al MK2). */
+    fun applyLcdTheme(t: LcdTheme) {
+        lcdTheme = t
+        prefs?.edit()?.putString(PREF_LCD, t.name)?.apply()
+    }
+
+    /** Elección del usuario: cambia la paleta aquí y en el LCD del MK2. */
+    fun chooseLcdTheme(t: LcdTheme) {
+        applyLcdTheme(t)
+        val idx = t.ordinal
+        cmd { setLcdPalette(idx) }
+    }
+
+    /** Selecciona un pad (sin que suene), aquí y en el núcleo. */
+    fun selectSlotSilently(slot: Int) {
+        selectedSlot = slot
+        cmd { selectSlot(slot) }
+    }
+
+    /** Slot que muestra el LCD: el seleccionado o, por defecto, el pad 1 del banco. */
+    val effectiveSlot: Int get() = if (selectedSlot >= 0) selectedSlot else bank * 16
+
+    /** Nombre del pad de [slot]: del banco visible si está en él; si no, solo si es el último tocado. */
+    fun nameOf(slot: Int): String = when {
+        slot < 0 -> ""
+        slot / 16 == bank -> names.getOrElse(slot % 16) { "" }
+        slot == core.lastSlot -> core.lastName
+        else -> ""
+    }
+
+    // Todas las órdenes al motor salen por un único hilo en orden (setBpm en ráfaga no se reordena).
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+
+    fun cmd(block: Mk2Backend.() -> Unit) {
+        scope.launch {
+            try {
+                backend.block()
+            } catch (e: Throwable) {
+                Log.w(TAG, "orden al motor falló: $e")
+            }
+        }
+    }
+
+    fun close() = scope.cancel()
+
+    // ---- pads -------------------------------------------------------------------------------
+
+    /** Modo de velocity (menú del LCD, guardado en SharedPreferences). */
+    var velocityMode by mutableStateOf(
+        runCatching { VelocityMode.valueOf(prefs?.getString(PREF_VEL, null) ?: "PRESION") }.getOrDefault(VelocityMode.PRESION),
+    )
+        private set
+
+    fun cycleVelocityMode() {
+        velocityMode = VelocityMode.entries[(velocityMode.ordinal + 1) % VelocityMode.entries.size]
+        prefs?.edit()?.putString(PREF_VEL, velocityMode.name)?.apply()
+    }
+
+    private val calibrator = VelocityCalibrator()
+    private var touchLogged = 0
+
+    /** Ventana de pico (ms) antes de disparar el pad: 0, 5, 10 o 15. */
+    var peakWindowMs by mutableIntStateOf(prefs?.getInt(PREF_WINDOW, 10)?.takeIf { it in WINDOWS } ?: 10)
+        private set
+
+    fun cyclePeakWindow() {
+        peakWindowMs = WINDOWS[(WINDOWS.indexOf(peakWindowMs) + 1) % WINDOWS.size]
+        prefs?.edit()?.putInt(PREF_WINDOW, peakWindowMs)?.apply()
+    }
+
+    /** Log continuo de toques (para recalibrar). Si está apagado solo se registran los 20 primeros. */
+    var logTouches by mutableStateOf(prefs?.getBoolean(PREF_LOG, false) ?: false)
+        private set
+
+    fun toggleLogTouches() {
+        logTouches = !logTouches
+        prefs?.edit()?.putBoolean(PREF_LOG, logTouches)?.apply()
+    }
+
+    private fun positionVel(yFrac: Float): Int =
+        (127f - yFrac.coerceIn(0f, 1f) * (127f - 35f)).roundToInt().coerceIn(1, 127)
+
+    /**
+     * Velocity de un toque. FULL LEVEL = 127. Si no, según [velocityMode]: PRESIÓN (pico de presión de la
+     * ventana, calibración adaptativa en [VelocityCalibrator]; si la presión es constante cae a POSICIÓN),
+     * POSICIÓN (arriba 127, abajo 35) o FIJA 100. Registra en logcat (tag MK2) los 20 primeros toques
+     * o todos si el log continuo está activo.
+     */
+    fun velocityFor(t: PadTouch): Int {
+        var note = ""
+        val v = when {
+            core.fullLevel -> 127
+            velocityMode == VelocityMode.FIJA -> 100
+            velocityMode == VelocityMode.POSICION -> positionVel(t.yFrac)
+            else -> calibrator.velocity(t.pressure, t.stylus) ?: positionVel(t.yFrac).also { note = " DEGRADADO->POSICION" }
+        }
+        if (touchLogged < 20 || logTouches) {
+            touchLogged++
+            Log.i(
+                TAG,
+                "toque #$touchLogged tipo=${if (t.stylus) "lapiz" else "dedo"} pressureDown=${t.pressureDown} " +
+                    "pressurePeak=${t.pressure} msAlPico=${t.msToPeak} ventana=${peakWindowMs}ms " +
+                    "pLo=${calibrator.lo} pHi=${calibrator.hi} y=${t.yFrac} modo=$velocityMode vel=$v$note",
+            )
+        }
+        return v
+    }
+
+    /** Pulsa el pad [idx] (0..15) del banco visible. Devuelve el slot absoluto (token para [padUp]). */
+    fun padDown(idx: Int, touch: PadTouch): Int {
+        val slot = bank * 16 + idx
+        selectedSlot = slot
+        // Directo desde el hilo principal (sin cola) para la mínima latencia; la llamada nativa es breve.
+        try {
+            backend.padDown(slot, velocityFor(touch))
+        } catch (e: Throwable) {
+            Log.w(TAG, "padDown falló: $e")
+        }
+        return slot
+    }
+
+    fun padUp(slot: Int) {
+        try {
+            backend.padUp(slot)
+        } catch (e: Throwable) {
+            Log.w(TAG, "padUp falló: $e")
+        }
+    }
+
+
+    // ---- teclas rápidas ---------------------------------------------------------------------
+
+    /** Aviso corto en el LCD (p. ej. "LENGTH: SOLO EN PARADO"); caduca en el bucle de lectura. */
+    var notice by mutableStateOf("")
+        private set
+    private var noticeUntil = 0L
+
+    fun showNotice(text: String) {
+        notice = text
+        noticeUntil = SystemClock.uptimeMillis() + 2000
+    }
+
+    private var swingLocal = 50.0
+
+    /** Swing mostrado: el del motor si lo informa; si no, el último que se pidió desde aquí. */
+    fun swingPercent(): Double = if (core.swing >= 0) core.swing else swingLocal
+
+    fun toggleQuantize() {
+        val c = core
+        val grid = if (c.quantizeGrid in 0..7) c.quantizeGrid else 4
+        cmd { setQuantize(!c.quantize, grid) }
+    }
+
+    fun cycleSwing() {
+        val values = doubleArrayOf(50.0, 54.0, 58.0, 62.0, 66.0)
+        val cur = swingPercent()
+        var idx = 0
+        for (i in values.indices) if (kotlin.math.abs(values[i] - cur) < kotlin.math.abs(values[idx] - cur)) idx = i
+        val next = values[(idx + 1) % values.size]
+        swingLocal = next
+        cmd { setSwing(next.toFloat()) }
+    }
+
+    fun cycleLength() {
+        if (core.transport != "stopped") {
+            showNotice("LENGTH: SOLO EN PARADO")
+            return
+        }
+        val opts = intArrayOf(1, 2, 4, 8)
+        val i = opts.indexOf(core.loopBars)
+        val next = opts[(i + 1) % opts.size] // si no está en la lista (i = -1) empieza en 1
+        cmd { setLengthBars(next) }
+    }
+
+    fun cycleClick() {
+        val cur = when (core.clickMode) { "rec" -> 1; "on" -> 2; else -> 0 }
+        val next = (cur + 1) % 3
+        cmd { setClickMode(next) }
+    }
+
+    fun undo() = cmd { undo() }
+
+    fun redo() = cmd { redo() }
+
+    fun clearSequence() = cmd { clearSequence() }
+
+    fun toggleLevels16() = cmd { toggleLevels16() }
+
+    /** Recorre el tipo de 16 LEVELS: VEL, TUNE, FILTER, DECAY. */
+    fun cycleLevels16Type() {
+        val i = LEVELS16_TYPES.indexOf(core.levels16Type)
+        val next = LEVELS16_TYPES[(i + 1) % LEVELS16_TYPES.size] // i = -1 empieza en "vel"
+        cmd { setLevels16Type(next) }
+    }
+
+    var eraseHeld by mutableStateOf(false)
+        private set
+
+    fun eraseDown() {
+        eraseHeld = true
+        cmd { setErase(true) }
+    }
+
+    fun eraseUp() {
+        eraseHeld = false
+        cmd { setErase(false) }
+    }
+
+    // ---- tempo (arrastre en el LCD) ---------------------------------------------------------
+
+    private var dragBpm = 90.0
+
+    fun beginBpmDrag() {
+        dragBpm = core.bpm
+    }
+
+    fun nudgeBpm(delta: Double) {
+        dragBpm = (((dragBpm + delta) * 10.0).roundToInt() / 10.0).coerceIn(20.0, 300.0)
+        val v = dragBpm
+        cmd { setBpm(v) }
+    }
+
+    // ---- forma de onda ----------------------------------------------------------------------
+
+    private val waveCache = HashMap<Int, Pair<String, FloatArray>>()
+
+    /** Carga (con caché por slot y nombre) la forma de onda de [slot]. Llamar desde un LaunchedEffect. */
+    suspend fun loadWave(slot: Int) {
+        val name = nameOf(slot)
+        if (slot < 0 || (name.isEmpty() && slot / 16 == bank)) {
+            wave = EMPTY
+            return
+        }
+        waveCache[slot]?.let { if (it.first == name) { wave = it.second; return } }
+        val p = withContext(Dispatchers.Default) {
+            try { backend.slotPeaks(slot, WAVE_BUCKETS) } catch (e: Throwable) { EMPTY }
+        }
+        if (p.isNotEmpty()) waveCache[slot] = name to p
+        wave = p
+    }
+
+    // ---- lectura periódica ------------------------------------------------------------------
+
+    private class Snap(val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?)
+
+    @Volatile private var polledBank = 0
+    @Volatile private var namesBank = -1
+
+    private fun read(tick: Int): Snap {
+        val parsed = parseUiStatus(backend.statusJson())
+        val b = parsed.ui.bank
+        val counts = try { backend.triggerCounts(polledBank) } catch (e: Throwable) { IntArray(0) }
+        val cb = polledBank
+        polledBank = b
+        var nm: List<String>? = null
+        if (tick % 30 == 0 || namesBank != b) {
+            nm = try { backend.bankNames(b).toList().let { l -> List(16) { l.getOrElse(it) { "" } } } } catch (e: Throwable) { null }
+            if (nm != null) namesBank = b
+        }
+        return Snap(parsed, counts, cb, nm)
+    }
+
+    /**
+     * Bucle de lectura de ~33 ms. Llamar desde un LaunchedEffect ligado al ciclo de vida (visible).
+     * La lectura y el parseo van en Default; los estados de Compose se escriben en el hilo principal.
+     */
+    suspend fun poll() {
+        var tick = 0
+        var prevCounts: IntArray? = null
+        var prevCountsBank = -1
+        var prevLastSlot = -2
+        var prevNativeSel = -2
+        var prevPalette = -2
+        var prevTransport = "stopped"
+        val deadline = LongArray(16)
+        while (true) {
+            val t0 = SystemClock.uptimeMillis()
+            val snap = try {
+                withContext(Dispatchers.Default) { read(tick) }
+            } catch (e: Throwable) {
+                Log.w(TAG, "lectura de estado falló: $e")
+                null
+            }
+            if (snap != null) {
+                val st = snap.parsed.ui
+                core = st
+                audio = snap.parsed.audio
+                loopPos.floatValue = snap.parsed.loopPos
+                if (bank != st.bank) bank = st.bank
+                snap.names?.let { n ->
+                    if (n != names) {
+                        // Si cambia el nombre de un pad del banco, su onda cacheada ya no vale.
+                        for (i in 0 until 16) if (n[i] != names[i]) waveCache.remove(st.bank * 16 + i)
+                        names = n
+                    }
+                }
+                if (st.nativeSelectedSlot >= 0) {
+                    // El núcleo informa el slot seleccionado: se sigue solo cuando cambia (así un toque local no parpadea).
+                    if (st.nativeSelectedSlot != prevNativeSel) {
+                        prevNativeSel = st.nativeSelectedSlot
+                        selectedSlot = st.nativeSelectedSlot
+                    }
+                } else if (st.lastSlot != prevLastSlot) {
+                    prevLastSlot = st.lastSlot
+                    if (st.lastSlot >= 0) selectedSlot = st.lastSlot
+                }
+                if (st.lcdPalette in LcdTheme.entries.indices && st.lcdPalette != prevPalette) {
+                    prevPalette = st.lcdPalette
+                    val t = LcdTheme.entries[st.lcdPalette]
+                    if (t != lcdTheme) applyLcdTheme(t)
+                }
+                if (prevTransport == "recording" && st.transport != "recording") {
+                    waveCache.clear() // una grabación pudo cambiar samples
+                    waveVersion++
+                }
+                prevTransport = st.transport
+
+                val now = SystemClock.uptimeMillis()
+                val c = snap.counts
+                val p = prevCounts
+                if (c.size == 16 && p != null && prevCountsBank == snap.countsBank && p.size == 16) {
+                    for (i in 0 until 16) if (c[i] != p[i]) deadline[i] = now + FLASH_MS
+                }
+                if (c.size == 16) { prevCounts = c; prevCountsBank = snap.countsBank }
+                for (i in 0 until 16) flash[i].value = now < deadline[i] // mismo valor: no invalida
+            }
+            if (notice.isNotEmpty() && SystemClock.uptimeMillis() > noticeUntil) notice = ""
+            tick++
+            delay((POLL_MS - (SystemClock.uptimeMillis() - t0)).coerceAtLeast(1L))
+        }
+    }
+
+    companion object {
+        private const val TAG = "MK2"
+        const val PREF_LCD = "lcd_theme"
+        const val PREF_VEL = "vel_mode"
+        const val PREF_WINDOW = "peak_window_ms"
+        const val PREF_LOG = "log_touches"
+        val WINDOWS = listOf(0, 5, 10, 15)
+        val LEVELS16_TYPES = listOf("vel", "tune", "filter", "decay")
+        const val POLL_MS = 33L
+        const val FLASH_MS = 120L
+        const val WAVE_BUCKETS = 128
+        private val EMPTY = FloatArray(0)
+    }
+}

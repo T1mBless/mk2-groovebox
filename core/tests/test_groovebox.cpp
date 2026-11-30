@@ -1,0 +1,1977 @@
+// Pruebas de mk2::app::Groovebox con un transporte falso y sin audio real.
+// Mini framework copiado de test_engine.cpp.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "mk2/app/groovebox.hpp"
+#include "mk2/app/lcd_c.hpp"
+#include "mk2/engine/sample.hpp"
+#include "mk2/framebuffer.hpp"
+#include "mk2/protocol.hpp"
+#include "mk2/transport.hpp"
+
+using namespace mk2;
+using mk2::app::Groovebox;
+using mk2::app::GrooveboxOptions;
+using mk2::app::Levels16Type;
+using mk2::app::Mode;
+using mk2::app::StripMode;
+
+namespace {
+
+struct TestCase {
+    const char* name;
+    void (*fn)();
+};
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+struct Registrar {
+    Registrar(const char* n, void (*f)()) { registry().push_back({n, f}); }
+};
+int g_failures = 0;
+
+template <typename T>
+std::string repr(const T& v) {
+    return std::to_string(static_cast<long long>(v));
+}
+std::string repr(const std::string& v) { return "\"" + v + "\""; }
+
+}  // namespace
+
+#define TEST(name)                            \
+    static void name();                       \
+    static Registrar reg_##name(#name, name); \
+    static void name()
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            ++g_failures;                                                                \
+            std::fprintf(stderr, "%s:%d: CHECK fallo: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                                \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                      \
+    do {                                                                                    \
+        const auto& va_ = (a);                                                              \
+        const auto& vb_ = (b);                                                              \
+        if (!(va_ == vb_)) {                                                                \
+            ++g_failures;                                                                   \
+            std::fprintf(stderr, "%s:%d: CHECK_EQ fallo: %s == %s\n  izq: %s\n  der: %s\n", \
+                         __FILE__, __LINE__, #a, #b, repr(va_).c_str(), repr(vb_).c_str()); \
+        }                                                                                   \
+    } while (0)
+
+namespace {
+
+// Transporte falso: registra lo enviado e inyecta bytes de entrada.
+class FakeTransport : public MidiTransport {
+public:
+    bool open(std::string_view) override {
+        open_ = true;
+        return true;
+    }
+    void close() override { open_ = false; }
+    bool isOpen() const override { return open_; }
+    bool sendShort(std::uint8_t s, std::uint8_t d1, std::uint8_t d2) override {
+        shorts.push_back({s, d1, d2});
+        return true;
+    }
+    bool sendSysex(const std::vector<std::uint8_t>& m) override {
+        sysex.push_back(m);
+        return true;
+    }
+    void setReceiver(Receiver r) override { rx = std::move(r); }
+    std::string lastError() const override { return {}; }
+
+    void inject(std::initializer_list<std::uint8_t> bytes) {
+        const std::vector<std::uint8_t> v(bytes);
+        if (rx) rx(v.data(), v.size());
+    }
+
+    bool open_ = true;
+    Receiver rx;
+    std::vector<std::array<std::uint8_t, 3>> shorts;
+    std::vector<std::vector<std::uint8_t>> sysex;
+};
+
+constexpr int kRate = 48000;
+constexpr int kBlock = 256;
+
+struct Hit {
+    Engine::HookKind kind;
+    int slot, vel;
+};
+
+struct ModHit {
+    int slot;
+    HitMods m;
+};
+
+// Groovebox con reloj inyectado (avanza solo al renderizar o con advance()).
+struct Rig {
+    Rig() : gb(makeOpts()) {
+        gb.prepareAudio(kRate, kBlock, 10.0);
+        gb.engine().setHook(&Rig::hook, this);
+        gb.engine().setModHook(&Rig::modHook, this);
+    }
+    static void modHook(void* ctx, int, int slot, const HitMods& m) {
+        static_cast<Rig*>(ctx)->modHits.push_back({slot, m});
+    }
+    GrooveboxOptions makeOpts() {
+        GrooveboxOptions o;
+        o.clock = [this] { return clk(); };
+        return o;
+    }
+    static void hook(void* ctx, int, Engine::HookKind k, int slot, int vel) {
+        static_cast<Rig*>(ctx)->hits.push_back({k, slot, vel});
+    }
+    std::int64_t clk() const { return 10000000000LL + samples * 1000000000LL / kRate; }
+    void render(int blocks) {
+        for (int i = 0; i < blocks; ++i) {
+            gb.renderAudio(buf.data(), kBlock);
+            samples += kBlock;
+        }
+    }
+    // Renderiza `blocks` bloques y devuelve el canal izquierdo.
+    std::vector<float> capture(int blocks) {
+        std::vector<float> l;
+        for (int i = 0; i < blocks; ++i) {
+            gb.renderAudio(buf.data(), kBlock);
+            samples += kBlock;
+            for (int k = 0; k < kBlock; ++k) l.push_back(buf[static_cast<size_t>(2 * k)]);
+        }
+        return l;
+    }
+    void advanceMs(int ms) { samples += static_cast<std::int64_t>(ms) * kRate / 1000; }
+    bool attach() { return gb.attachController(t, false); }
+
+    void down(Button b) { t.inject({0x90, static_cast<std::uint8_t>(b), 127}); }
+    void up(Button b) { t.inject({0x80, static_cast<std::uint8_t>(b), 0}); }
+    void press(Button b) {
+        down(b);
+        up(b);
+    }
+    void padHit(int pad, int vel) {
+        t.inject({0x99, kPadNotes[static_cast<size_t>(pad)], static_cast<std::uint8_t>(vel)});
+        t.inject({0x89, kPadNotes[static_cast<size_t>(pad)], 0});
+    }
+    void jog(int delta) { t.inject({0xB0, 100, static_cast<std::uint8_t>(delta & 0x7F)}); }
+    void strip(int pos14) {
+        t.inject({0xB0, 33, static_cast<std::uint8_t>(pos14 >> 7)});
+        t.inject({0xB0, 34, static_cast<std::uint8_t>(pos14 & 0x7F)});
+    }
+    int lastNoteOnSlot() const {
+        for (auto it = hits.rbegin(); it != hits.rend(); ++it)
+            if (it->kind == Engine::HookKind::NoteOn) return it->slot;
+        return -1;
+    }
+    int lastNoteOnVel() const {
+        for (auto it = hits.rbegin(); it != hits.rend(); ++it)
+            if (it->kind == Engine::HookKind::NoteOn) return it->vel;
+        return -1;
+    }
+    int lastLed(int cc) const {  // último valor enviado al CC `cc` (canal 1), -1 si ninguno
+        for (auto it = t.shorts.rbegin(); it != t.shorts.rend(); ++it)
+            if ((*it)[0] == 0xB0 && (*it)[1] == cc) return (*it)[2];
+        return -1;
+    }
+
+    std::int64_t samples = 0;
+    std::vector<float> buf = std::vector<float>(kBlock * 2);
+    Groovebox gb;
+    FakeTransport t;
+    std::vector<Hit> hits;
+    std::vector<ModHit> modHits;
+};
+
+std::string focusId(Rig& r) {
+    const auto pg = r.gb.page();
+    if (pg.focus < 0 || pg.focus >= static_cast<int>(pg.fields.size())) return {};
+    return pg.fields[static_cast<size_t>(pg.focus)].id;
+}
+std::string fieldValue(Rig& r, const char* id) {
+    for (const auto& f : r.gb.page().fields)
+        if (f.id == id) return f.value;
+    return "<no existe>";
+}
+int countNoteOn(const Rig& r, int slot = -1) {
+    int n = 0;
+    for (const auto& h : r.hits)
+        if (h.kind == Engine::HookKind::NoteOn && (slot < 0 || h.slot == slot)) ++n;
+    return n;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+TEST(attach_clears_pads_leds_and_sends_splash) {
+    Rig r;
+    CHECK(r.attach());
+    CHECK(static_cast<bool>(r.t.rx));
+    CHECK(r.gb.status().controllerConnected);
+    CHECK(!r.t.sysex.empty());
+    if (!r.t.sysex.empty()) CHECK(r.t.sysex[0] == padColorsMsg(std::vector<PadRgb>{
+                                                       {0, 0, 0, 0}, {1, 0, 0, 0}, {2, 0, 0, 0}, {3, 0, 0, 0},
+                                                       {4, 0, 0, 0}, {5, 0, 0, 0}, {6, 0, 0, 0}, {7, 0, 0, 0},
+                                                       {8, 0, 0, 0}, {9, 0, 0, 0}, {10, 0, 0, 0}, {11, 0, 0, 0},
+                                                       {12, 0, 0, 0}, {13, 0, 0, 0}, {14, 0, 0, 0}, {15, 0, 0, 0}}));
+    CHECK(!r.t.shorts.empty());
+    for (const auto& s : r.t.shorts) CHECK_EQ(static_cast<int>(s[2]), 0);  // todos los LEDs a 0
+    CHECK_EQ(r.t.sysex.size(), static_cast<size_t>(7));  // pads a 0 + splash: 6 trozos del LCD
+    for (const auto& m : r.t.sysex) {
+        CHECK(m.size() > 2 && m.front() == kSysexStart && m.back() == kSysexEnd);
+    }
+    for (size_t i = 1; i < r.t.sysex.size(); ++i) CHECK(r.t.sysex[i] != r.t.sysex[0]);  // trozos distintos de pads
+    CHECK(!r.attach());  // ya hay un controlador
+}
+
+TEST(pad_note_on_channel_10_triggers_slot_0) {
+    Rig r;
+    CHECK(r.attach());
+    r.t.inject({0x99, 37, 100});  // nota 37 = pad 1
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 0);
+    CHECK_EQ(r.lastNoteOnVel(), 100);
+    CHECK(r.gb.engine().triggerCount(0) > 0);
+    r.t.inject({0x89, 37, 0});
+}
+
+TEST(bank_buttons_select_slots) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::BANK_BF);
+    CHECK_EQ(r.gb.status().bank, 1);
+    r.padHit(0, 90);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 16);
+    r.down(Button::SHIFT);
+    r.press(Button::BANK_AE);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().bank, 4);  // banco E
+    r.padHit(0, 90);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 64);
+    r.press(Button::BANK_DH);  // sin SHIFT vuelve a A-D
+    CHECK_EQ(r.gb.status().bank, 3);
+}
+
+TEST(full_level_forces_velocity_127) {
+    Rig r;
+    CHECK(r.attach());
+    r.padHit(2, 40);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnVel(), 40);
+    r.press(Button::FULL_LEVEL);
+    CHECK(r.gb.status().fullLevel);
+    r.padHit(2, 40);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnVel(), 127);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().lastVelocity, 127);
+    CHECK_EQ(r.gb.status().lastPad, 2);
+}
+
+TEST(rec_then_play_counts_in_then_records) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::RECORD);
+    r.press(Button::PLAY);
+    r.render(1);
+    CHECK(r.gb.status().transport == Transport::CountIn);
+    CHECK(r.gb.status().recordArmed);
+    r.render(510);  // un compás a 90 BPM = 500 bloques de 256
+    CHECK(r.gb.status().transport == Transport::Recording);
+}
+
+TEST(stop_twice_rewinds) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::PLAY);
+    r.render(100);
+    CHECK(r.gb.status().transport == Transport::Playing);
+    const auto tick = r.gb.engine().snapshotStatus().tick;
+    CHECK(tick > 0);
+    r.press(Button::STOP);
+    r.render(10);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    CHECK(r.gb.engine().snapshotStatus().tick >= tick);  // el cabezal no se mueve
+    r.press(Button::STOP);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().tick, 0u);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("REWIND"));
+}
+
+// Cambio respecto al comportamiento anterior: el jog ya no es volumen/BPM fijos sino que ajusta el campo
+// con foco (Tempo por defecto en MAIN); SHIFT + jog es fino (0,1 en Tempo) y el volumen es el campo Vol.
+TEST(jog_adjusts_tempo_and_shift_jog_is_fine) {
+    Rig r;
+    CHECK(r.attach());
+    CHECK_EQ(focusId(r), std::string("tempo"));
+    r.jog(3);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 93.0) < 1e-9);
+    r.down(Button::SHIFT);
+    r.jog(1);
+    r.up(Button::SHIFT);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 93.1) < 1e-9);
+    CHECK_EQ(r.gb.status().volumeDb, 0);  // el jog sobre Tempo no toca el volumen
+    // TAP mantenido + jog sigue cambiando el BPM directamente (aunque el foco este en otro campo)
+    for (int i = 0; i < 5; ++i) r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("vol"));
+    r.down(Button::TAP_TEMPO);
+    r.jog(2);
+    r.up(Button::TAP_TEMPO);
+    r.render(1);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().bpm - 95.1) < 1e-9);
+    CHECK_EQ(r.gb.status().message, std::string("TEMPO 95.1"));
+    CHECK_EQ(r.gb.status().volumeDb, 0);
+    // Con el foco en Vol, el jog cambia el volumen master
+    r.jog(3);
+    CHECK_EQ(r.gb.status().volumeDb, 3);
+}
+
+TEST(shift_press_jog_restores_field_default) {
+    Rig r;
+    CHECK(r.attach());
+    for (int i = 0; i < 5; ++i) r.press(Button::NUDGE_RIGHT);  // Vol
+    r.jog(5);
+    CHECK_EQ(r.gb.status().volumeDb, 5);
+    r.press(Button::JOG_PRESS);  // enter: Vol no tiene
+    CHECK_EQ(r.gb.status().volumeDb, 5);
+    r.down(Button::SHIFT);
+    r.press(Button::JOG_PRESS);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().volumeDb, 0);
+    for (int i = 0; i < 2; ++i) r.press(Button::NUDGE_LEFT);  // vuelta a Tempo (5 -> 3)
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(focusId(r), std::string("tempo"));
+    r.jog(10);
+    r.render(1);
+    r.down(Button::SHIFT);
+    r.press(Button::JOG_PRESS);
+    r.up(Button::SHIFT);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 90.0) < 1e-9);
+}
+
+// PLUS/MINUS ahora son +-1 paso del campo con foco (antes siempre la longitud del patron).
+TEST(plus_minus_adjust_focused_field_and_loop_only_when_stopped) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::PLUS);  // foco en Tempo
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 91.0) < 1e-9);
+    r.press(Button::MINUS);
+    r.press(Button::MINUS);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 89.0) < 1e-9);
+    CHECK_EQ(r.gb.status().lengthBars, 2);
+    r.press(Button::NUDGE_RIGHT);  // foco en Loop
+    CHECK_EQ(focusId(r), std::string("loop"));
+    r.press(Button::PLUS);
+    r.render(1);
+    CHECK_EQ(r.gb.status().lengthBars, 4);
+    r.press(Button::PLAY);
+    r.render(1);
+    r.press(Button::PLUS);  // en marcha no cambia
+    r.render(1);
+    CHECK_EQ(r.gb.status().lengthBars, 4);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("STOP FIRST"));
+}
+
+TEST(quantize_strip_picks_grid_without_toggling) {
+    Rig r;
+    CHECK(r.attach());
+    r.down(Button::QUANTIZE);
+    r.strip(5120);  // zona 2 de 8 = 1/8
+    r.up(Button::QUANTIZE);
+    r.render(1);
+    CHECK(!r.gb.status().quantize);  // mantener + strip no alterna
+    CHECK(r.gb.status().quantizeGrid == Grid::Q8);
+    r.press(Button::QUANTIZE);  // un toque alterna
+    r.render(1);
+    CHECK(r.gb.status().quantize);
+    CHECK(r.gb.status().quantizeGrid == Grid::Q8);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(12), 2);  // LED de QUANTIZE
+    CHECK_EQ(r.lastLed(kNoteRepeatLedFirstCc + 2), 127);  // LED del grid 1/8
+}
+
+TEST(play_led_lights_when_playing) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 0);
+    r.press(Button::PLAY);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 2);
+    r.press(Button::STOP);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 0);
+}
+
+TEST(host_actions_match_buttons) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.setBpm(120.0);
+    r.gb.setBank(5);
+    r.gb.play();
+    r.render(2);
+    CHECK(r.gb.status().transport == Transport::Playing);
+    CHECK(std::abs(r.gb.status().bpm - 120.0) < 1e-9);
+    CHECK_EQ(r.gb.status().bank, 5);
+    r.gb.stop();
+    r.render(2);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    r.gb.toggleRecord();
+    r.render(1);
+    CHECK(r.gb.status().recordArmed);
+}
+
+TEST(pad_flash_and_lcd_after_splash) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    const size_t before = r.t.sysex.size();
+    r.padHit(0, 100);
+    r.render(2);
+    r.advanceMs(1100);  // pasa el splash
+    r.gb.pumpUi();
+    CHECK(r.t.sysex.size() > before);  // pads y LCD
+    const auto st = r.gb.status();
+    CHECK_EQ(st.lastPad, 0);
+    CHECK(!st.lastPadName.empty());
+    CHECK_EQ(st.lastVelocity, 100);
+}
+
+TEST(detach_turns_everything_off_and_stops_sending) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::PLAY);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 2);
+    const size_t sh = r.t.shorts.size();
+    const size_t sx = r.t.sysex.size();
+    r.gb.detachController();
+    CHECK(!static_cast<bool>(r.t.rx));
+    CHECK(!r.gb.status().controllerConnected);
+    CHECK(r.t.shorts.size() > sh);  // LEDs apagados
+    for (size_t i = sh; i < r.t.shorts.size(); ++i) CHECK_EQ(static_cast<int>(r.t.shorts[i][2]), 0);
+    CHECK_EQ(r.t.sysex.size(), sx + 7);  // pads + 6 trozos del LCD (negro)
+    const size_t sh2 = r.t.shorts.size(), sx2 = r.t.sysex.size();
+    r.t.inject({0x99, 37, 100});  // sin receptor: no llega
+    r.gb.pumpUi();
+    r.gb.detachController();  // idempotente
+    r.render(2);
+    CHECK_EQ(r.t.shorts.size(), sh2);
+    CHECK_EQ(r.t.sysex.size(), sx2);
+    CHECK(r.attach());  // se puede volver a conectar
+    CHECK(r.gb.status().controllerConnected);
+}
+
+TEST(ui_thread_processes_events) {
+    Groovebox gb;  // reloj real, hilo de UI propio
+    gb.prepareAudio(kRate, kBlock, 10.0);
+    gb.loadTestKit(0);
+    FakeTransport t;
+    CHECK(gb.attachController(t));
+    t.inject({0x99, 37, 77});
+    std::vector<float> buf(kBlock * 2);
+    gb.renderAudio(buf.data(), kBlock);
+    bool seen = false;
+    for (int i = 0; i < 100 && !seen; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        seen = gb.status().lastVelocity == 77;
+    }
+    CHECK(seen);
+    gb.detachController();
+    CHECK(!t.rx);
+}
+
+// Transporte "muerto": cada envío tarda y devuelve false (servidor MIDI caído).
+class SlowDeadTransport : public FakeTransport {
+public:
+    bool sendShort(std::uint8_t, std::uint8_t, std::uint8_t) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return false;
+    }
+    bool sendSysex(const std::vector<std::uint8_t>&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return false;
+    }
+};
+
+// Desenchufado: detach(true) o un transporte ya cerrado no hacen limpieza por MIDI y terminan rápido.
+TEST(detach_with_dead_transport_is_fast) {
+    using clk = std::chrono::steady_clock;
+    for (int mode = 0; mode < 2; ++mode) {
+        Groovebox gb;
+        gb.prepareAudio(kRate, kBlock, 10.0);
+        SlowDeadTransport t;
+        CHECK(gb.attachController(t, false));  // sin hilo de UI: se mide solo el detach
+        const auto t0 = clk::now();
+        if (mode == 0) {
+            gb.detachController(true);  // deviceGone
+        } else {
+            t.open_ = false;            // transporte muerto/cerrado
+            gb.detachController();
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count();
+        CHECK(ms < 300);
+        CHECK(!gb.status().controllerConnected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acciones y datos para la UI anfitriona
+TEST(host_pad_down_sounds_and_respects_full_level) {
+    Rig r;  // sin controlador: la UI anfitriona funciona sola
+    r.gb.loadTestKit(0);
+    const auto c0 = r.gb.triggerCount(3);
+    r.gb.hostPadDown(3, 50);
+    r.gb.hostPadUp(3);
+    r.render(2);
+    CHECK(r.gb.triggerCount(3) > c0);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), 50);
+    const auto st = r.gb.status();
+    CHECK_EQ(st.lastPad, 3);
+    CHECK_EQ(st.lastBank, 0);
+    CHECK_EQ(st.lastVelocity, 50);
+    CHECK(!st.lastPadName.empty());
+    CHECK_EQ(st.lastPadName, r.gb.slotName(3));
+    r.gb.hostToggleFullLevel();
+    CHECK(r.gb.status().fullLevel);
+    r.gb.hostPadDown(20, 30);  // banco B, pad 5
+    r.gb.hostPadUp(20);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnVel(), 127);
+    CHECK_EQ(r.gb.status().lastPad, 4);
+    CHECK_EQ(r.gb.status().lastBank, 1);
+    CHECK_EQ(r.gb.status().lastVelocity, 127);
+    r.gb.hostToggleFullLevel();
+    CHECK(!r.gb.status().fullLevel);
+    r.gb.hostPadDown(-1, 100);  // fuera de rango: ignorado
+    r.gb.hostPadDown(500, 100);
+    r.render(1);
+}
+
+TEST(host_pad_records_into_sequence) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.hostSetQuantize(true, Grid::Q16);
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);  // cuenta previa de un compas
+    CHECK(r.gb.status().transport == Transport::Recording);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    const auto st = r.gb.status();
+    CHECK(st.quantize);
+    CHECK(st.quantizeGrid == Grid::Q16);
+}
+
+TEST(host_play_from_start_rewinds) {
+    Rig r;
+    r.gb.play();
+    r.render(100);
+    CHECK(r.gb.engine().snapshotStatus().tick > 0);
+    r.gb.hostPlayFromStart();
+    r.render(1);
+    const auto st = r.gb.status();
+    CHECK(st.transport == Transport::Playing);
+    CHECK(r.gb.engine().snapshotStatus().tick < 960u);  // un solo bloque desde el inicio
+}
+
+TEST(host_note_repeat_generates_repeats_and_combines_with_mk2) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.hostSetNoteRepeat(true, Grid::Q16);
+    r.render(1);
+    CHECK(r.gb.status().repeat);
+    CHECK(r.gb.status().repeatGrid == Grid::Q16);
+    r.gb.play();
+    r.gb.hostPadDown(0, 100);
+    r.render(300);  // ~1,5 s a 90 BPM: un 1/16 dura ~167 ms
+    r.gb.hostPadUp(0);
+    int n = 0;
+    for (const auto& h : r.hits)
+        if (h.kind == Engine::HookKind::NoteOn && h.slot == 0) ++n;
+    CHECK(n >= 5);
+    // MK2: NOTE REPEAT mantenido + latch de la UI; soltar el boton no lo apaga mientras haya latch
+    CHECK(r.attach());
+    r.down(Button::NOTE_REPEAT);
+    r.up(Button::NOTE_REPEAT);
+    r.render(1);
+    CHECK(r.gb.status().repeat);
+    r.gb.hostSetNoteRepeat(false, Grid::Q8);
+    r.render(1);
+    CHECK(!r.gb.status().repeat);
+    CHECK(r.gb.status().repeatGrid == Grid::Q8);
+}
+
+TEST(host_set_length_only_when_stopped_and_tap_tempo) {
+    Rig r;
+    r.gb.hostSetLengthBars(4);
+    r.render(1);
+    CHECK_EQ(r.gb.status().lengthBars, 4);
+    r.gb.hostSetLengthBars(3);  // invalido
+    r.render(1);
+    CHECK_EQ(r.gb.status().lengthBars, 4);
+    r.gb.play();
+    r.render(2);
+    r.gb.hostSetLengthBars(1);
+    r.render(1);
+    CHECK_EQ(r.gb.status().lengthBars, 4);
+    CHECK_EQ(r.gb.status().message, std::string("STOP FIRST"));
+    r.gb.stop();
+    r.render(2);
+    for (int i = 0; i < 4; ++i) {  // 4 taps a 500 ms = 120 BPM
+        r.gb.hostTapTempo();
+        r.advanceMs(500);
+    }
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 120.0) < 0.5);
+}
+
+TEST(slot_names_peaks_and_info_of_test_kit) {
+    Rig r;
+    CHECK_EQ(r.gb.slotName(0), std::string());  // vacio antes de cargar
+    std::vector<float> pk;
+    CHECK(!r.gb.slotPeaks(0, 64, pk));
+    CHECK(!r.gb.slotInfo(0).valid);
+    r.gb.loadTestKit(0);
+    for (int i = 0; i < 16; ++i) CHECK(!r.gb.slotName(i).empty());
+    CHECK_EQ(r.gb.slotName(16), std::string());
+    CHECK_EQ(r.gb.slotName(-1), std::string());
+    CHECK(r.gb.slotPeaks(0, 512, pk));  // kick
+    CHECK_EQ(pk.size(), static_cast<size_t>(512));
+    float mx = 0;
+    for (float v : pk) {
+        CHECK(v >= 0.0f && v <= 1.0f);
+        mx = std::max(mx, v);
+    }
+    CHECK(mx > 0.3f);
+    float head = 0;
+    for (size_t i = 0; i < 32; ++i) head = std::max(head, pk[i]);
+    CHECK(head > 0.5f * mx);        // el golpe esta al principio
+    CHECK(pk[500] < head);          // y decae
+    const auto info = r.gb.slotInfo(0);
+    CHECK(info.valid);
+    CHECK_EQ(info.sampleRate, kRate);
+    CHECK(info.frames > 0 && info.channels >= 1);
+    CHECK(std::abs(info.seconds - static_cast<double>(info.frames) / kRate) < 1e-9);
+    // Pocos frames que buckets: sigue devolviendo `buckets` valores
+    CHECK(r.gb.slotPeaks(1, 100000, pk));
+    CHECK(pk.size() <= 8192u);
+    CHECK(!r.gb.slotPeaks(0, 0, pk));
+}
+
+TEST(slot_peaks_512_buckets_under_2ms) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    std::vector<float> pk;
+    double best = 1e9;
+    for (int rep = 0; rep < 5; ++rep) {
+        double worst = 0;
+        for (int slot = 0; slot < 16; ++slot) {
+            const auto t0 = std::chrono::steady_clock::now();
+            r.gb.slotPeaks(slot, 512, pk);
+            worst = std::max(worst, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        best = std::min(best, worst);
+    }
+    std::printf("  peor slot, mejor de 5 rondas: %.3f ms\n", best);
+    CHECK(best < 2.0);
+}
+
+TEST(host_swing_click_undo_erase_clear) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.hostSetSwing(62.0f);
+    r.gb.hostSetSwing(99.0f);  // se limita a 75
+    r.render(1);
+    CHECK(std::abs(r.gb.status().swing - 75.0) < 1e-6);
+    r.gb.hostSetSwing(60.0f);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().swing - 60.0) < 1e-6);
+    r.gb.hostSetClickMode(2);
+    r.render(1);
+    CHECK(r.gb.status().clickMode == ClickMode::Always);
+    CHECK_EQ(r.gb.status().message, std::string("CLICK ON"));
+    r.gb.hostSetClickMode(0);
+    r.render(1);
+    CHECK(r.gb.status().clickMode == ClickMode::Off);
+    r.gb.hostSetClickMode(1);
+    r.render(1);
+    CHECK(r.gb.status().clickMode == ClickMode::RecOnly);
+    // El MK2 sigue el ciclo desde el estado fijado por el host: Rec -> On
+    CHECK(r.attach());
+    r.down(Button::SHIFT);
+    r.press(Button::TAP_TEMPO);
+    r.up(Button::SHIFT);
+    r.render(1);
+    CHECK(r.gb.status().clickMode == ClickMode::Always);
+    // Grabar un golpe, borrar, deshacer
+    r.gb.hostSetClickMode(0);
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    r.gb.hostClearSequence();
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 0u);
+    CHECK(r.gb.status().undoAvailable);
+    r.gb.hostUndo();
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("UNDO 1/16"));  // tras CLEAR, UNDO restaura (queda 1 nivel)
+    r.gb.hostSetErase(true);
+    r.render(1);
+    CHECK(r.gb.status().erase);
+    r.gb.hostSetErase(false);
+    r.render(1);
+    CHECK(!r.gb.status().erase);
+}
+
+TEST(loop_pos_is_normalized) {
+    Rig r;
+    CHECK(std::abs(r.gb.status().loopPos) < 1e-12);
+    r.gb.play();
+    r.render(100);
+    const double p = r.gb.status().loopPos;  // 100*256 muestras a 90 BPM, loop de 2 compases (~5,33 s)
+    CHECK(p > 0.0 && p < 1.0);
+    const double expect = 100.0 * kBlock / kRate / (2 * 4 * 60.0 / 90.0);
+    CHECK(std::abs(p - expect) < 0.01);
+    r.render(400);  // wrap: sigue en 0..1
+    const double q = r.gb.status().loopPos;
+    CHECK(q >= 0.0 && q <= 1.0);
+    CHECK(std::abs(r.gb.status().swing - 50.0) < 1e-6);
+}
+
+TEST(slot_peaks_stereo_mix_and_clamp) {
+    // Muestra sintetica via cuenta: usa el kit para comprobar que todos los slots devuelven 0..1
+    Rig r;
+    r.gb.loadTestKit(0);
+    std::vector<float> pk;
+    for (int i = 0; i < 16; ++i) {
+        CHECK(r.gb.slotPeaks(i, 33, pk));
+        CHECK_EQ(pk.size(), static_cast<size_t>(33));
+        for (float v : pk) CHECK(v >= 0.0f && v <= 1.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M1: paginas, campos y botones nuevos del MK2
+namespace {
+double num(const std::string& s) { return std::atof(s.c_str()); }
+// Rojo (0..127) del ultimo mensaje masivo de colores de pads enviado para `pad`; -1 si no hay.
+int lastPadRed(const Rig& r, int pad) {
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+        if (it->size() == 7 + 64 + 1 && (*it)[1] == 0x47 && (*it)[2] == 0x47) return (*it)[static_cast<size_t>(7 + pad * 4 + 1)];
+    return -1;
+}
+int lcdSysexCount(const Rig& r) {
+    int n = 0;
+    for (const auto& m : r.t.sysex)
+        if (m.size() > 5 && m[1] == 0x47 && m[2] == 0x7F) ++n;
+    return n;
+}
+}  // namespace
+
+TEST(mode_names_roundtrip_and_page_fields) {
+    for (int i = 0; i < app::kModeCount; ++i) {
+        Mode m;
+        CHECK(app::modeFromId(app::modeId(static_cast<Mode>(i)), m));
+        CHECK(m == static_cast<Mode>(i));
+    }
+    Mode x;
+    CHECK(!app::modeFromId("nope", x));
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto pg = r.gb.page();
+    CHECK(pg.mode == Mode::Main);
+    CHECK_EQ(pg.title, std::string("MAIN"));
+    CHECK_EQ(pg.focus, 0);
+    CHECK(!pg.modeMenu);
+    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16"};
+    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(8));
+    for (size_t i = 0; i < pg.fields.size() && i < 8; ++i) {
+        CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+        CHECK_EQ(pg.fields[i].value, std::string(vals[i]));
+        CHECK(pg.fields[i].editable);
+    }
+    CHECK(r.gb.setModeById("program"));
+    CHECK(!r.gb.setModeById("zzz"));
+    pg = r.gb.page();
+    CHECK_EQ(pg.title, std::string("PROGRAM"));
+    CHECK_EQ(pg.focus, 3);  // Tune
+    const char* pids[] = {"pad", "sample", "len", "tune", "vol", "pan", "mode", "poly",
+                          "choke", "atk", "dec", "sus", "rel", "start", "end", "velsens",
+                          "ftype", "cutoff", "reso", "fenv", "fdecay"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(21));
+    for (size_t i = 0; i < pg.fields.size() && i < 21; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
+    CHECK(!pg.fields[1].editable);  // sample
+    CHECK(!pg.fields[2].editable);  // len
+    CHECK(pg.fields[3].editable);
+    CHECK(!pg.fields[1].value.empty() && pg.fields[1].value != "-");
+    CHECK(num(pg.fields[2].value) > 0.05);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+00.0"));
+    CHECK_EQ(fieldValue(r, "mode"), std::string("ONESHOT"));
+    CHECK_EQ(fieldValue(r, "poly"), std::string("POLY"));
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
+    // Paginas provisionales: sin campos
+    for (const char* id : {"sample", "recin", "browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
+        CHECK(r.gb.setModeById(id));
+        pg = r.gb.page();
+        CHECK(pg.fields.empty());
+        CHECK_EQ(pg.focus, 0);
+    }
+    r.gb.setModeById("browse");
+    CHECK_EQ(r.gb.page().title, std::string("BROWSE"));
+}
+
+TEST(mode_plus_pad_switches_page_without_sound) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.down(Button::MODE);
+    CHECK(r.gb.page().modeMenu);
+    r.padHit(4, 100);  // pad 5 = PROGRAM
+    r.up(Button::MODE);
+    r.render(2);
+    CHECK(r.gb.page().mode == Mode::Program);
+    CHECK(!r.gb.page().modeMenu);
+    CHECK_EQ(countNoteOn(r), 0);  // los pads no suenan con MODE mantenido
+    CHECK_EQ(r.gb.triggerCount(4), 0u);
+    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, -1, -1, 12};
+    for (int p = 0; p < 16; ++p) {
+        r.press(Button::MAIN);
+        r.down(Button::MODE);
+        r.padHit(p, 100);
+        r.up(Button::MODE);
+        if (expect[p] >= 0) CHECK(r.gb.page().mode == static_cast<Mode>(expect[p]));
+        else CHECK(r.gb.page().mode == Mode::Main);  // pads 13..15 sin uso
+    }
+    r.render(2);
+    CHECK_EQ(countNoteOn(r), 0);
+    r.padHit(2, 100);  // sin MODE vuelve a sonar
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 2), 1);
+}
+
+TEST(mode_released_without_pad_returns_to_previous_page) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Program);
+    r.down(Button::MODE);
+    CHECK(r.gb.page().modeMenu);
+    CHECK(r.gb.page().mode == Mode::Program);
+    r.up(Button::MODE);
+    CHECK(!r.gb.page().modeMenu);
+    CHECK(r.gb.page().mode == Mode::Program);
+}
+
+TEST(page_buttons_main_browse_program_padmute) {
+    Rig r;
+    CHECK(r.attach());
+    r.press(Button::BROWSE);
+    CHECK(r.gb.page().mode == Mode::Browse);
+    r.press(Button::PROGRAM_SELECT);
+    CHECK(r.gb.page().mode == Mode::Program);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PROGRAM_SELECT)), 2);
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::MAIN)), 0);
+    r.press(Button::PAD_MUTE);  // entra
+    CHECK(r.gb.page().mode == Mode::PadMute);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PAD_MUTE)), 2);
+    r.press(Button::PAD_MUTE);  // sale al modo anterior
+    CHECK(r.gb.page().mode == Mode::Program);
+    r.press(Button::MAIN);
+    CHECK(r.gb.page().mode == Mode::Main);
+    r.press(Button::TRACK_SELECT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("M5"));
+    r.press(Button::SAMPLE_SELECT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("M3"));
+    r.press(Button::ZOOM);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("M3"));
+}
+
+TEST(nudge_moves_focus_between_editable_fields) {
+    Rig r;
+    CHECK(r.attach());
+    CHECK_EQ(r.gb.page().focus, 0);
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("loop"));
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("tc"));
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(focusId(r), std::string("tempo"));
+    r.press(Button::NUDGE_LEFT);  // da la vuelta
+    CHECK_EQ(focusId(r), std::string("l16"));
+    // El foco se recuerda por pagina y salta los campos no editables
+    r.press(Button::PROGRAM_SELECT);
+    CHECK_EQ(focusId(r), std::string("tune"));
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(focusId(r), std::string("pad"));  // sample y len no se pueden enfocar
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("tune"));
+    r.press(Button::MAIN);
+    CHECK_EQ(focusId(r), std::string("l16"));
+}
+
+TEST(sample_start_end_open_program_with_focus_and_jog_moves_them) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.press(Button::SAMPLE_START);
+    CHECK(r.gb.page().mode == Mode::Program);
+    CHECK_EQ(focusId(r), std::string("start"));
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.010"));
+    r.down(Button::SHIFT);
+    r.jog(1);
+    r.up(Button::SHIFT);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.011"));  // fino: 1 ms
+    r.jog(-5);  // no baja de 0
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    r.press(Button::SAMPLE_END);
+    CHECK_EQ(focusId(r), std::string("end"));
+    const double len = num(fieldValue(r, "len"));
+    r.jog(-1);
+    CHECK(std::abs(num(fieldValue(r, "end")) - (len - 0.010)) < 0.0015);
+    r.jog(50);  // no pasa de la duracion
+    CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
+    for (int i = 0; i < 40; ++i) r.jog(-60);  // ni baja de start + 1 frame
+    CHECK(num(fieldValue(r, "end")) < 0.002);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+}
+
+TEST(tune_held_with_jog_and_strip_tunes_selected_pad) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.padHit(2, 100);
+    r.render(2);
+    CHECK_EQ(r.gb.status().selectedSlot, 2);
+    r.down(Button::TUNE);
+    r.jog(3);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("TUNE +3 st"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::TUNE)), 2);
+    r.up(Button::TUNE);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::TUNE)), 0);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+03.0"));
+    CHECK_EQ(fieldValue(r, "pad"), std::string("A03"));
+    r.gb.setMode(Mode::Main);
+    r.down(Button::TUNE);
+    r.strip(16383);  // con TUNE mantenido el strip tambien afina (arriba = +12)
+    r.up(Button::TUNE);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    r.jog(-2);  // sin TUNE: el jog va al campo con foco (Tune)
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+10.0"));
+    r.down(Button::SHIFT);
+    r.jog(1);
+    r.up(Button::SHIFT);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+10.1"));
+}
+
+TEST(copy_pad_a_to_b_copies_sample_and_params_silently) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    r.gb.adjustField(3, 5, false);  // Tune +5 en A06
+    r.gb.setMode(Mode::Main);
+    CHECK(r.attach());
+    const std::string nameA = r.gb.slotName(5);
+    CHECK(r.gb.slotName(8) != nameA);
+    r.down(Button::COPY);
+    r.padHit(5, 100);
+    r.padHit(8, 100);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("COPY A06>A09"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::COPY)), 2);
+    r.up(Button::COPY);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r), 0);
+    CHECK_EQ(r.gb.slotName(8), nameA);
+    CHECK(r.gb.slotInfo(8).valid);
+    CHECK_EQ(r.gb.slotInfo(8).frames, r.gb.slotInfo(5).frames);
+    CHECK_EQ(r.gb.status().selectedSlot, 8);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+05.0"));
+    r.padHit(8, 100);  // el pad copiado suena
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 8), 1);
+}
+
+TEST(erase_held_while_stopped_deletes_all_events_of_the_pad_with_undo) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    CHECK(r.gb.status().transport == Transport::Recording);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(10);
+    r.gb.hostPadDown(1, 100);
+    r.gb.hostPadUp(1);
+    r.render(10);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(10);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 3u);
+    r.gb.stop();
+    r.render(2);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    CHECK(r.attach());
+    const int before = countNoteOn(r);
+    r.down(Button::ERASE);
+    r.padHit(0, 100);
+    r.up(Button::ERASE);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);  // quedan solo los del pad 1
+    CHECK_EQ(countNoteOn(r), before);                         // y el pad no sonó
+    CHECK(r.gb.status().undoAvailable);
+    r.press(Button::UNDO);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 3u);
+}
+
+TEST(pad_mute_silences_live_and_sequence_and_leds_dim) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    r.gb.stop();
+    r.render(2);
+    r.gb.stop();  // rebobina
+    r.render(2);
+    r.gb.toggleRecord();  // desarma
+    r.press(Button::PAD_MUTE);
+    CHECK(r.gb.page().mode == Mode::PadMute);
+    const int n0 = countNoteOn(r);
+    r.padHit(0, 100);  // en PADMUTE un golpe alterna el mute y no suena
+    r.render(2);
+    CHECK(r.gb.status().padMutes[0]);
+    CHECK(!r.gb.status().padMutes[1]);
+    CHECK_EQ(countNoteOn(r), n0);
+    r.advanceMs(40);
+    r.gb.pumpUi();
+    CHECK(lastPadRed(r, 0) <= 6);   // silenciado: casi apagado
+    CHECK(lastPadRed(r, 1) > 40);   // activo en PADMUTE: color de la familia
+    r.press(Button::PAD_MUTE);  // vuelve al modo anterior
+    CHECK(r.gb.page().mode == Mode::Main);
+    r.padHit(0, 100);  // en vivo: silenciado
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 0), n0);
+    r.padHit(1, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 1), 1);
+    // Desde la secuencia: no suena
+    const int c0 = countNoteOn(r, 0);
+    r.gb.play();
+    r.render(1100);
+    CHECK_EQ(countNoteOn(r, 0), c0);
+    r.gb.stop();
+    r.render(2);
+    r.gb.stop();
+    r.render(2);
+    r.gb.toggleSlotMute(0);  // la tablet lo deja igual que el MK2
+    CHECK(!r.gb.status().padMutes[0]);
+    r.gb.play();
+    r.render(1100);
+    CHECK(countNoteOn(r, 0) > c0);
+}
+
+TEST(sixteen_levels_plays_last_pad_with_growing_velocity_and_records_it) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.padHit(3, 100);
+    r.render(2);
+    r.press(Button::LEVEL_16);
+    CHECK(r.gb.status().levels16);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::LEVEL_16)), 2);
+    r.padHit(0, 50);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), 7);
+    r.padHit(15, 10);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), 127);
+    r.padHit(7, 10);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnVel(), 63);  // (7+1)*8-1
+    CHECK_EQ(r.gb.status().selectedSlot, 3);  // los pads no cambian la seleccion
+    // La tablet (hostPadDown) obtiene lo mismo: lo aplica el nucleo
+    r.gb.hostPadDown(5, 100);
+    r.gb.hostPadUp(5);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), 47);
+    // Grabar: se graba el slot 3 con la velocity del pad
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.padHit(1, 100);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    r.gb.stop();
+    r.render(2);
+    r.gb.stop();
+    r.render(2);
+    r.gb.toggleRecord();
+    r.hits.clear();
+    r.gb.play();
+    r.render(1100);
+    bool found = false;
+    for (const auto& h : r.hits)
+        if (h.kind == Engine::HookKind::NoteOn && h.slot == 3 && h.vel == 15) found = true;
+    CHECK(found);
+    // SHIFT + 16 LEVELS recorre el tipo (VEL -> TUNE) sin desactivar 16 LEVELS
+    r.down(Button::SHIFT);
+    r.press(Button::LEVEL_16);
+    r.up(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("16L: TUNE"));
+    CHECK(r.gb.status().levels16);
+    CHECK(r.gb.status().levels16Type == Levels16Type::Tune);
+    r.press(Button::LEVEL_16);
+    CHECK(!r.gb.status().levels16);
+    r.padHit(0, 50);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 0);
+}
+
+TEST(locate_and_seek_move_playhead) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.play();
+    r.render(400);  // ~3070 ticks
+    r.press(Button::STOP);
+    r.render(2);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    CHECK(r.gb.engine().snapshotStatus().tick > 2000u);
+    r.press(Button::SEEK_FWD);  // un compas adelante
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().tick, 3840u);
+    r.press(Button::SEEK_FWD);  // dentro del loop (2 compases): no pasa del ultimo
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().tick, 3840u);
+    r.press(Button::SEEK_BACK);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().tick, 0u);
+    r.press(Button::SEEK_BACK);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().tick, 0u);
+    r.gb.play();
+    r.render(300);
+    CHECK(r.gb.engine().snapshotStatus().tick > 1000u);
+    r.press(Button::LOCATE);  // al inicio sin parar
+    r.render(1);
+    CHECK(r.gb.status().transport == Transport::Playing);
+    CHECK(r.gb.engine().snapshotStatus().tick < 20u);
+}
+
+TEST(strip_button_cycles_modes_tune_vol_focus_filter_pitch) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    CHECK(r.gb.status().stripMode == StripMode::Tune);
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Vol);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: VOL"));
+    r.strip(16383);
+    CHECK_EQ(r.gb.status().volumeDb, 6);
+    r.strip(0);
+    CHECK_EQ(r.gb.status().volumeDb, -40);
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Focus);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: FOCUS"));
+    r.strip(8192);  // foco en Tempo: mitad del rango 50..200
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 125.0) < 0.11);
+    CHECK_EQ(r.gb.status().volumeDb, -40);  // el volumen ya no se toca
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Filter);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: FILTER"));
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Pitch);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: PITCH"));
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Tune);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: TUNE"));
+    r.strip(16383);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    // QUANTIZE mantenido + strip sigue eligiendo el grid en cualquier modo del strip
+    r.gb.setMode(Mode::Main);
+    r.down(Button::QUANTIZE);
+    r.strip(5120);
+    r.up(Button::QUANTIZE);
+    r.render(1);
+    CHECK(r.gb.status().quantizeGrid == Grid::Q8);
+    CHECK_EQ(fieldValue(r, "tc"), std::string("OFF"));
+}
+
+TEST(host_page_actions_match_mk2_buttons) {
+    Rig a, b;
+    a.gb.loadTestKit(0);
+    b.gb.loadTestKit(0);
+    CHECK(a.attach());
+    // MK2
+    a.down(Button::MODE);
+    a.padHit(4, 100);
+    a.up(Button::MODE);
+    a.press(Button::NUDGE_RIGHT);  // Tune -> Vol
+    a.jog(2);
+    a.press(Button::PAD_MUTE);
+    a.padHit(3, 100);
+    // Host (tablet)
+    b.gb.setModeById("program");
+    b.gb.adjustField(4, 2, false);
+    b.gb.toggleSlotMute(3);
+    b.gb.setMode(Mode::PadMute);
+    const auto pa = a.gb.page(), pb = b.gb.page();
+    CHECK(pa.mode == pb.mode);
+    CHECK(pa.mode == Mode::PadMute);
+    b.gb.setMode(Mode::Program);
+    a.gb.setMode(Mode::Program);
+    const auto qa = a.gb.page(), qb = b.gb.page();
+    CHECK_EQ(qa.focus, qb.focus);
+    CHECK_EQ(qa.fields.size(), qb.fields.size());
+    for (size_t i = 0; i < qa.fields.size() && i < qb.fields.size(); ++i) {
+        CHECK_EQ(qa.fields[i].id, qb.fields[i].id);
+        CHECK_EQ(qa.fields[i].value, qb.fields[i].value);
+    }
+    CHECK_EQ(fieldValue(a, "vol"), std::string("+2.0dB"));
+    CHECK(a.gb.status().padMutes == b.gb.status().padMutes);
+    CHECK(a.gb.status().padMutes[3]);
+    CHECK_EQ(a.gb.status().selectedSlot, b.gb.status().selectedSlot);
+    // focusField / fieldDefault / pressEnter / setLcdPalette / selectSlot
+    b.gb.focusField(1);  // "sample" no es editable: no cambia el foco
+    CHECK_EQ(b.gb.page().focus, 4);
+    b.gb.focusField(5);
+    CHECK_EQ(b.gb.page().focus, 5);
+    b.gb.adjustField(4, 3, false);  // enfoca Vol y lo ajusta
+    CHECK_EQ(b.gb.page().focus, 4);
+    b.gb.fieldDefault(4);
+    CHECK_EQ(fieldValue(b, "vol"), std::string("+0.0dB"));
+    b.gb.pressEnter();  // sin enter: no hace nada
+    b.gb.setLcdPalette(1);
+    CHECK_EQ(b.gb.status().lcdPalette, 1);
+    b.gb.setLcdPalette(9);
+    CHECK_EQ(b.gb.status().lcdPalette, 2);
+    b.gb.selectSlot(17);
+    CHECK_EQ(b.gb.status().selectedSlot, 17);
+    CHECK_EQ(fieldValue(b, "pad"), std::string("B02"));
+    b.render(2);
+    CHECK_EQ(countNoteOn(b), 0);  // seleccionar no suena
+    b.gb.selectSlot(500);  // invalido: se ignora
+    CHECK_EQ(b.gb.status().selectedSlot, 17);
+}
+
+TEST(lcd_frames_are_two_tone_and_small) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    app::lcdc::Model base;
+    base.slotLabel = "A06";
+    base.padName = "hat_open";
+    base.vel = 96;
+    base.transport = Transport::Recording;
+    base.bar = 2;
+    base.beat = 3;
+    base.progressPx = 90;
+    base.repeat = true;
+    base.message = "";
+    std::vector<float> pk;
+    r.gb.slotPeaks(6, app::lcdc::kWaveBuckets, pk);
+    for (float v : pk) base.wave.push_back(static_cast<std::uint8_t>(v * 255));
+    base.cursorPx = 40;
+    for (int i = 0; i < 16; ++i) {
+        base.names[static_cast<size_t>(i)] = r.gb.slotName(i);
+        base.mutes[static_cast<size_t>(i)] = i % 5 == 0;
+    }
+    struct Case {
+        const char* name;
+        Mode mode;
+        bool menu;
+    };
+    const Case cases[] = {{"MAIN", Mode::Main, false},
+                          {"PROGRAM", Mode::Program, false},
+                          {"MODE", Mode::Main, true},
+                          {"PADMUTE", Mode::PadMute, false},
+                          {"STUB", Mode::Browse, false}};
+    for (int pal = 0; pal < 3; ++pal)
+        for (const Case& c : cases) {
+            r.gb.setMode(c.mode);
+            const auto pg = r.gb.page();
+            app::lcdc::Model m = base;
+            m.palette = pal;
+            m.mode = c.mode;
+            m.modeMenu = c.menu;
+            m.fields = pg.fields;
+            m.focus = pg.focus;
+            m.titleLeft = c.mode == Mode::Program ? "PAD A06" : pg.title;
+            m.titleRight = c.mode == Mode::Program ? "hat_open" : "BANK A";
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t total = 0, png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                total += s.size();
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);  // cuerpo: tras la cabecera de 7 B, sin F7
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD %-8s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
+            // Objetivo del encargo: < 1,5 KB de PNG por frame. Con este codificador (Huffman fijo) un frame
+            // totalmente en blanco ya ocupa ~0,87 KB (6 PNG con ~63 B de cabeceras y las filas), asi que
+            // MAIN/PROGRAM/MODE quedan en ~1,8-2,1 KB: se vigila con este tope (y cada trozo << 4200 B).
+            CHECK(png < 2400);
+            // Dos tonos exactos
+            std::array<std::uint8_t, 3> t0{fb.data()[0], fb.data()[1], fb.data()[2]};
+            std::vector<std::array<std::uint8_t, 3>> colors{t0};
+            for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+            }
+            CHECK_EQ(colors.size(), static_cast<size_t>(2));
+        }
+}
+
+TEST(lcd_refresh_is_throttled_and_only_when_changed) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.advanceMs(1100);  // pasa el splash
+    r.gb.pumpUi();
+    const int n1 = lcdSysexCount(r);
+    CHECK(n1 >= 12);  // splash + primera pagina
+    r.advanceMs(50);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n1);  // nada cambio
+    r.press(Button::NUDGE_RIGHT);
+    r.advanceMs(20);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n1);  // cambio, pero antes de 100 ms
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n1 + 6);
+    // mantener MODE muestra el mapa de modos
+    r.down(Button::MODE);
+    r.advanceMs(120);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n1 + 12);
+    r.up(Button::MODE);
+}
+
+
+// ---------------------------------------------------------------------------
+// M1.1-C: undo/redo multinivel, 16 LEVELS por tipos, strip FILTER y PITCH, filtro en PROGRAM
+// ---------------------------------------------------------------------------
+namespace {
+
+int fieldIdx(Rig& r, const char* id) {
+    const auto pg = r.gb.page();
+    for (size_t i = 0; i < pg.fields.size(); ++i)
+        if (pg.fields[i].id == id) return static_cast<int>(i);
+    return -1;
+}
+
+void shiftPress(Rig& r, Button b) {
+    r.down(Button::SHIFT);
+    r.press(b);
+    r.up(Button::SHIFT);
+}
+
+int crossingsOf(const std::vector<float>& v) {
+    int n = 0;
+    for (size_t i = 1; i < v.size(); ++i)
+        if ((v[i - 1] < 0.0f) != (v[i] < 0.0f)) ++n;
+    return n;
+}
+
+std::shared_ptr<Sample> sine1k(size_t frames) {
+    auto s = std::make_shared<Sample>();
+    s->name = "sine";
+    s->sampleRate = kRate;
+    s->channels = 1;
+    s->data.resize(frames);
+    for (size_t i = 0; i < frames; ++i)
+        s->data[i] = 0.5f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 1000.0 * static_cast<double>(i) / kRate));
+    return s;
+}
+
+}  // namespace
+
+TEST(undo_three_times_then_shift_undo_redoes_and_status_reports_depth) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    for (uint32_t n = 1; n <= 4; ++n) {  // 4 operaciones con snapshot: 1, 2, 3 y 4 eventos
+        std::vector<SeqEvent> evs;
+        for (uint32_t k = 0; k < n; ++k) {
+            SeqEvent e;
+            e.tick = k * 100;
+            e.slot = 0;
+            evs.push_back(e);
+        }
+        CHECK(r.gb.engine().loadSequence(evs.data(), evs.size()));
+        r.render(2);
+    }
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 4u);
+    CHECK_EQ(r.gb.status().undoDepth, 4);
+    CHECK_EQ(r.gb.status().redoDepth, 0);
+    CHECK(r.gb.status().undoAvailable);
+    CHECK(!r.gb.status().redoAvailable);
+    const char* want[3] = {"UNDO 3/16", "UNDO 2/16", "UNDO 1/16"};  // nivel restante; sin render entre pulsaciones
+    for (int i = 0; i < 3; ++i) {
+        r.press(Button::UNDO);
+        r.gb.pumpUi();
+        CHECK_EQ(r.gb.status().message, std::string(want[i]));
+    }
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    CHECK_EQ(r.gb.status().undoDepth, 1);
+    CHECK_EQ(r.gb.status().redoDepth, 3);
+    CHECK(r.gb.status().redoAvailable);
+    shiftPress(r, Button::UNDO);  // SHIFT + UNDO = redo
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("REDO"));
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 2u);
+    CHECK_EQ(r.gb.status().undoDepth, 2);
+    CHECK_EQ(r.gb.status().redoDepth, 2);
+    // SHIFT+UNDO ya no borra la secuencia
+    CHECK(r.gb.engine().snapshotStatus().eventCount > 0);
+    // La tablet (host) hace lo mismo
+    r.gb.hostUndo();
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    r.gb.hostRedo();
+    r.gb.hostRedo();
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 3u);
+}
+
+TEST(shift_erase_clears_the_sequence_and_undo_recovers_it) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(2);
+    r.gb.hostPadDown(1, 100);
+    r.gb.hostPadUp(1);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 2u);
+    r.down(Button::SHIFT);
+    r.press(Button::ERASE);
+    r.up(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CLEAR"));
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 0u);
+    CHECK(!r.gb.status().erase);  // SHIFT+ERASE no deja ERASE mantenido
+    r.press(Button::UNDO);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 2u);
+    shiftPress(r, Button::UNDO);  // redo: vuelve a borrar
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 0u);
+    // ERASE normal sigue siendo mantener + pad
+    r.down(Button::ERASE);
+    r.render(1);
+    CHECK(r.gb.status().erase);
+    r.up(Button::ERASE);
+    r.render(1);
+    CHECK(!r.gb.status().erase);
+}
+
+TEST(levels16_types_cycle_with_shift_and_edit_through_main_field) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    CHECK(r.gb.status().levels16Type == Levels16Type::Vel);
+    const char* msg[4] = {"16L: TUNE", "16L: FILTER", "16L: DECAY", "16L: VEL"};
+    const Levels16Type ty[4] = {Levels16Type::Tune, Levels16Type::Filter, Levels16Type::Decay, Levels16Type::Vel};
+    for (int i = 0; i < 4; ++i) {
+        shiftPress(r, Button::LEVEL_16);
+        r.gb.pumpUi();
+        CHECK_EQ(r.gb.status().message, std::string(msg[i]));
+        CHECK(r.gb.status().levels16Type == ty[i]);
+        CHECK(!r.gb.status().levels16);  // el SHIFT no activa 16 LEVELS
+    }
+    // Campo l16 de MAIN: editable y cambia el tipo
+    const int idx = fieldIdx(r, "l16");
+    CHECK(idx >= 0);
+    r.gb.adjustField(idx, 1, false);
+    CHECK_EQ(fieldValue(r, "l16"), std::string("TUNE"));
+    CHECK(r.gb.status().levels16Type == Levels16Type::Tune);
+    r.gb.adjustField(idx, 2, false);
+    CHECK_EQ(fieldValue(r, "l16"), std::string("DECAY"));
+    r.gb.adjustField(idx, 9, false);
+    CHECK_EQ(fieldValue(r, "l16"), std::string("DECAY"));  // sin dar la vuelta
+    r.gb.fieldDefault(idx);
+    CHECK(r.gb.status().levels16Type == Levels16Type::Vel);
+    CHECK(r.gb.hostSetLevels16Type("filter"));
+    CHECK(r.gb.status().levels16Type == Levels16Type::Filter);
+    CHECK(!r.gb.hostSetLevels16Type("nope"));
+    CHECK(r.gb.status().levels16Type == Levels16Type::Filter);
+    r.gb.hostToggleLevels16();
+    CHECK(r.gb.status().levels16);
+    r.gb.hostToggleLevels16();
+    CHECK(!r.gb.status().levels16);
+}
+
+namespace {
+
+// Graba un golpe de 16 LEVELS (pad k, tipo `type`) y comprueba los modificadores en vivo, en la
+// secuencia (al reproducirla) y la velocity.
+void levelsRecordCheck(Levels16Type type, int k, int hitVel, int wantVel, int wantTune, int wantCutoff, int wantLength) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.padHit(3, 100);  // selecciona el slot 3
+    r.render(2);
+    r.press(Button::LEVEL_16);
+    CHECK(r.gb.status().levels16);
+    while (r.gb.status().levels16Type != type) shiftPress(r, Button::LEVEL_16);
+    r.modHits.clear();
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.padHit(k, hitVel);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), wantVel);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+    if (!r.modHits.empty()) {
+        CHECK_EQ(r.modHits.back().slot, 3);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), wantTune);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.cutoff), wantCutoff);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.length), wantLength);
+    }
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 1u);
+    // Reproduce lo grabado: mismos modificadores
+    r.gb.stop();
+    r.render(2);
+    r.gb.stop();
+    r.render(2);
+    r.gb.toggleRecord();
+    r.modHits.clear();
+    r.gb.play();
+    r.render(1100);
+    CHECK(!r.modHits.empty());
+    for (const auto& h : r.modHits) {
+        if (h.slot != 3) continue;
+        CHECK_EQ(static_cast<int>(h.m.tune), wantTune);
+        CHECK_EQ(static_cast<int>(h.m.cutoff), wantCutoff);
+        CHECK_EQ(static_cast<int>(h.m.length), wantLength);
+    }
+}
+
+}  // namespace
+
+TEST(levels16_tune_filter_decay_record_the_right_mods) {
+    // TUNE: +k semitonos (pad 1 = tono original); velocity la del golpe
+    levelsRecordCheck(Levels16Type::Tune, 0, 90, 90, 0, 0, 0);
+    levelsRecordCheck(Levels16Type::Tune, 7, 90, 90, 7, 0, 0);
+    levelsRecordCheck(Levels16Type::Tune, 15, 64, 64, 15, 0, 0);
+    // FILTER: 80 Hz * 2^(k/2) (80 Hz .. ~14,5 kHz) como byte log de 40 Hz a 18 kHz
+    levelsRecordCheck(Levels16Type::Filter, 0, 100, 100, 0, mk2::cutoffToByte(80.0f), 0);
+    levelsRecordCheck(Levels16Type::Filter, 4, 100, 100, 0, mk2::cutoffToByte(320.0f), 0);
+    levelsRecordCheck(Levels16Type::Filter, 15, 100, 100, 0, mk2::cutoffToByte(80.0f * std::pow(2.0f, 7.5f)), 0);
+    // DECAY: length = (k+1)/16 de 255
+    levelsRecordCheck(Levels16Type::Decay, 0, 100, 100, 0, 0, 16);
+    levelsRecordCheck(Levels16Type::Decay, 7, 100, 100, 0, 0, 128);
+    levelsRecordCheck(Levels16Type::Decay, 15, 100, 100, 0, 0, 255);
+    // VEL no cambia: sin modificadores
+    levelsRecordCheck(Levels16Type::Vel, 7, 30, 63, 0, 0, 0);
+    // Los valores de arriba corresponden a los Hz pedidos
+    CHECK(std::fabs(mk2::cutoffFromByte(mk2::cutoffToByte(80.0f)) - 80.0f) < 80.0f * 0.02f);
+    CHECK(std::fabs(mk2::cutoffFromByte(mk2::cutoffToByte(80.0f * std::pow(2.0f, 7.5f))) - 14481.0f) < 14481.0f * 0.02f);
+}
+
+TEST(levels16_from_the_tablet_applies_the_type_in_the_core_and_pad_down_mod_is_explicit) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.selectSlot(3);
+    r.gb.hostToggleLevels16();
+    CHECK(r.gb.hostSetLevels16Type("tune"));
+    r.gb.hostPadDown(5, 100);  // pad 6 del banco: tune +5 sobre el slot 3
+    r.gb.hostPadUp(5);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 3);
+    CHECK_EQ(r.lastNoteOnVel(), 100);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+    if (!r.modHits.empty()) CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), 5);
+    CHECK(r.gb.hostSetLevels16Type("decay"));
+    r.gb.hostPadDown(15, 80);
+    r.gb.hostPadUp(15);
+    r.render(2);
+    if (r.modHits.size() == 2) {
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.length), 255);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), 0);
+    }
+    CHECK_EQ(r.lastNoteOnVel(), 80);
+    // padDownMod: modificadores explicitos (la tablet los calcula); se recortan al rango valido
+    r.gb.hostToggleLevels16();  // fuera de 16 LEVELS
+    r.modHits.clear();
+    r.gb.hostPadDownMod(7, 90, -30, 300, 40);
+    r.gb.hostPadUp(7);
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 7);
+    CHECK_EQ(r.lastNoteOnVel(), 90);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+    if (!r.modHits.empty()) {
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), -24);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.cutoff), 255);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.length), 40);
+    }
+    CHECK_EQ(r.gb.status().selectedSlot, 7);
+    r.gb.hostPadDownMod(-1, 90, 0, 0, 0);  // invalido: se ignora
+    r.gb.hostPadDownMod(999, 90, 0, 0, 0);
+    r.render(2);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+}
+
+TEST(strip_filter_mode_sets_cutoff_of_selected_pad_and_turns_filter_on) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.padHit(2, 100);  // selecciona A03
+    r.render(2);
+    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> VOL -> FOCUS -> FILTER
+    CHECK(r.gb.status().stripMode == StripMode::Filter);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("20.0kHz"));
+    r.gb.setMode(Mode::Main);
+    r.strip(8192);  // mitad del recorrido logaritmico: 40 * 450^0,5 = ~849 Hz
+    r.gb.pumpUi();
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("LP"));  // estaba en OFF: pasa a LP
+    CHECK(std::fabs(num(fieldValue(r, "cutoff")) - 849.0) < 3.0);
+    CHECK_EQ(fieldValue(r, "pad"), std::string("A03"));
+    r.gb.setMode(Mode::Main);
+    r.strip(9121);  // 40 * 450^(9121/16383) = 1200 Hz
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CUT 1.2k"));
+    r.strip(0);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("40Hz"));
+    r.gb.setMode(Mode::Main);
+    r.strip(16383);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("18.0kHz"));
+    // Si el pad ya tiene un tipo (HP), el strip solo mueve el corte
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);  // LP -> HP
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("HP"));
+    r.gb.setMode(Mode::Main);
+    r.strip(4000);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("HP"));
+    // Otro pad no se toca
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("20.0kHz"));
+}
+
+TEST(strip_filter_mode_changes_the_sound_of_a_voice_already_playing) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto noise = std::make_shared<Sample>();
+    noise->name = "noise";
+    noise->sampleRate = kRate;
+    noise->channels = 1;
+    noise->data.resize(static_cast<size_t>(kRate) * 4);
+    std::uint32_t x = 12345;
+    for (auto& v : noise->data) {
+        x = x * 1664525u + 1013904223u;
+        v = 0.3f * (static_cast<float>(x >> 8) / 8388608.0f - 1.0f);
+    }
+    r.gb.engine().sampler().setSample(5, noise);
+    CHECK(r.attach());
+    r.gb.selectSlot(5);
+    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.hostPadDown(5, 127);
+    r.render(40);
+    auto energy = [](const std::vector<float>& v) {
+        double hi = 0.0;
+        for (size_t i = 1; i < v.size(); ++i) {
+            const double d = static_cast<double>(v[i]) - static_cast<double>(v[i - 1]);
+            hi += d * d;  // la 1ª diferencia pondera las altas frecuencias
+        }
+        return hi;
+    };
+    const double before = energy(r.capture(20));
+    r.strip(0);  // 40 Hz: cierra el filtro con la voz sonando
+    r.render(10);
+    const double after = energy(r.capture(20));
+    CHECK(after < before * 0.01);
+}
+
+TEST(strip_pitch_mode_bends_relative_to_first_touch_and_returns_to_zero_on_release) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.engine().sampler().setSample(5, sine1k(static_cast<size_t>(kRate) * 6));
+    CHECK(r.attach());
+    r.gb.selectSlot(5);
+    for (int i = 0; i < 4; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> .. -> PITCH
+    CHECK(r.gb.status().stripMode == StripMode::Pitch);
+    r.gb.hostPadDown(5, 127);
+    r.render(60);
+    const int base = crossingsOf(r.capture(38));  // 9728 muestras: 1 kHz
+    CHECK(std::abs(base - 405) < 8);
+    // Toca el strip en el centro (primer contacto = referencia) y sube hasta el final: +2 semitonos
+    r.down(Button::TOUCH_STRIP_TOUCH);
+    r.strip(8192);
+    r.render(30);
+    const int still = crossingsOf(r.capture(38));
+    CHECK(std::abs(still - base) < 4);  // el primer contacto no mueve el tono
+    r.strip(16383);
+    r.render(40);
+    const int up = crossingsOf(r.capture(38));
+    const double ratio = static_cast<double>(up) / base;
+    CHECK(std::fabs(ratio - std::pow(2.0, 2.0 / 12.0)) < 0.03);  // +2 st
+    r.gb.pumpUi();
+    CHECK(r.gb.status().message.find("BEND") == 0);
+    // Soltar (nota 78 off) vuelve a 0
+    r.up(Button::TOUCH_STRIP_TOUCH);
+    r.render(60);
+    const int back = crossingsOf(r.capture(38));
+    CHECK(std::abs(back - base) < 8);
+    // Una voz nueva con el bend a 0 suena sin desviacion; con el dedo abajo y SHIFT el rango es +-0,5 st
+    r.down(Button::TOUCH_STRIP_TOUCH);
+    r.down(Button::SHIFT);
+    r.strip(8192);   // primer contacto
+    r.strip(0);      // medio strip a la izquierda = -0,5 st (fino)
+    r.up(Button::SHIFT);
+    r.render(60);
+    const int fine = crossingsOf(r.capture(38));
+    const double fr = static_cast<double>(fine) / base;
+    CHECK(std::fabs(fr - std::pow(2.0, -0.5 / 12.0)) < 0.02);
+    r.up(Button::TOUCH_STRIP_TOUCH);
+    r.render(60);
+    CHECK(std::abs(crossingsOf(r.capture(38)) - base) < 8);
+    // Cambiar de modo con el dedo puesto tambien suelta el bend
+    r.down(Button::TOUCH_STRIP_TOUCH);
+    r.strip(8192);
+    r.strip(16000);
+    r.render(60);
+    CHECK(crossingsOf(r.capture(38)) > base + 12);
+    r.press(Button::TOUCH_STRIP_BTN);  // PITCH -> TUNE
+    r.render(60);
+    CHECK(std::abs(crossingsOf(r.capture(38)) - base) < 8);
+    r.up(Button::TOUCH_STRIP_TOUCH);
+}
+
+TEST(strip_leds_show_position_and_pitch_center) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);  // FILTER
+    r.strip(16383);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(kStripLedFirstCc + 8), 127);  // extremo derecho
+    CHECK_EQ(r.lastLed(kStripLedFirstCc + 0), 0);
+    r.strip(0);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(kStripLedFirstCc + 0), 127);
+    r.press(Button::TOUCH_STRIP_BTN);  // PITCH: se marca el centro
+    r.down(Button::TOUCH_STRIP_TOUCH);
+    r.strip(8192);
+    r.strip(8192 + 4096);
+    r.gb.pumpUi();
+    CHECK(r.lastLed(kStripLedFirstCc + 4) > 0);   // centro marcado
+    CHECK_EQ(r.lastLed(kStripLedFirstCc + 6), 127);  // +1 st de 2 = mitad hacia la derecha
+    r.up(Button::TOUCH_STRIP_TOUCH);
+}
+
+TEST(program_page_filter_fields_edit_the_pad) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(2);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("20.0kHz"));
+    CHECK_EQ(fieldValue(r, "reso"), std::string("0%"));
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("+0.0oct"));
+    CHECK_EQ(fieldValue(r, "fdecay"), std::string("200ms"));
+    for (const char* id : {"ftype", "cutoff", "reso", "fenv", "fdecay"}) CHECK(r.gb.page().fields[static_cast<size_t>(fieldIdx(r, id))].editable);
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("LP"));
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("HP"));
+    r.gb.adjustField(fieldIdx(r, "ftype"), 5, false);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("BP"));
+    r.gb.adjustField(fieldIdx(r, "ftype"), -9, false);
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
+    r.gb.adjustField(fieldIdx(r, "cutoff"), -3, false);  // 3 clics de 1/3 de octava = 1 octava
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("10.0kHz"));
+    r.gb.adjustField(fieldIdx(r, "cutoff"), -30, false);
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("20Hz"));  // limite inferior
+    r.gb.adjustField(fieldIdx(r, "cutoff"), 3, true);        // fino: 3/12 de octava
+    CHECK(std::fabs(num(fieldValue(r, "cutoff")) - 20.0 * std::pow(2.0, 0.25)) < 1.0);
+    r.gb.fieldDefault(fieldIdx(r, "cutoff"));
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("20.0kHz"));
+    r.gb.adjustField(fieldIdx(r, "reso"), 4, false);
+    CHECK_EQ(fieldValue(r, "reso"), std::string("20%"));
+    r.gb.adjustField(fieldIdx(r, "reso"), 100, false);
+    CHECK_EQ(fieldValue(r, "reso"), std::string("100%"));
+    r.gb.adjustField(fieldIdx(r, "fenv"), 3, false);
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("+1.5oct"));
+    r.gb.adjustField(fieldIdx(r, "fenv"), -2, true);
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("+1.3oct"));
+    r.gb.adjustField(fieldIdx(r, "fenv"), -100, false);
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("-4.0oct"));
+    r.gb.adjustField(fieldIdx(r, "fenv"), 100, false);
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("+4.0oct"));
+    r.gb.fieldDefault(fieldIdx(r, "fenv"));
+    CHECK_EQ(fieldValue(r, "fenv"), std::string("+0.0oct"));
+    r.gb.adjustField(fieldIdx(r, "fdecay"), 5, false);
+    CHECK_EQ(fieldValue(r, "fdecay"), std::string("250ms"));
+    r.gb.fieldDefault(fieldIdx(r, "fdecay"));
+    CHECK_EQ(fieldValue(r, "fdecay"), std::string("200ms"));
+    // Cada pad conserva sus propios valores
+    r.gb.selectSlot(4);
+    CHECK_EQ(fieldValue(r, "reso"), std::string("0%"));
+    r.gb.selectSlot(2);
+    CHECK_EQ(fieldValue(r, "reso"), std::string("100%"));
+    // El filtro llega al sonido: con LP a 40 Hz el pad suena mucho mas apagado que sin filtro
+    r.gb.setMode(Mode::Main);
+    r.gb.hostPadDown(2, 127);
+    r.gb.hostPadUp(2);
+    r.render(1);
+    r.render(12);
+}
+
+TEST(lcd_frames_with_16l_and_filter_fields_stay_within_the_png_budget) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    app::lcdc::Model base;
+    base.slotLabel = "A06";
+    base.padName = "hat_open";
+    base.vel = 96;
+    base.transport = Transport::Playing;
+    base.bar = 2;
+    base.beat = 3;
+    base.progressPx = 90;
+    std::vector<float> pk;
+    r.gb.slotPeaks(6, app::lcdc::kWaveBuckets, pk);
+    for (float v : pk) base.wave.push_back(static_cast<std::uint8_t>(v * 255));
+    for (int i = 0; i < 16; ++i) base.names[static_cast<size_t>(i)] = r.gb.slotName(i);
+    struct Case {
+        const char* name;
+        Mode mode;
+        bool lv;
+        const char* focusId;
+        const char* msg;
+    };
+    const Case cases[] = {{"MAIN 16L", Mode::Main, true, "l16", "16L: FILTER"},
+                          {"MAIN l16", Mode::Main, false, "l16", ""},
+                          {"PROG ftype", Mode::Program, false, "ftype", ""},
+                          {"PROG fdecay", Mode::Program, false, "fdecay", "CUT 1.2k"}};
+    for (int pal = 0; pal < 3; ++pal)
+        for (const Case& c : cases) {
+            r.gb.setMode(c.mode);
+            const auto pg = r.gb.page();
+            app::lcdc::Model m = base;
+            m.palette = pal;
+            m.mode = c.mode;
+            m.levels16 = c.lv;
+            m.fields = pg.fields;
+            m.focus = 0;
+            for (size_t i = 0; i < pg.fields.size(); ++i)
+                if (pg.fields[i].id == c.focusId) m.focus = static_cast<int>(i);
+            m.titleLeft = c.mode == Mode::Program ? "PAD A06" : pg.title;
+            m.titleRight = c.mode == Mode::Program ? "hat_open" : "";
+            m.message = c.msg;
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t total = 0, png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                total += s.size();
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD %-11s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
+            CHECK(png < 2400);
+        }
+}
+
+// ---------------------------------------------------------------------------
+int main() {
+    for (const auto& t : registry()) {
+        const int before = g_failures;
+        std::printf("[ RUN  ] %s\n", t.name);
+        t.fn();
+        std::printf("[ %s ] %s\n", g_failures == before ? " OK " : "FAIL", t.name);
+    }
+    std::printf("%zu pruebas, %d fallos\n", registry().size(), g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

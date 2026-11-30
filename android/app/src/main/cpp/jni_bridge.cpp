@@ -1,0 +1,612 @@
+// Puente JNI entre Kotlin (dev.mk2.groovebox.NativeBridge) y el núcleo C++ (mk2::app::Groovebox).
+//
+// Replica el orden de arranque y apagado de mk2play (core/demo/mk2play.cpp):
+//   init:     prepareAudio(48000) -> start -> (si la frecuencia real difiere) stop -> prepareAudio(real)
+//             -> start -> setOutputLatencyMs -> loadTestKit(0)
+//   shutdown: silence -> ~100 ms -> audio.stop -> detachController -> cerrar AMidi -> destruir
+//
+// Hilos: todas las funciones JNI las llama Kotlin desde hilos de aplicación (nunca desde el hilo de
+// audio) y se serializan con g.mu. El hilo de audio solo ejecuta Groovebox::renderAudio, sin JNI.
+#include <android/log.h>
+#include <jni.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "aaudio_device.hpp"
+#include "amidi_transport.hpp"
+#include "mk2/app/groovebox.hpp"
+
+namespace {
+
+constexpr const char* kTag = "MK2";
+
+void logI(const std::string& m) { __android_log_print(ANDROID_LOG_INFO, kTag, "%s", m.c_str()); }
+void logW(const std::string& m) { __android_log_print(ANDROID_LOG_WARN, kTag, "%s", m.c_str()); }
+void logE(const std::string& m) { __android_log_print(ANDROID_LOG_ERROR, kTag, "%s", m.c_str()); }
+
+// Estado global del lado C++, protegido por mu.
+struct Globals {
+    std::mutex mu;
+    std::unique_ptr<mk2::app::Groovebox> gb;
+    std::unique_ptr<mk2::audio::AAudioDevice> audio;
+    std::unique_ptr<mk2::AMidiTransport> midi;
+    bool midiAttached = false;
+    std::string midiName;
+    std::string initError;
+};
+
+Globals g;
+
+std::string toStd(JNIEnv* env, jstring s) {
+    if (!s) return {};
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    if (!c) return {};
+    std::string r(c);
+    env->ReleaseStringUTFChars(s, c);
+    return r;
+}
+
+jstring toJava(JNIEnv* env, const std::string& s) { return env->NewStringUTF(s.c_str()); }
+
+// ---- JSON mínimo (se parsea con org.json en Kotlin) ----
+std::string jsonStr(const std::string& s) {
+    std::string o = "\"";
+    for (const unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    std::snprintf(b, sizeof b, "\\u%04x", c);
+                    o += b;
+                } else {
+                    o += static_cast<char>(c);
+                }
+        }
+    }
+    return o + "\"";
+}
+
+std::string jsonNum(double v) {
+    if (!std::isfinite(v)) return "0";
+    char b[48];
+    std::snprintf(b, sizeof b, "%.4f", v);
+    return b;
+}
+
+// Con g.mu tomado. Vacío = sin problema. Cualquier error de envío o recepción tras el attach
+// (el transporte limpia lastError al abrir) o isOpen()==false cuenta como fallo del MIDI.
+std::string midiErrorLocked() {
+    if (!g.midiAttached || !g.midi) return {};
+    std::string e = g.midi->lastError();
+    if (e.empty() && !g.midi->isOpen()) e = "transporte MIDI cerrado";
+    return e;
+}
+
+const char* jsonBool(bool b) { return b ? "true" : "false"; }
+
+const char* transportName(mk2::Transport t) {
+    switch (t) {
+        case mk2::Transport::Stopped: return "stopped";
+        case mk2::Transport::CountIn: return "countin";
+        case mk2::Transport::Playing: return "playing";
+        case mk2::Transport::Recording: return "recording";
+    }
+    return "stopped";
+}
+
+const char* clickName(mk2::ClickMode m) {
+    switch (m) {
+        case mk2::ClickMode::Off: return "off";
+        case mk2::ClickMode::RecOnly: return "rec";
+        case mk2::ClickMode::Always: return "on";
+    }
+    return "off";
+}
+
+// NewStringUTF espera UTF-8 modificado: las secuencias de 4 bytes (emoji...) se sustituyen por '?'.
+std::string bmpOnly(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0xF0) {
+            o += '?';
+            while (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) ++i;
+        } else {
+            o += static_cast<char>(c);
+        }
+    }
+    return o;
+}
+
+mk2::Grid toGrid(jint g) { return static_cast<mk2::Grid>(std::min(std::max(static_cast<int>(g), 0), mk2::kGridCount - 1)); }
+
+// Con g.mu tomado. Para y destruye todo en el orden de mk2play.
+void shutdownLocked() {
+    if (!g.gb && !g.audio && !g.midi) return;
+    logI("shutdown: silence, parar audio, soltar controlador, cerrar MIDI");
+    if (g.gb) g.gb->silence();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (g.audio) g.audio->stop();
+    if (g.gb) g.gb->detachController();
+    if (g.midi) g.midi->close();
+    if (g.gb) g.gb->engine().sampler().collectGarbage();
+    g.midiAttached = false;
+    g.midiName.clear();
+    g.midi.reset();
+    g.audio.reset();
+    g.gb.reset();
+    logI("shutdown completado");
+}
+
+bool initLocked(const std::string& filesDir) {
+    if (g.gb && g.audio) return true;  // idempotente
+    shutdownLocked();                  // restos de un init fallido
+    g.initError.clear();
+
+    mk2::app::GrooveboxOptions gopt;
+    gopt.log = [](const std::string& m) { logI(m); };
+    gopt.warn = [](const std::string& m) { logW(m); };
+    g.gb = std::make_unique<mk2::app::Groovebox>(gopt);
+    g.audio = std::make_unique<mk2::audio::AAudioDevice>();
+    mk2::app::Groovebox* gb = g.gb.get();
+    mk2::audio::AAudioDevice* audio = g.audio.get();
+    auto render = [gb](float* out, int frames) { gb->renderAudio(out, frames); };
+
+    auto fail = [&](const std::string& why) {
+        g.initError = why;
+        logE("init falló: " + why);
+        if (g.audio) g.audio->stop();
+        g.audio.reset();
+        g.gb.reset();
+        return false;
+    };
+
+    mk2::audio::AudioConfig cfg;  // sampleRate 0 = el del dispositivo
+    gb->prepareAudio(48000, 1024, 0.0);
+    constexpr int kPreparedRate = 48000;
+    if (!audio->start(cfg, render)) return fail("no se pudo abrir el audio: " + audio->lastError());
+    if (audio->sampleRate() != kPreparedRate) {
+        const int realRate = audio->sampleRate();
+        const int realBuf = audio->bufferFrames();
+        logI("frecuencia real " + std::to_string(realRate) + " Hz != " + std::to_string(kPreparedRate) +
+             ": reabriendo");
+        audio->stop();
+        gb->prepareAudio(realRate, std::max(realBuf, 1024), 0.0);
+        cfg.sampleRate = realRate;
+        if (!audio->start(cfg, render) || audio->sampleRate() != realRate)
+            return fail("no se pudo reabrir el audio a " + std::to_string(realRate) +
+                        " Hz: " + audio->lastError());
+    }
+    gb->setOutputLatencyMs(audio->outputLatencyMs());
+    gb->loadTestKit(0);
+
+    char line[256];
+    std::snprintf(line, sizeof line,
+                  "Audio: %d Hz, burst %d frames, buffer %d frames, latencia %.2f ms, %s",
+                  audio->sampleRate(), audio->framesPerBurst(), audio->bufferSizeFrames(),
+                  audio->outputLatencyMs(), audio->isExclusive() ? "EXCLUSIVE" : "SHARED");
+    logI(line);
+    if (!audio->lastError().empty()) logW("Aviso audio: " + audio->lastError());
+    logI("init completado (filesDir=" + filesDir + ")");
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_init(JNIEnv* env, jobject, jstring filesDir) {
+    const std::string dir = toStd(env, filesDir);
+    std::lock_guard<std::mutex> lk(g.mu);
+    return initLocked(dir) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_shutdown(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    shutdownLocked();
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_attachMidi(JNIEnv* env, jobject, jobject device,
+                                                                          jint devOutPort, jint devInPort) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (!g.gb) {
+        logW("attachMidi sin init");
+        return JNI_FALSE;
+    }
+    if (g.midiAttached) {  // sustituye al anterior
+        g.gb->detachController();
+        if (g.midi) g.midi->close();
+        g.midiAttached = false;
+    }
+    auto t = std::make_unique<mk2::AMidiTransport>();
+    if (!t->openFromJava(env, device, devOutPort, devInPort)) {
+        logE("attachMidi: openFromJava falló: " + t->lastError());
+        return JNI_FALSE;
+    }
+    if (!g.gb->attachController(*t)) {
+        logE("attachMidi: attachController falló");
+        t->close();
+        return JNI_FALSE;
+    }
+    g.midi = std::move(t);
+    g.midiAttached = true;
+    logI("MIDI conectado (puerto MK2->app " + std::to_string(devOutPort) + ", app->MK2 " +
+         std::to_string(devInPort) + ")");
+    return JNI_TRUE;
+}
+
+// deviceGone = true: el MK2 ya no está (USB ausente, error nativo...). Se marca el transporte como
+// muerto ANTES de soltar el controlador para que ningún envío pendiente reintente, y no se intenta
+// la limpieza visual (pads, LEDs, LCD).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_detachMidi(JNIEnv*, jobject, jboolean deviceGone) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    const bool gone = deviceGone == JNI_TRUE;
+    if (gone && g.midi) g.midi->markDead("dispositivo ausente");
+    if (g.gb) g.gb->detachController(gone);
+    if (g.midi) g.midi->close();
+    if (g.midiAttached) logI(gone ? "MIDI desconectado (dispositivo ausente)" : "MIDI desconectado");
+    g.midi.reset();
+    g.midiAttached = false;
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setMidiName(JNIEnv* env, jobject, jstring name) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    g.midiName = toStd(env, name);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_midiError(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    return toJava(env, midiErrorLocked());
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_play(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->play();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_stop(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->stop();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_toggleRecord(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->toggleRecord();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setBpm(JNIEnv*, jobject, jdouble bpm) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setBpm(bpm);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setBank(JNIEnv*, jobject, jint bank) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setBank(bank);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_loadKitFolder(JNIEnv* env, jobject, jstring path) {
+    const std::string dir = toStd(env, path);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (!g.gb) return toJava(env, "el motor no está iniciado");
+    std::vector<std::string> errors;
+    int loaded = 0;
+    if (!g.gb->loadKitFolder(dir, 0, errors, &loaded)) {
+        const std::string e = errors.empty() ? "error desconocido" : errors[0];
+        logW("kit \"" + dir + "\": " + e);
+        return toJava(env, e);
+    }
+    g.gb->loadTestKit(1);  // como mk2play --kit: el kit sintetizado pasa al banco B
+    logI("kit \"" + dir + "\": " + std::to_string(loaded) + "/16 samples");
+    std::string msg;
+    for (const std::string& e : errors) {
+        logW("kit: " + e);
+        if (!msg.empty()) msg += "\n";
+        msg += e;
+    }
+    if (!msg.empty()) msg = "Cargados " + std::to_string(loaded) + "/16. " + msg;
+    return toJava(env, msg);
+}
+
+// ---- Acciones de la UI Compose (todas seguras sin motor iniciado) ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padDown(JNIEnv*, jobject, jint slot, jint velocity) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostPadDown(slot, velocity);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padUp(JNIEnv*, jobject, jint slot) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostPadUp(slot);
+}
+
+// Golpe con modificadores explicitos (tune -24..24, cutoff 0..255, length 0..255); el nucleo los recorta.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padDownMod(JNIEnv*, jobject, jint slot, jint velocity,
+                                                                      jint tune, jint cutoff, jint length) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostPadDownMod(slot, velocity, tune, cutoff, length);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_toggleLevels16(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostToggleLevels16();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setLevels16Type(JNIEnv* env, jobject, jstring type) {
+    const std::string id = toStd(env, type);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->hostSetLevels16Type(id)) logW("setLevels16Type: tipo desconocido \"" + id + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_playFromStart(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostPlayFromStart();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_toggleFullLevel(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostToggleFullLevel();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setNoteRepeat(JNIEnv*, jobject, jboolean active,
+                                                                         jint grid) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetNoteRepeat(active == JNI_TRUE, toGrid(grid));
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_tapTempo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostTapTempo();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setQuantize(JNIEnv*, jobject, jboolean on, jint grid) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetQuantize(on == JNI_TRUE, toGrid(grid));
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setLengthBars(JNIEnv*, jobject, jint bars) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetLengthBars(bars);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setSwing(JNIEnv*, jobject, jfloat percent) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetSwing(percent);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setClickMode(JNIEnv*, jobject, jint mode) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetClickMode(mode);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_undo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostUndo();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_redo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostRedo();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setErase(JNIEnv*, jobject, jboolean held) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetErase(held == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_clearSequence(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostClearSequence();
+}
+
+// ---- Paginas y campos (M1): todas seguras sin motor iniciado ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setMode(JNIEnv* env, jobject, jstring mode) {
+    const std::string id = toStd(env, mode);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->setModeById(id)) logW("setMode: modo desconocido \"" + id + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_focusField(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->focusField(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_adjustField(JNIEnv*, jobject, jint index, jint delta,
+                                                                       jboolean fine) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->adjustField(index, delta, fine == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fieldDefault(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->fieldDefault(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_pressEnter(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->pressEnter();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_toggleSlotMute(JNIEnv*, jobject, jint slot) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->toggleSlotMute(slot);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setLcdPalette(JNIEnv*, jobject, jint palette) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setLcdPalette(palette);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_selectSlot(JNIEnv*, jobject, jint slot) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->selectSlot(slot);
+}
+
+// 16 nombres del banco (orden de slot). Sin motor o banco invalido: 16 cadenas vacias.
+JNIEXPORT jobjectArray JNICALL Java_dev_mk2_groovebox_NativeBridge_bankNames(JNIEnv* env, jobject, jint bank) {
+    constexpr jsize kN = mk2::kPadsPerBank;
+    std::string names[kN];
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb && bank >= 0 && bank < mk2::kBanks)
+            for (jsize i = 0; i < kN; ++i) names[i] = g.gb->slotName(bank * mk2::kPadsPerBank + i);
+    }
+    jclass strCls = env->FindClass("java/lang/String");
+    if (!strCls) return nullptr;
+    jstring empty = env->NewStringUTF("");
+    jobjectArray arr = empty ? env->NewObjectArray(kN, strCls, empty) : nullptr;
+    if (empty) env->DeleteLocalRef(empty);
+    env->DeleteLocalRef(strCls);
+    if (!arr) return nullptr;
+    for (jsize i = 0; i < kN; ++i) {
+        if (names[i].empty()) continue;
+        jstring js = env->NewStringUTF(bmpOnly(names[i]).c_str());
+        if (!js) {
+            env->ExceptionClear();  // UTF-8 modificado invalido: se deja vacio
+            continue;
+        }
+        env->SetObjectArrayElement(arr, i, js);
+        env->DeleteLocalRef(js);
+    }
+    return arr;
+}
+
+// Picos 0..1 por bloque; array vacio si no hay sample o el motor no esta iniciado.
+JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_slotPeaks(JNIEnv* env, jobject, jint slot,
+                                                                            jint buckets) {
+    std::vector<float> pk;
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb) g.gb->slotPeaks(slot, buckets, pk);
+    }
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(pk.size()));
+    if (!arr) return nullptr;
+    if (!pk.empty()) env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(pk.size()), pk.data());
+    return arr;
+}
+
+// 16 contadores de disparos del banco (ceros si no hay motor).
+JNIEXPORT jintArray JNICALL Java_dev_mk2_groovebox_NativeBridge_triggerCounts(JNIEnv* env, jobject, jint bank) {
+    constexpr jsize kN = mk2::kPadsPerBank;
+    jint v[kN] = {};
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb && bank >= 0 && bank < mk2::kBanks)
+            for (jsize i = 0; i < kN; ++i)
+                v[i] = static_cast<jint>(g.gb->triggerCount(bank * mk2::kPadsPerBank + i));
+    }
+    jintArray arr = env->NewIntArray(kN);
+    if (!arr) return nullptr;
+    env->SetIntArrayRegion(arr, 0, kN, v);
+    return arr;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    std::string j = "{";
+    if (!g.gb || !g.audio) {
+        j += "\"initialized\":false,\"initError\":" + jsonStr(g.initError) + "}";
+        return toJava(env, j);
+    }
+    // Como mk2play: si el audio se cae, AUDIO OFF en el LCD y el estado.
+    g.gb->setAudioOk(g.audio->running());
+    const mk2::app::GrooveboxStatus s = g.gb->status();
+    const mk2::audio::AAudioDevice& a = *g.audio;
+
+    j += "\"initialized\":true,\"initError\":\"\"";
+    j += ",\"transport\":" + jsonStr(transportName(s.transport));
+    j += ",\"bpm\":" + jsonNum(s.bpm);
+    j += ",\"bar\":" + std::to_string(s.bar);
+    j += ",\"beat\":" + std::to_string(s.beat);
+    j += ",\"countInBeat\":" + std::to_string(s.countInBeat);
+    j += ",\"lengthBars\":" + std::to_string(s.lengthBars);
+    j += ",\"loopBars\":" + std::to_string(s.lengthBars);
+    j += ",\"loopPos\":" + jsonNum(s.loopPos);
+    j += std::string(",\"recordArmed\":") + jsonBool(s.recordArmed);
+    j += std::string(",\"quantize\":") + jsonBool(s.quantize);
+    j += ",\"quantizeGrid\":" + std::to_string(static_cast<int>(s.quantizeGrid));
+    j += std::string(",\"repeat\":") + jsonBool(s.repeat);
+    j += ",\"repeatGrid\":" + std::to_string(static_cast<int>(s.repeatGrid));
+    j += ",\"swing\":" + jsonNum(s.swing);
+    j += std::string(",\"erase\":") + jsonBool(s.erase);
+    j += std::string(",\"undoAvailable\":") + jsonBool(s.undoAvailable);
+    j += ",\"undoDepth\":" + std::to_string(s.undoDepth);
+    j += ",\"redoDepth\":" + std::to_string(s.redoDepth);
+    j += std::string(",\"redoAvailable\":") + jsonBool(s.redoAvailable);
+    j += ",\"clickMode\":" + jsonStr(clickName(s.clickMode));
+    j += ",\"bank\":" + std::to_string(s.bank);
+    j += std::string(",\"fullLevel\":") + jsonBool(s.fullLevel);
+    j += std::string(",\"shift\":") + jsonBool(s.shift);
+    j += ",\"lastPad\":" + std::to_string(s.lastPad);
+    j += ",\"lastBank\":" + std::to_string(s.lastBank);
+    j += ",\"lastVelocity\":" + std::to_string(s.lastVelocity);
+    j += ",\"lastPadName\":" + jsonStr(s.lastPadName);
+    j += ",\"lastName\":" + jsonStr(s.lastPadName);
+    j += ",\"lastVel\":" + std::to_string(s.lastVelocity);
+    j += ",\"voices\":" + std::to_string(s.voices);
+    j += ",\"cpuPercent\":" + std::to_string(s.cpuPercent);
+    j += ",\"cpu\":" + std::to_string(s.cpuPercent);
+    j += ",\"volumeDb\":" + std::to_string(s.volumeDb);
+    j += ",\"meterL\":" + jsonNum(s.meterL);
+    j += ",\"meterR\":" + jsonNum(s.meterR);
+    j += std::string(",\"clip\":") + jsonBool(s.clip);
+    j += std::string(",\"audioOk\":") + jsonBool(s.audioOk);
+    j += std::string(",\"controllerConnected\":") + jsonBool(s.controllerConnected);
+    j += ",\"message\":" + jsonStr(s.message);
+
+    const mk2::app::PageView pg = g.gb->page();
+    j += ",\"page\":{\"mode\":" + jsonStr(mk2::app::modeId(pg.mode));
+    j += ",\"title\":" + jsonStr(pg.title);
+    j += ",\"focus\":" + std::to_string(pg.focus);
+    j += std::string(",\"modeMenu\":") + jsonBool(pg.modeMenu);
+    j += ",\"fields\":[";
+    for (size_t i = 0; i < pg.fields.size(); ++i) {
+        const mk2::app::PageField& f = pg.fields[i];
+        if (i) j += ",";
+        j += "{\"id\":" + jsonStr(f.id) + ",\"label\":" + jsonStr(f.label) + ",\"value\":" + jsonStr(f.value) +
+             std::string(",\"editable\":") + jsonBool(f.editable) + "}";
+    }
+    j += "]}";
+    j += ",\"selectedSlot\":" + std::to_string(s.selectedSlot);
+    j += ",\"padMutes\":[";
+    for (size_t i = 0; i < s.padMutes.size(); ++i) j += std::string(i ? "," : "") + jsonBool(s.padMutes[i]);
+    j += "]";
+    j += ",\"stripMode\":" + jsonStr(mk2::app::stripModeId(s.stripMode));
+    j += std::string(",\"levels16\":") + jsonBool(s.levels16);
+    j += ",\"levels16Type\":" + jsonStr(mk2::app::levels16TypeId(s.levels16Type));
+    j += ",\"lcdPalette\":" + std::to_string(s.lcdPalette);
+
+    j += ",\"audio\":{";
+    j += std::string("\"running\":") + jsonBool(a.running());
+    j += ",\"sampleRate\":" + std::to_string(a.sampleRate());
+    j += ",\"framesPerBurst\":" + std::to_string(a.framesPerBurst());
+    j += ",\"bufferSizeFrames\":" + std::to_string(a.bufferSizeFrames());
+    j += ",\"callbackFrames\":" + std::to_string(a.bufferFrames());
+    j += ",\"latencyMs\":" + jsonNum(a.outputLatencyMs());
+    j += ",\"underruns\":" + std::to_string(a.underruns());
+    j += ",\"sharing\":" + jsonStr(a.isExclusive() ? "EXCLUSIVE" : "SHARED");
+    j += ",\"lastError\":" + jsonStr(a.lastError());
+    j += ",\"deviceName\":" + jsonStr(a.deviceName());
+    j += "}";
+
+    j += ",\"midi\":{";
+    j += std::string("\"connected\":") + jsonBool(g.midiAttached);
+    j += ",\"name\":" + jsonStr(g.midiName);
+    j += ",\"midiError\":" + jsonStr(midiErrorLocked());
+    j += ",\"lastError\":" + jsonStr(g.midi ? g.midi->lastError() : std::string());
+    j += "}}";
+    return toJava(env, j);
+}
+
+}  // extern "C"

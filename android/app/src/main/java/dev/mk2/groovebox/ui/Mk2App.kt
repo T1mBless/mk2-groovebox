@@ -1,0 +1,177 @@
+package dev.mk2.groovebox.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.mk2.groovebox.ui.components.HardKey
+import dev.mk2.groovebox.ui.components.Led
+import dev.mk2.groovebox.ui.components.Mode
+import dev.mk2.groovebox.ui.components.ModeMapOverlay
+import dev.mk2.groovebox.ui.components.modeLabel
+import dev.mk2.groovebox.ui.components.ModeBar
+import dev.mk2.groovebox.ui.screens.PadsScreen
+import dev.mk2.groovebox.ui.screens.PadMuteScreen
+import dev.mk2.groovebox.ui.screens.PageScreen
+import dev.mk2.groovebox.ui.screens.previewUi
+import dev.mk2.groovebox.ui.state.Mk2Ui
+import dev.mk2.groovebox.ui.state.PageState
+import dev.mk2.groovebox.ui.theme.Mk2Colors
+import dev.mk2.groovebox.ui.theme.chassis
+import dev.mk2.groovebox.ui.theme.chassisStyle
+import java.util.Locale
+
+/**
+ * Raíz de la UI: chasis, cabecera (marca, modos, MODOS, audio, MK2, DIAG) y la pantalla activa.
+ * La pantalla la decide `page.mode` del núcleo (el MK2 manda); con un nativo antiguo sin página, el modo local.
+ */
+@Composable
+fun Mk2App(ui: Mk2Ui) {
+    var diag by rememberSaveable { mutableStateOf(false) }
+    var localMode by rememberSaveable { mutableStateOf("main") }
+    var mapOpen by remember { mutableStateOf(false) }
+
+    // Lectura de estado (~33 ms) solo mientras la actividad está visible (STARTED).
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(ui, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { ui.poll() }
+    }
+    DisposableEffect(ui) { onDispose { ui.close() } }
+
+    val page = ui.core.page
+    val modeId = page?.mode ?: localMode
+    val pick: (String) -> Unit = { id ->
+        localMode = id
+        diag = false
+        mapOpen = false
+        ui.cmd { setMode(id) }
+    }
+
+    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF4FC3F7))) {
+        Column(Modifier.fillMaxSize().chassis(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Header(
+                ui, modeId, diag, mapOpen, onMode = { pick(it.id) },
+                onMap = { mapOpen = !mapOpen },
+                onDiag = { diag = !diag; mapOpen = false },
+            )
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                val full = Modifier.fillMaxSize()
+                if (diag) {
+                    Surface(full, color = Color(0xFF0F1115)) { DiagScreen() }
+                } else {
+                    when (modeId) {
+                        "main" -> PadsScreen(ui, full)
+                        "padmute" -> PadMuteScreen(ui, full)
+                        else -> PageScreen(ui, page ?: PageState(modeId, modeLabel(modeId)), full)
+                    }
+                }
+                if (!diag && (mapOpen || page?.modeMenu == true)) {
+                    ModeMapOverlay(ui.lcdTheme.palette, modeId, onPick = pick, onClose = { mapOpen = false })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header(
+    ui: Mk2Ui,
+    modeId: String,
+    diag: Boolean,
+    mapOpen: Boolean,
+    onMode: (Mode) -> Unit,
+    onMap: () -> Unit,
+    onDiag: () -> Unit,
+) {
+    val barMode = if (diag) null else Mode.entries.firstOrNull { it.id == modeId }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .drawBehind {
+                drawLine(
+                    Mk2Colors.Divider, Offset(0f, size.height - 0.5.dp.toPx()), Offset(size.width, size.height - 0.5.dp.toPx()),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
+            .padding(bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            "MK2 GROOVEBOX", color = Mk2Colors.TextBright,
+            style = chassisStyle(15.sp, spacing = 3.sp),
+        )
+        ModeBar(barMode, onMode, Modifier.padding(start = 6.dp))
+        HardKey(
+            "MODOS", onMap, height = 28.dp, shadow = 0.dp, active = mapOpen || (!diag && barMode == null),
+            fontSize = 10.sp, spacing = 1.2.sp, stretch = false, horizontalPadding = 8.dp,
+        )
+        Spacer(Modifier.weight(1f))
+        AudioStatus(ui)
+        HardKey(
+            "DIAG", onDiag, height = 28.dp, shadow = 0.dp, active = diag, fontSize = 11.sp, spacing = 1.5.sp,
+            stretch = false, horizontalPadding = 10.dp,
+        )
+    }
+}
+
+/** Texto de audio, indicador del strip y LED del MK2; lee solo `ui.audio` y `ui.core.stripMode`. */
+@Composable
+private fun RowScope.AudioStatus(ui: Mk2Ui) {
+    val a = ui.audio
+    val text = String.format(Locale.US, "%d kHz · %d ms · CPU %d%%", a.sampleRate / 1000, Math.round(a.latencyMs), a.cpu)
+    val strip = when (ui.core.stripMode) { "tune" -> "TUNE"; "vol" -> "VOL"; "focus" -> "FOCO"; "filter" -> "FILTER"; "pitch" -> "PITCH"; else -> "" }
+    Column(horizontalAlignment = Alignment.End) {
+        Text(text, color = Mk2Colors.TextDim, style = chassisStyle(11.sp, spacing = 2.sp))
+        if (strip.isNotEmpty()) Text("STRIP: $strip", color = Mk2Colors.TextDim, style = chassisStyle(10.sp, spacing = 1.5.sp))
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Led(on = a.midiConnected, color = Mk2Colors.LedGreen)
+        Text("MK2", color = Mk2Colors.TextHeader, style = chassisStyle(11.sp, spacing = 1.8.sp))
+    }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
+private fun HeaderPreview() {
+    val ui = androidx.compose.runtime.remember { previewUi() }
+    Box(Modifier.chassis()) { Header(ui, "main", false, false, {}, {}, {}) }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
+private fun ModeMapPreview() {
+    val ui = androidx.compose.runtime.remember { previewUi() }
+    Box(Modifier.chassis()) { ModeMapOverlay(ui.lcdTheme.palette, "program", {}, {}) }
+}
