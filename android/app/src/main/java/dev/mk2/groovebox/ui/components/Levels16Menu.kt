@@ -1,14 +1,10 @@
 package dev.mk2.groovebox.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -20,27 +16,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.ui.state.Mk2Ui
-import dev.mk2.groovebox.ui.theme.LocalLcdPalette
 
 /**
  * Menú de 16 LEVELS (pulsación larga de F4): tipo (VEL / TUNE / FILTER / DECAY), escala, tónica y octava.
- * Cada elemento se aplica al tocarlo y el menú sigue abierto para probar los pads; el toque fuera lo cierra.
+ * Cada elemento se aplica al tocarlo y el menú sigue abierto para probar los pads; lo cierra MenuLayer (scrim, CERRAR, Atrás o F4).
+ * Es solo el contenido: el recuadro, el scrim y la fila CERRAR los pone [MenuLayer].
  * Lo elegido llega del núcleo (statusJson), igual que en el MK2.
  */
 @Composable
-fun BoxScope.Levels16Menu(ui: Mk2Ui, onClose: () -> Unit) {
-    val p = LocalLcdPalette.current
+fun Levels16Menu(ui: Mk2Ui) {
     val s = ui.core
-    Box(
-        Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onClose() } },
-        contentAlignment = Alignment.Center,
-    ) {
+    run {
         Column(
-            Modifier
-                .background(p.bgTop)
-                .border(2.dp, p.ink)
-                .pointerInput(Unit) { detectTapGestures { } }
-                .padding(10.dp),
+            Modifier.padding(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             LcdText("- 16 LEVELS -", size = 26.sp)

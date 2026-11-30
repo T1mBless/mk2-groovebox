@@ -33,11 +33,11 @@ import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
 import dev.mk2.groovebox.ui.components.LcdWaveform
-import dev.mk2.groovebox.ui.components.PaletteMenu
 import dev.mk2.groovebox.ui.components.pageField
 import dev.mk2.groovebox.ui.state.FakeBackend
 import dev.mk2.groovebox.ui.state.FakeData
 import dev.mk2.groovebox.ui.state.Mk2Ui
+import dev.mk2.groovebox.ui.state.UiMenu
 import dev.mk2.groovebox.ui.state.PageField
 import dev.mk2.groovebox.ui.state.PageState
 import dev.mk2.groovebox.ui.state.parseUiStatus
@@ -52,12 +52,14 @@ import java.util.Locale
  */
 @Composable
 fun PageScreen(ui: Mk2Ui, page: PageState, modifier: Modifier = Modifier) {
-    var menu by remember { mutableStateOf(false) }
     val program = page.mode == "program"
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Lcd(ui.lcdTheme.palette, Modifier.fillMaxWidth().weight(1f), onLongPress = { menu = true }) {
+                Lcd(
+                    ui.lcdTheme.palette, Modifier.fillMaxWidth().weight(1f),
+                    onLongPress = { ui.openMenu(UiMenu.PALETTE) }, onBounds = ui::reportLcdBounds,
+                ) {
                     val s = ui.core
                     LcdTitleBar("==== ${page.title.ifEmpty { "PAGE" }} ====", String.format(Locale.US, "BAR %03d.%02d.000", s.bar, s.beat))
                     if (page.fields.isEmpty()) {
@@ -67,7 +69,6 @@ fun PageScreen(ui: Mk2Ui, page: PageState, modifier: Modifier = Modifier) {
                     } else {
                         PageFields(ui, page, Modifier.padding(start = 14.dp, top = 46.dp, end = 14.dp))
                     }
-                    if (menu) PaletteMenu(ui, onClose = { menu = false })
                 }
                 PageFKeys(ui, page)
             }

@@ -40,12 +40,14 @@ import dev.mk2.groovebox.ui.components.Mode
 import dev.mk2.groovebox.ui.components.ModeMapOverlay
 import dev.mk2.groovebox.ui.components.modeLabel
 import dev.mk2.groovebox.ui.components.ModeBar
+import dev.mk2.groovebox.ui.components.MenuLayer
 import dev.mk2.groovebox.ui.screens.PadsScreen
 import dev.mk2.groovebox.ui.screens.PadMuteScreen
 import dev.mk2.groovebox.ui.screens.PageScreen
 import dev.mk2.groovebox.ui.screens.previewUi
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.PageState
+import dev.mk2.groovebox.ui.state.UiMenu
 import dev.mk2.groovebox.ui.theme.Mk2Colors
 import dev.mk2.groovebox.ui.theme.chassis
 import dev.mk2.groovebox.ui.theme.chassisStyle
@@ -59,7 +61,7 @@ import java.util.Locale
 fun Mk2App(ui: Mk2Ui) {
     var diag by rememberSaveable { mutableStateOf(false) }
     var localMode by rememberSaveable { mutableStateOf("main") }
-    var mapOpen by remember { mutableStateOf(false) }
+    val mapOpen = ui.menu == UiMenu.MODES
 
     // Lectura de estado (~33 ms) solo mientras la actividad está visible (STARTED).
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -73,16 +75,17 @@ fun Mk2App(ui: Mk2Ui) {
     val pick: (String) -> Unit = { id ->
         localMode = id
         diag = false
-        mapOpen = false
+        ui.closeMenus()
         ui.cmd { setMode(id) }
     }
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF4FC3F7))) {
+        Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().chassis(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Header(
                 ui, modeId, diag, mapOpen, onMode = { pick(it.id) },
-                onMap = { mapOpen = !mapOpen },
-                onDiag = { diag = !diag; mapOpen = false },
+                onMap = { if (mapOpen) ui.closeMenus() else ui.openMenu(UiMenu.MODES) },
+                onDiag = { diag = !diag; ui.closeMenus() },
             )
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 val full = Modifier.fillMaxSize()
@@ -95,10 +98,16 @@ fun Mk2App(ui: Mk2Ui) {
                         else -> PageScreen(ui, page ?: PageState(modeId, modeLabel(modeId)), full)
                     }
                 }
-                if (!diag && (mapOpen || page?.modeMenu == true)) {
-                    ModeMapOverlay(ui.lcdTheme.palette, modeId, onPick = pick, onClose = { mapOpen = false })
-                }
             }
+        }
+        // Capas superpuestas en la raíz (cubren toda la pantalla, no solo el LCD).
+        if (!diag && (mapOpen || page?.modeMenu == true)) {
+            ModeMapOverlay(
+                ui.lcdTheme.palette, modeId, onPick = pick,
+                onClose = if (mapOpen) ({ ui.closeMenus() }) else null, // modeMenu del MK2: se cierra al soltar MODE
+            )
+        }
+        if (!diag) MenuLayer(ui)
         }
     }
 }

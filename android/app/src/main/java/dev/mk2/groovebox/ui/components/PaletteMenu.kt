@@ -1,12 +1,8 @@
 package dev.mk2.groovebox.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -22,27 +18,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.theme.LcdTheme
-import dev.mk2.groovebox.ui.theme.LocalLcdPalette
 
 /**
  * Menú pequeño (mantener pulsado el LCD) para elegir la paleta (también la cambia en el LCD del MK2) y los
- * ajustes de velocity; el toque fuera lo cierra.
+ * ajustes de velocity; lo cierra MenuLayer (scrim, CERRAR, Atrás). Solo el contenido.
  */
 @Composable
-fun BoxScope.PaletteMenu(ui: Mk2Ui, onClose: () -> Unit) {
-    val p = LocalLcdPalette.current
+fun PaletteMenu(ui: Mk2Ui) {
+    val onClose = ui::closeMenus
     var confirmClear by remember { mutableStateOf(false) }
-    Box(
-        Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onClose() } },
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            Modifier
-                .background(p.bgTop)
-                .border(2.dp, p.ink)
-                .pointerInput(Unit) { detectTapGestures { } }
-                .padding(8.dp),
-        ) {
+    run {
+        Column(Modifier.padding(4.dp)) {
             LcdText("- PALETA -", size = 26.sp)
             LcdTheme.entries.forEach { t ->
                 Box(

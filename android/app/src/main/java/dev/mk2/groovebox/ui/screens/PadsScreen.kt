@@ -33,14 +33,12 @@ import dev.mk2.groovebox.ui.components.FKeyRow
 import dev.mk2.groovebox.ui.components.HardKey
 import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.Led
-import dev.mk2.groovebox.ui.components.Levels16Menu
 import dev.mk2.groovebox.ui.components.LcdProgress
 import dev.mk2.groovebox.ui.components.LcdSoftRow
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
 import dev.mk2.groovebox.ui.components.LcdWaveform
 import dev.mk2.groovebox.ui.components.PadButton
-import dev.mk2.groovebox.ui.components.PaletteMenu
 import dev.mk2.groovebox.ui.components.fieldGestures
 import dev.mk2.groovebox.ui.components.pageField
 import dev.mk2.groovebox.ui.components.SoftLabel
@@ -50,6 +48,7 @@ import dev.mk2.groovebox.ui.state.FakeData
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.PageField
 import dev.mk2.groovebox.ui.state.PageState
+import dev.mk2.groovebox.ui.state.UiMenu
 import dev.mk2.groovebox.ui.state.UiStatus
 import dev.mk2.groovebox.ui.state.gridLabel
 import dev.mk2.groovebox.ui.theme.LcdTheme
@@ -60,11 +59,10 @@ import kotlin.math.roundToInt
 /** Pantalla PADS: LCD + teclas F + transporte a la izquierda; bancos y cuadrícula de pads a la derecha. */
 @Composable
 fun PadsScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
-    var levelsMenu by remember { mutableStateOf(false) }
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(Modifier.width(720.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            LcdMain(ui, levelsMenu, onLevelsMenuClose = { levelsMenu = false })
-            PadsFKeys(ui, onLevelsMenu = { levelsMenu = true })
+            LcdMain(ui)
+            PadsFKeys(ui)
             Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.SpaceEvenly) {
                 QuickKeys(ui)
                 TransportRow(ui)
@@ -82,9 +80,11 @@ fun PadsScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun LcdMain(ui: Mk2Ui, levelsMenu: Boolean, onLevelsMenuClose: () -> Unit) {
-    var menu by remember { mutableStateOf(false) }
-    Lcd(ui.lcdTheme.palette, Modifier.fillMaxWidth().height(398.dp), onLongPress = { menu = true }) {
+private fun LcdMain(ui: Mk2Ui) {
+    Lcd(
+        ui.lcdTheme.palette, Modifier.fillMaxWidth().height(398.dp),
+        onLongPress = { ui.openMenu(UiMenu.PALETTE) }, onBounds = ui::reportLcdBounds,
+    ) {
         MainTitle(ui)
         MainFields(ui, Modifier.padding(start = 14.dp, top = 46.dp, end = 14.dp))
         MainWave(ui, Modifier.padding(start = 14.dp, top = 206.dp, end = 14.dp))
@@ -94,8 +94,6 @@ private fun LcdMain(ui: Mk2Ui, levelsMenu: Boolean, onLevelsMenuClose: () -> Uni
         )
         MainNotice(ui, Modifier.padding(start = 14.dp, top = 318.dp))
         MainSoftRow(ui, Modifier.align(Alignment.BottomStart))
-        if (menu) PaletteMenu(ui, onClose = { menu = false })
-        if (levelsMenu) Levels16Menu(ui, onClose = onLevelsMenuClose)
     }
 }
 
@@ -245,14 +243,16 @@ private fun MainSoftRow(ui: Mk2Ui, modifier: Modifier) {
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun PadsFKeys(ui: Mk2Ui, onLevelsMenu: () -> Unit) {
+private fun PadsFKeys(ui: Mk2Ui) {
     val s = ui.core
     FKeyRow(
         listOf(
             FKey("F1", onPress = { ui.cmd { setBank((ui.core.bank - 1).coerceAtLeast(0)) } }),
             FKey("F2", onPress = { ui.cmd { setBank((ui.core.bank + 1).coerceAtMost(7)) } }),
             FKey("F3", active = s.fullLevel, onPress = { ui.cmd { toggleFullLevel() } }),
-            FKey("F4", active = s.levels16, onPress = { ui.toggleLevels16() }, onLongPress = onLevelsMenu),
+            FKey("F4", active = s.levels16, onPress = { if (ui.menu == UiMenu.LEVELS16) ui.closeMenus() else ui.toggleLevels16() },
+                onLongPress = { if (ui.menu == UiMenu.LEVELS16) ui.closeMenus() else ui.openMenu(UiMenu.LEVELS16) },
+            ),
             FKey("F5", active = s.repeat, onPress = {
                 val c = ui.core
                 val grid = if (c.quantizeGrid in 0..7) c.quantizeGrid else 4

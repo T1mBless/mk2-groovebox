@@ -20,6 +20,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+/** Menús superpuestos de la UI; solo uno abierto a la vez. Los pinta [dev.mk2.groovebox.ui.components.MenuLayer]. */
+enum class UiMenu { NONE, PALETTE, LEVELS16, MODES }
+
 enum class VelocityMode(val label: String) { PRESION("PRESIÓN"), POSICION("POSICIÓN"), FIJA("FIJA 100") }
 
 /**
@@ -54,6 +57,20 @@ class Mk2Ui(
         private set
     val loopPos = mutableFloatStateOf(0f)
     val flash = Array(16) { mutableStateOf(false) }
+
+    /** Menú superpuesto abierto: único lugar donde vive ese estado (cierra todo con [closeMenus]). */
+    var menu by mutableStateOf(UiMenu.NONE)
+        private set
+
+    fun openMenu(m: UiMenu) { menu = m }
+
+    fun closeMenus() { if (menu != UiMenu.NONE) menu = UiMenu.NONE }
+
+    /** Marco (en ventana) del LCD principal visible; los menús se colocan sobre él dejando libre la fila de etiquetas F. */
+    var lcdBounds by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
+        private set
+
+    fun reportLcdBounds(r: androidx.compose.ui.geometry.Rect) { if (r != lcdBounds) lcdBounds = r }
 
     var lcdTheme by mutableStateOf(
         runCatching { LcdTheme.valueOf(prefs?.getString(PREF_LCD, null) ?: "VERDE") }.getOrDefault(LcdTheme.VERDE),
@@ -342,6 +359,7 @@ class Mk2Ui(
         var prevLastSlot = -2
         var prevNativeSel = -2
         var prevPalette = -2
+        var prevMode: String? = "?"
         var prevTransport = "stopped"
         val deadline = LongArray(16)
         while (true) {
@@ -355,6 +373,9 @@ class Mk2Ui(
             if (snap != null) {
                 val st = snap.parsed.ui
                 core = st
+                // Un cambio de página (tecla de modo local o MK2) cierra cualquier menú superpuesto.
+                val mode = st.page?.mode
+                if (mode != prevMode) { prevMode = mode; closeMenus() }
                 audio = snap.parsed.audio
                 loopPos.floatValue = snap.parsed.loopPos
                 if (bank != st.bank) bank = st.bank

@@ -32,6 +32,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -54,11 +56,13 @@ fun Lcd(
     palette: LcdPalette,
     modifier: Modifier = Modifier,
     onLongPress: (() -> Unit)? = null,
+    onBounds: ((Rect) -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     CompositionLocalProvider(LocalLcdPalette provides palette) {
         Box(
             modifier
+                .then(if (onBounds != null) Modifier.onGloballyPositioned { onBounds(it.boundsInWindow()) } else Modifier)
                 .drawBehind {
                     val corner = CornerRadius(8.dp.toPx())
                     drawRoundRect(Mk2Colors.LcdFrameLight, Offset(0f, 1.dp.toPx()), size, corner)

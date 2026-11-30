@@ -1,5 +1,6 @@
 package dev.mk2.groovebox.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -52,7 +53,10 @@ fun modeLabel(id: String): String = ModeEntries.firstOrNull { it.id == id }?.lab
 private val MapRows = listOf(listOf(13, 14, 15, 16), listOf(9, 10, 11, 12), listOf(5, 6, 7, 8), listOf(1, 2, 3, 4))
 
 /**
- * Mapa de modos 4x4 como superposición sobre el cuerpo. Tocar una opción llama a [onPick]; tocar fuera, a [onClose].
+ * Mapa de modos 4x4 como superposición sobre el cuerpo. Tocar una opción llama a [onPick]. Con [onClose] != null (abierto desde la tecla MODOS) se cierra
+ * con CERRAR, tocando fuera (scrim a pantalla completa) o con Atrás; con null (abierto por `modeMenu` del MK2,
+ * que se cierra al soltar MODE) no hay cierre local. Es un modal a pantalla completa: la fila de etiquetas F
+ * queda atenuada bajo el scrim, sin interacción.
  * [current] es el id del modo actual (vídeo inverso).
  */
 @Composable
@@ -60,15 +64,16 @@ fun ModeMapOverlay(
     palette: LcdPalette,
     current: String?,
     onPick: (String) -> Unit,
-    onClose: () -> Unit,
+    onClose: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val pick by rememberUpdatedState(onPick)
+    BackHandler(enabled = onClose != null) { onClose?.invoke() }
     Box(
         modifier
             .fillMaxSize()
             .background(Color(0xB3000000))
-            .pointerInput(Unit) { detectTapGestures { onClose() } },
+            .pointerInput(onClose) { detectTapGestures { onClose?.invoke() } },
         contentAlignment = Alignment.Center,
     ) {
         Lcd(
@@ -80,7 +85,7 @@ fun ModeMapOverlay(
         ) {
             LcdTitleBar("==== MODOS ====", "MODE + PAD")
             Column(
-                Modifier.fillMaxSize().padding(start = 10.dp, end = 10.dp, top = 44.dp, bottom = 10.dp),
+                Modifier.fillMaxSize().padding(start = 10.dp, end = 10.dp, top = 44.dp, bottom = if (onClose != null) 64.dp else 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MapRows.forEach { row ->
@@ -93,6 +98,9 @@ fun ModeMapOverlay(
                         }
                     }
                 }
+            }
+            if (onClose != null) {
+                MenuCloseRow(onClose, Modifier.align(Alignment.BottomCenter).padding(start = 10.dp, end = 10.dp, bottom = 8.dp))
             }
         }
     }
