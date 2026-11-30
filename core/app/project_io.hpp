@@ -1,0 +1,69 @@
+// Proyectos en disco: carpeta `projectsDir/<id>/` con `project.json` y `samples/NNN_<nombre seguro>.wav`
+// (WAV float32 sin perdida). Funciones puras (sin hilos ni Groovebox); las llama el trabajador de Groovebox
+// y se prueban por separado. Formato documentado en core/README.md ("Contrato browse/proyectos para JNI").
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "mk2/engine/sampler.hpp"
+#include "mk2/engine/sample.hpp"
+#include "mk2/engine/sequence.hpp"
+
+namespace mk2::app {
+
+constexpr int kProjectVersion = 1;
+constexpr const char* kAutosaveId = "_autosave";
+
+struct ProjectSlot {
+    int slot = 0;            // 0..127
+    std::string file;        // relativo a la carpeta del proyecto: "samples/NNN_nombre.wav"
+    std::string name;        // nombre mostrado del sample
+    std::string source;      // ruta de origen (informativa; vacia si no se conoce)
+    PadParams params;
+    std::shared_ptr<const Sample> sample;  // nullptr hasta que loadProjectDir decodifica el WAV
+};
+
+struct ProjectData {
+    int version = kProjectVersion;
+    std::string name;
+    double bpm = kDefaultTempo;
+    float swing = 50.0f;
+    bool quantOn = false;
+    int quantGrid = 4;       // Grid (0..7), 4 = 1/16
+    int loopBars = kDefaultLengthBars;
+    int clickMode = 1;       // 0 off, 1 rec, 2 on
+    int scale = 0, root = 0, oct = 0;
+    int levels16Type = 0;    // 0 vel, 1 tune, 2 filter, 3 decay
+    int volumeDb = 0;
+    std::vector<ProjectSlot> slots;
+    std::vector<int> mutes;  // slots silenciados
+    std::vector<SeqEvent> events;
+};
+
+struct ProjectListing {
+    std::string id;    // nombre de la carpeta (pasa a loadProject)
+    std::string name;  // para mostrar ("SESION ANTERIOR" para el autosave)
+    bool autosave = false;
+};
+
+// Quita caracteres prohibidos (\ / : * ? " < > | y controles), espacios y puntos en los extremos y "_" iniciales,
+// recorta a 48 bytes (sin partir UTF-8) y esquiva nombres reservados de Windows. Puede devolver "".
+std::string sanitizeProjectName(const std::string& in);
+// "PROJ_001", "PROJ_002"... el primero que no existe en projectsDir.
+std::string nextAutoProjectName(const std::string& projectsDir);
+
+// Serializa / valida. projectFromJson NO toca el disco: deja los slots con `file` y sin `sample`.
+std::string projectToJson(const ProjectData& d);
+bool projectFromJson(const std::string& text, ProjectData& out, std::string& err);
+
+// Escribe en una carpeta temporal y la renombra sobre la anterior. `id` ya saneado (o kAutosaveId).
+bool saveProjectDir(const std::string& projectsDir, const std::string& id, const ProjectData& d, std::string& err);
+// Lee y valida TODO (JSON, rangos, WAV de cada slot) antes de devolver; en error `out` queda sin definir.
+bool loadProjectDir(const std::string& projectsDir, const std::string& id, ProjectData& out, std::string& err);
+bool projectExists(const std::string& projectsDir, const std::string& id);
+// Proyectos validos (con project.json); el autosave primero con nombre "SESION ANTERIOR".
+std::vector<ProjectListing> listProjectDirs(const std::string& projectsDir);
+
+}  // namespace mk2::app

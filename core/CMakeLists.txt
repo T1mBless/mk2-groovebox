@@ -29,6 +29,13 @@ add_library(mk2 STATIC
   src/engine/test_kit.cpp
   src/engine/kit_loader.cpp
   app/groovebox.cpp
+  app/json_mini.cpp
+  app/project_io.cpp
+  app/fs_media_library.cpp
+  app/json_mini.hpp
+  app/project_io.hpp
+  app/fs_media_library.hpp
+  include/mk2/app/media_library.hpp
   include/mk2/engine/sample.hpp
   include/mk2/engine/spsc_queue.hpp
   include/mk2/engine/svf.hpp
@@ -45,7 +52,7 @@ add_library(mk2 STATIC
   include/mk2/framebuffer.hpp
   include/mk2/transport.hpp
   include/mk2/device.hpp)
-target_include_directories(mk2 PUBLIC include)
+target_include_directories(mk2 PUBLIC include app)
 mk2_set_warnings(mk2)
 
 # --- Transporte WinMM (solo Windows) ---
@@ -103,8 +110,17 @@ if(MK2_BUILD_TESTS)
     find_package(Threads REQUIRED)
     target_link_libraries(mk2_groovebox_tests PRIVATE Threads::Threads)
   endif()
+  target_compile_definitions(mk2_groovebox_tests PRIVATE
+    MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
   mk2_set_warnings(mk2_groovebox_tests)
   add_test(NAME mk2_groovebox_tests COMMAND mk2_groovebox_tests)
+
+  add_executable(mk2_library_tests tests/test_library.cpp)
+  target_link_libraries(mk2_library_tests PRIVATE mk2)
+  target_compile_definitions(mk2_library_tests PRIVATE
+    MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
+  mk2_set_warnings(mk2_library_tests)
+  add_test(NAME mk2_library_tests COMMAND mk2_library_tests)
 endif()
 
 if(MK2_BUILD_DEMO AND WIN32)

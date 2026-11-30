@@ -297,14 +297,37 @@ TEST(wav_invalid_inputs) {
     CHECK(!err.empty());
     CHECK(loadWavFromMemory(good.data(), 5, "t", err) == nullptr);
 
-    // truncado a mitad de data
-    CHECK(loadWavFromMemory(good.data(), good.size() - 4, "t", err) == nullptr);
-    CHECK(!err.empty());
-    // tamaño de chunk data falso (enorme)
+    // truncado a mitad de data: ahora se carga lo que hay (2 frames de 3), con aviso
+    {
+        auto t = loadWavFromMemory(good.data(), good.size() - 4, "t", err);
+        CHECK(t != nullptr);
+        if (t) {
+            CHECK_EQ(t->frames(), static_cast<size_t>(2));
+            CHECK(!t->warning.empty());
+        }
+    }
+    // tamaño de chunk data falso (enorme): igual, hasta el final del archivo
     auto bad = good;
     const size_t dataSizePos = 12 + 8 + 16 + 4;
     bad[dataSizePos + 3] = 0xFF;
-    CHECK(loadWavFromMemory(bad.data(), bad.size(), "t", err) == nullptr);
+    {
+        auto t = loadWavFromMemory(bad.data(), bad.size(), "t", err);
+        CHECK(t != nullptr);
+        if (t) {
+            CHECK_EQ(t->frames(), static_cast<size_t>(3));
+            CHECK(!t->warning.empty());
+        }
+    }
+    // truncado sin ningun frame completo: error
+    CHECK(loadWavFromMemory(good.data(), 12 + 8 + 16 + 8 + 2, "t", err) == nullptr);
+    // un chunk previo a data que se sale del archivo sigue siendo error
+    {
+        WavOpt jw;
+        jw.ch = 2;
+        jw.junk = true;
+        const auto jb = buildWav(jw, kVals);
+        CHECK(loadWavFromMemory(jb.data(), 12 + 8 + 16 + 8 + 1, "t", err) == nullptr);
+    }
     // fmt ausente: renombrar el chunk
     bad = good;
     std::memcpy(bad.data() + 12, "fmtx", 4);
@@ -335,6 +358,196 @@ TEST(wav_invalid_inputs) {
     // archivo inexistente
     CHECK(loadWav("no_existe_12345.wav", err) == nullptr);
     CHECK(!err.empty());
+}
+
+// ---------------------------------------------------------------------------
+// WAV "del mundo real": DAWs, grabadoras y packs de samples
+// ---------------------------------------------------------------------------
+namespace {
+// Construye un WAV con chunks arbitrarios antes y despues de data. fmtSize 16, 18 o 40 (extensible).
+struct RealOpt {
+    int tag = 1, bits = 16, ch = 2, rate = 44100, fmtSize = 16;
+    int container = 0;  // 0 = igual que bits; 32 con bits=24 -> 24 validos en contenedor de 32 (extensible)
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> before, after;
+    uint32_t dataSizeOverride = 0;
+    bool overrideData = false;
+    bool trimAfterData = false;  // quita todo lo posterior a data y el relleno (grabadora)
+};
+std::vector<uint8_t> buildReal(const RealOpt& r, const std::vector<double>& vals) {
+    std::vector<uint8_t> o;
+    putTag(o, "RIFF");
+    put32(o, 0);
+    putTag(o, "WAVE");
+    const int cont = r.container ? r.container : r.bits;
+    auto chunk = [&](const std::string& id, const std::vector<uint8_t>& body) {
+        o.insert(o.end(), id.begin(), id.end());
+        put32(o, static_cast<uint32_t>(body.size()));
+        o.insert(o.end(), body.begin(), body.end());
+        if (body.size() & 1u) o.push_back(0);
+    };
+    putTag(o, "fmt ");
+    const int fs = r.container ? 40 : r.fmtSize;
+    put32(o, static_cast<uint32_t>(fs));
+    put16(o, fs == 40 ? 0xFFFE : static_cast<uint32_t>(r.tag));
+    put16(o, static_cast<uint32_t>(r.ch));
+    put32(o, static_cast<uint32_t>(r.rate));
+    put32(o, static_cast<uint32_t>(r.rate * r.ch * cont / 8));
+    put16(o, static_cast<uint32_t>(r.ch * cont / 8));
+    put16(o, static_cast<uint32_t>(cont));
+    if (fs >= 18) put16(o, fs == 40 ? 22 : 0);
+    if (fs == 40) {
+        put16(o, static_cast<uint32_t>(r.bits));  // validBits
+        put32(o, 3);
+        put16(o, static_cast<uint32_t>(r.tag));
+        static const uint8_t tail[14] = {0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80,
+                                         0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+        o.insert(o.end(), tail, tail + 14);
+    }
+    for (const auto& c : r.before) chunk(c.first, c.second);
+    putTag(o, "data");
+    const size_t sizePos = o.size();
+    put32(o, 0);
+    const size_t start = o.size();
+    WavOpt w;
+    w.tag = r.tag;
+    w.bits = cont;
+    for (double v : vals) encodeValue(o, w, v);
+    const uint32_t dlen = static_cast<uint32_t>(o.size() - start);
+    const uint32_t decl = r.overrideData ? r.dataSizeOverride : dlen;
+    for (int i = 0; i < 4; ++i) o[sizePos + static_cast<size_t>(i)] = static_cast<uint8_t>(decl >> (8 * i));
+    if ((dlen & 1u) && !r.trimAfterData) o.push_back(0);
+    if (!r.trimAfterData)
+        for (const auto& c : r.after) chunk(c.first, c.second);
+    const uint32_t riff = static_cast<uint32_t>(o.size() - 8);
+    for (int i = 0; i < 4; ++i) o[4 + static_cast<size_t>(i)] = static_cast<uint8_t>(riff >> (8 * i));
+    return o;
+}
+std::vector<uint8_t> bytesOf(std::initializer_list<uint32_t> words) {
+    std::vector<uint8_t> v;
+    for (uint32_t w : words) put32(v, w);
+    return v;
+}
+}  // namespace
+
+TEST(wav_real_world_extra_chunks_before_and_after_data) {
+    RealOpt r;
+    r.before = {{"bext", std::vector<uint8_t>(602, 7)},  // BWF (tamano par)
+                {"JUNK", std::vector<uint8_t>(27, 0)},   // impar, con relleno
+                {"PAD ", std::vector<uint8_t>(13, 0)},
+                {"LIST", std::vector<uint8_t>(31, 1)},
+                {"iXML", std::vector<uint8_t>(5, 'x')}};
+    // smpl: 9 palabras de cabecera (numLoops en la 8a) y 1 loop (id, tipo, start, end, fraccion, repeticiones)
+    std::vector<uint8_t> smpl = bytesOf({0, 0, 22675, 60, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0});
+    std::vector<uint8_t> acid = bytesOf({0, 0, 0, 0, 0, 0});
+    const float tempo = 93.5f;
+    std::memcpy(&acid[20], &tempo, 4);
+    r.after = {{"smpl", smpl}, {"acid", acid}, {"cue ", std::vector<uint8_t>(9, 0)}, {"LIST", std::vector<uint8_t>(7, 0)}};
+    const std::vector<double> v = {0.0, 0.5, -0.5, 0.25, -1.0, 0.75, 0.1, -0.1};
+    std::string err;
+    const auto bytes = buildReal(r, v);
+    auto s = loadWavFromMemory(bytes.data(), bytes.size(), "t", err);
+    CHECK(s != nullptr);
+    if (!s) return;
+    CHECK_EQ(s->frames(), static_cast<size_t>(4));
+    CHECK_NEAR(s->data[1], 0.5, 1e-4);
+    CHECK(s->warning.empty());
+    CHECK_NEAR(s->acidBpm, 93.5, 1e-6);
+    CHECK(s->hasLoop);
+    CHECK_EQ(s->loopStart, 1u);
+    CHECK_EQ(s->loopEnd, 4u);
+}
+
+TEST(wav_real_world_fmt_sizes_bits_channels_and_rates) {
+    const std::vector<double> v = {0.0, 0.5, -0.5, 0.25, -1.0, 0.75, 0.125, -0.125, 0.3, 0.2, -0.3, 0.6};
+    std::string err;
+    for (int fmtSize : {16, 18}) {
+        RealOpt r;
+        r.fmtSize = fmtSize;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) CHECK_EQ(s->frames(), static_cast<size_t>(6));
+    }
+    {  // 24 bits en contenedor de 32 (extensible, validBits = 24)
+        RealOpt r;
+        r.bits = 24;
+        r.container = 32;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK_EQ(s->frames(), static_cast<size_t>(6));
+            CHECK_NEAR(s->data[1], 0.5, 1e-6);
+            CHECK_NEAR(s->data[4], -1.0, 1e-6);
+        }
+    }
+    for (int ch : {1, 2, 3, 6}) {  // 24 bits empaquetado, extensible de 40 bytes, mono a multicanal
+        RealOpt r;
+        r.bits = 24;
+        r.ch = ch;
+        r.fmtSize = 40;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK_EQ(s->channels, ch == 1 ? 1 : 2);
+            CHECK_EQ(s->frames(), v.size() / static_cast<size_t>(ch));
+            CHECK_NEAR(s->data[0], 0.0, 1e-6);
+            CHECK_NEAR(s->data[1], ch == 1 ? 0.5 : 0.5, 1e-6);
+        }
+    }
+    for (int rate : {8000, 11025, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000}) {
+        RealOpt r;
+        r.rate = rate;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) CHECK_EQ(s->sampleRate, rate);
+    }
+}
+
+TEST(wav_real_world_truncated_and_streaming_data) {
+    const std::vector<double> v = {0.0, 0.5, -0.5, 0.25, -1.0, 0.75, 0.125, -0.125};  // 4 frames estereo
+    std::string err;
+    {  // la cabecera declara mas data del que hay (grabadora cortada a mitad)
+        RealOpt r;
+        r.overrideData = true;
+        r.dataSizeOverride = 4000;
+        r.trimAfterData = true;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK_EQ(s->frames(), static_cast<size_t>(4));
+            CHECK(!s->warning.empty());
+        }
+        // cortado a mitad de un frame: se descarta el frame incompleto
+        auto s2 = loadWavFromMemory(b.data(), b.size() - 3, "t", err);
+        CHECK(s2 != nullptr);
+        if (s2) CHECK_EQ(s2->frames(), static_cast<size_t>(3));
+    }
+    for (uint32_t decl : {0u, 0xFFFFFFFFu}) {  // escritura en streaming
+        RealOpt r;
+        r.overrideData = true;
+        r.dataSizeOverride = decl;
+        r.trimAfterData = true;
+        auto b = buildReal(r, v);
+        auto s = loadWavFromMemory(b.data(), b.size(), "t", err);
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK_EQ(s->frames(), static_cast<size_t>(4));
+            CHECK(!s->warning.empty());
+            CHECK_NEAR(s->data[2], -0.5, 1e-4);
+        }
+    }
+    {  // sin ningun frame completo: sigue siendo error
+        RealOpt r;
+        r.overrideData = true;
+        r.dataSizeOverride = 0xFFFFFFFFu;
+        r.trimAfterData = true;
+        auto b = buildReal(r, {});
+        CHECK(loadWavFromMemory(b.data(), b.size(), "t", err) == nullptr);
+    }
 }
 
 TEST(wav_fuzz_200_mutations) {
@@ -379,6 +592,43 @@ TEST(wav_fuzz_200_mutations) {
         }
     }
     std::printf("  fuzz: %d de 200 mutaciones aun son WAV validos\n", accepted);
+}
+
+TEST(wav_float32_write_is_bit_exact_through_loadWav) {
+    Sample s;
+    s.name = "f32";
+    s.sampleRate = 44100;
+    s.channels = 2;
+    std::mt19937 rng(7);
+    for (int i = 0; i < 5000; ++i) {
+        // incluye valores fuera de [-1, 1], denormales y extremos: el float32 no recorta
+        float v = (static_cast<float>(rng() % 20001) - 10000.0f) / 7919.0f;
+        if (i % 97 == 0) v = 1e-39f;
+        if (i % 101 == 0) v = -3.5f;
+        s.data.push_back(v);
+    }
+    const std::string dir = std::string(MK2_TEST_OUT_DIR) + "/test_kit";
+    std::filesystem::create_directories(dir);
+    const std::string path = dir + "/_float32.wav";
+    CHECK(writeWavFloat32(path, s));
+    std::string err;
+    auto r = loadWav(path, err);
+    CHECK(r != nullptr);
+    if (!r) return;
+    CHECK_EQ(r->channels, 2);
+    CHECK_EQ(r->sampleRate, 44100);
+    CHECK_EQ(r->data.size(), s.data.size());
+    CHECK(std::memcmp(r->data.data(), s.data.data(), s.data.size() * sizeof(float)) == 0);  // bit a bit
+    // mono y en memoria
+    Sample m;
+    m.sampleRate = 8000;
+    m.channels = 1;
+    m.data = {0.0f, 0.5f, -0.25f};
+    const auto bytes = encodeWavFloat32(m);
+    auto r2 = loadWavFromMemory(bytes.data(), bytes.size(), "m", err);
+    CHECK(r2 != nullptr);
+    if (r2) CHECK(r2->data == m.data && r2->channels == 1 && r2->sampleRate == 8000);
+    CHECK(!writeWavFloat32(dir + "/no_existe_dir/x.wav", s));
 }
 
 TEST(wav_write_read_roundtrip) {

@@ -75,6 +75,9 @@ struct EngineStatus {
     bool countIn = true;
     uint32_t droppedEvents = 0;    // eventos descartados por secuencia llena (acumulado)
     uint32_t droppedCommands = 0;  // comandos descartados por cola llena (acumulado)
+    // Revision de la secuencia: sube cada vez que cambia (snapshot de undo, undo, redo). Junto con
+    // eventCount sirve para detectar cambios sin copiar la secuencia (autosave de Groovebox).
+    uint32_t seqRevision = 0;
 };
 
 class Engine {
@@ -171,6 +174,25 @@ public:
     //   los que tengan tick >= longitud del loop no suenan; lo que exceda 8192 se descarta.
     bool loadSequence(const SeqEvent* events, size_t count);
 
+    // --- Canal de preescucha (browser) ---
+    // Un canal de reproduccion independiente de los 128 slots y de las voces del Sampler: una sola voz
+    // estereo con volumen fijo de -6 dB (kPreviewGain), remuestreo lineal a la frecuencia del Engine y
+    // fades (3 ms de entrada, 15 ms de salida). Tiempo real: el hilo de audio solo mueve shared_ptr por
+    // colas SPSC preasignadas (sin reservas, sin locks); el sample soltado vuelve a un hilo de control por
+    // una cola de basura, asi que su destructor nunca corre en process(). Los metodos se llaman desde
+    // cualquier hilo salvo el de audio.
+    //   previewPlay: corta con fade la preescucha anterior (si la hay) y arranca la nueva en el siguiente
+    //                process(). Con nullptr equivale a previewStop().
+    //   previewStop: corta con fade.
+    // Ambos vacian la basura pendiente; collectPreviewGarbage() la vacia sin encolar nada.
+    void previewPlay(std::shared_ptr<const Sample> s);
+    void previewStop();
+    void collectPreviewGarbage();
+    // Estado publicado por el hilo de audio.
+    bool previewActive() const { return sPreviewActive_.load(std::memory_order_relaxed); }
+    uint32_t previewStartCount() const { return sPreviewStarts_.load(std::memory_order_relaxed); }
+    static constexpr float kPreviewGain = 0.5011872f;  // -6 dB
+
     void setHook(Hook hook, void* ctx) {
         hook_ = hook;
         hookCtx_ = ctx;
@@ -239,6 +261,22 @@ private:
     void resyncCursor();
     void clearRec();
     void publishStatus();
+    // Preescucha (hilo de audio)
+    struct PrevCmd {
+        bool stop = false;
+        std::shared_ptr<const Sample> s;
+    };
+    struct PrevVoice {
+        std::shared_ptr<const Sample> s;
+        double pos = 0.0, step = 1.0;
+        float env = 0.0f;
+        bool fadingOut = false;
+    };
+    void pushPreview(PrevCmd&& c);
+    void drainPreview();
+    void mixPreview(float* out, int n);
+    void mixPreviewVoice(PrevVoice& v, float* out, int n);
+    void retirePreview(std::shared_ptr<const Sample>&& s);
     void recomputeTps();
     int offsetFor(double ticks) const;
     Sequence& seq() { return *seq_; }
@@ -355,6 +393,20 @@ private:
     void* hookCtx_ = nullptr;
     ModHook modHook_ = nullptr;
     void* modHookCtx_ = nullptr;
+
+    // Preescucha: cola de comandos (control -> audio) y de basura (audio -> control)
+    static constexpr size_t kPrevCmdCap = 32;
+    static constexpr size_t kPrevGarbageCap = 64;
+    static constexpr int kPrevStuck = 8;
+    std::mutex prevMutex_;  // productor de prevQ_ y consumidor de prevGarbage_
+    SpscQueue<PrevCmd, kPrevCmdCap> prevQ_;
+    SpscQueue<std::shared_ptr<const Sample>, kPrevGarbageCap> prevGarbage_;
+    PrevVoice prevA_, prevB_;  // actual y la que se esta apagando (solo hilo de audio)
+    std::shared_ptr<const Sample> prevStuck_[kPrevStuck];  // basura que no cupo en la cola (se reintenta)
+    std::atomic<bool> sPreviewActive_{false};
+    std::atomic<uint32_t> sPreviewStarts_{0};
+    uint32_t seqRev_ = 0;  // solo hilo de audio
+    std::atomic<uint32_t> sSeqRev_{0};
 };
 
 }  // namespace mk2

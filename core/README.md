@@ -23,7 +23,11 @@ pantalla LCD de 160x80. El protocolo está descrito en `docs/protocol.md`.
 | `include/mk2/engine/sampler.hpp` | Sampler de 128 slots y 32 voces (cola SPSC; API de audio `noteOnNow`/`renderPart`) |
 | `include/mk2/engine/svf.hpp` | Filtro de estado variable TPT (Simper/Zavalishin) de 12 dB: LP, HP y BP (lo usa el `Sampler`, una instancia por voz) |
 | `include/mk2/engine/sequence.hpp`, `engine.hpp` | Secuenciador estilo MPC exacto a nivel de muestra (`Sequence`, `Grid`, `Engine`) |
-| `tests/test_engine.cpp`, `tests/test_sequencer.cpp` | Pruebas del sampler y del secuenciador |
+| `include/mk2/app/media_library.hpp` | `MediaLibrary`: abstraccion de la biblioteca de audio (raices, listar, leer, decodificar, carpeta de proyectos); la implementa `FsMediaLibrary` en escritorio y Android por JNI |
+| `app/fs_media_library.{hpp,cpp}` | `FsMediaLibrary` sobre `std::filesystem` (ids = rutas absolutas UTF-8) |
+| `app/json_mini.{hpp,cpp}` | Escritor y parser JSON minimos propios, con limites (sin dependencias) |
+| `app/project_io.{hpp,cpp}` | Formato de proyecto en disco (`project.json` + `samples/*.wav` float32), guardar con carpeta temporal y rename, validar al cargar, listar |
+| `tests/test_engine.cpp`, `tests/test_sequencer.cpp`, `tests/test_library.cpp` | Pruebas del sampler, del secuenciador (incluida la preescucha) y de JSON / proyectos / `FsMediaLibrary` |
 | `tests/test_main.cpp` | Pruebas con mini framework propio |
 
 `protocol`, `png`, `framebuffer` y `device` no usan APIs de Windows (portables, p. ej. a Android NDK);
@@ -107,6 +111,9 @@ core\build\Release\mk2play.exe [--kit <carpeta>] [--bpm N] [--exclusive] [--buff
 | `--port <filtro>` | Filtro del puerto MIDI (por defecto `MPC Studio Public`) |
 | `--list` | Lista los puertos MIDI y sale |
 | `--verbose` | Imprime cada golpe (`PAD A7 vel 96`) |
+| `--library <carpeta>` | Raiz del BROWSE (se puede repetir; cada una es una raiz) |
+| `--projects <carpeta>` | Carpeta de proyectos y autosave (por defecto `./projects`) |
+| `--no-restore` | No restaura la sesion anterior (`_autosave`) al arrancar. Con `--kit` tampoco se restaura |
 
 Sin `--kit`, el banco A es el kit sintetizado (hats 4/5 en choke 1; bajos 12-15 monofónicos,
 NoteOn con release 80 ms). Los demás bancos están vacíos.
@@ -132,7 +139,8 @@ Los LEDs de botón usan 0 apagado, 1 tenue, 2 encendido.
 | NOTE REPEAT (mantenido) | Repite los pads mantenidos al grid actual. SHIFT + NOTE REPEAT lo deja fijo o lo libera | Encendido mientras está activo |
 | Touch strip | Con QUANTIZE o NOTE REPEAT mantenido: elige el grid (8 zonas: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T; vale para quantize y repeat). Sin ellos, según el modo del strip (botón del strip): TUNE afina el pad seleccionado de -12 a +12 semitonos (punto muerto de ±0,3 en el centro), VOL el master o FOCO el campo con foco | LEDs 103-110: el grid actual a 127 si quantize o repeat están activos o se mantienen sus botones. LEDs 57-65: avance del loop al reproducir (uno encendido con estela tenue); 1 s tras tocar el strip, la afinación |
 | MODE (mantenido) + pad | Cambia de página: 1 MAIN, 2 SAMPLE, 3 REC IN, 4 BROWSE, 5 PROGRAM, 6 SEQ, 7 STEP, 8 SONG, 9 MIXER, 10 PAD MUTE, 11 TRACK MUTE, 12 NEXT SEQ, 16 AJUSTES (13-15 sin uso). El LCD muestra el mapa y los pads se iluminan como mapa; mientras tanto los pads no suenan ni graban. Soltar MODE sin pad deja la página como estaba | MODE encendido mientras se mantiene |
-| MAIN · BROWSE · PROGRAM SELECT | Van a su página (BROWSE y PROGRAM son provisionales/PROGRAM real) | Encendido en su página |
+| MAIN · BROWSE · PROGRAM SELECT | Van a su página (BROWSE es el browser real, ver abajo) | Encendido en su página |
+| BROWSE (página) | **Jog**: mueve la selección (SHIFT = ±8). **Pulsar el jog**: carpeta = entra; audio = lo carga en el pad seleccionado; proyecto = pide `LOAD? JOG=OK` y una segunda pulsación lo carga (moverse o cualquier tecla cancela). **SHIFT + pulsar el jog**: preescucha automática on/off (`PREVIEW OFF`). **NUDGE <**: carpeta padre (en una raíz no hace nada); **NUDGE >**: entra si es carpeta. **PLUS / MINUS**: cambian de raíz (las de la biblioteca y `PROYECTOS`, circular). **Golpear un pad**: carga el archivo seleccionado en ESE pad (lo selecciona y suena una vez al terminar; no se graba); con una carpeta o un proyecto seleccionado el pad suena normal. **SHIFT + BROWSE**: guardar proyecto (`SAVE PROJ_003? JOG=OK`; pulsar el jog guarda y avisa `SAVED`; cualquier otra tecla cancela). Mensajes: `LOADED A06`, `ERROR: ...` | |
 | PAD MUTE | Alterna el modo PAD MUTE (si ya estás, vuelve a la página anterior). En él cada golpe de pad silencia/activa ese slot (no suena ni en vivo ni en la secuencia ni con repeat, ni se graba); el LED del pad se apaga casi del todo si está silenciado | Encendido en PAD MUTE |
 | NUDGE < / > | Mueven el foco al campo editable anterior/siguiente de la página (dan la vuelta) | |
 | Jog | Ajusta el campo con foco; **SHIFT + jog = fino**; pulsar el jog = "enter" del campo (si lo tiene); **SHIFT + pulsar el jog = valor por defecto** del campo. TAP mantenido + jog = BPM ±1 (+SHIFT ±0,1) en cualquier página. MAIN: Tempo (jog ±1, fino ±0,1), Loop, Tc, Swing, Click, Vol (master, dB; sustituye al antiguo jog=volumen), Pad y `l16` (tipo de 16 LEVELS: VEL/TUNE/FILT/DECAY). PROGRAM: Pad, Sample, Len, Tune, Vol, Pan, Mode, Poly, Choke, Atk, Dec, Sus, Rel, Start, End, VelSens y el filtro: `ftype` (OFF/LP/HP/BP), `cutoff` (20 Hz a 20 kHz, un clic = 1/3 de octava, fino 1/12), `reso` (0..100 %), `fenv` (±4,0 octavas, paso 0,5, fino 0,1) y `fdecay` (ms) | |
@@ -146,6 +154,8 @@ Los LEDs de botón usan 0 apagado, 1 tenue, 2 encendido.
 | LOCATE · SEEK << >> | Al inicio sin parar · un compás atrás / adelante (dentro del loop, sin dar la vuelta) | |
 | TRACK SELECT · SAMPLE SELECT · ZOOM | Pendientes: muestran `M5`, `M3` y `M3` | |
 | Botón del touch strip | Recorre el modo del strip: TUNE (afina el pad seleccionado), VOL (master), FOCO (el campo con foco, de 0 a 1 sobre su rango), FILTER (corte del pad seleccionado, 40 Hz a 18 kHz en escala log; si el filtro estaba en OFF lo pone en LP; aviso `CUT 1.2k`) y PITCH (pitch bend en vivo del pad seleccionado: ±2 st relativos al primer contacto, ±0,5 con SHIFT; al soltar el dedo —nota 78 off— vuelve a 0); mensaje `STRIP: TUNE` | Los LEDs del strip muestran la posición del dedo (en PITCH, también el centro) |
+
+**BROWSE** (LCD): título `BROWSE` + carpeta actual, 5 líneas con la selección en inverso (`[D] ` delante de las carpetas), pie `2.53s 44k ST >A06` (duración, kHz, `ST`/`MO` y pad destino; antes de decodificar muestra el tamaño), `PROJ` o `DIR`, y `LOADING...` mientras el trabajador está ocupado. Sin biblioteca: `SIN BIBLIOTECA`.
 
 El LCD (160x80, "estilo C": dos tonos con paleta verde/ámbar/azul, se redibuja como mucho cada 100 ms y solo si
 cambia) sigue a la página activa. **MAIN**: título `MAIN` + posición `B002.3`, TEMPO grande, estado (`REC`, `CNT 3`,
@@ -192,6 +202,90 @@ Info de samples: `slotName(slot)`, `slotInfo(slot)` (`SlotSampleInfo`: frames, s
 seconds), `slotPeaks(slot, buckets, out)` (pico 0..1 por bloque; 512 buckets en ~0,02 ms) y
 `triggerCount(slot)`. `GrooveboxStatus` añade `loopPos` (0..1) y `swing`; sin controlador, `message`
 recoge los avisos del host (`STOP FIRST`, `LEN 4 BARS`...).
+
+### Browser, preescucha y proyectos (`Groovebox`)
+
+**Hilos.** La E/S y la decodificación (listar carpetas, leer y decodificar WAV, preescucha, guardar/cargar proyectos, autosave) ocurren SOLO en un hilo trabajador propio del `Groovebox` (se crea en `setMediaLibrary`). El hilo de audio y el callback MIDI solo encolan trabajos y mueven la selección dentro de la lista ya cargada. Orden de locks: `ctlMu` -> (`smpMu` | `statusMu` | `qMu` | `jobMu`).
+
+**Preescucha.** Al pararse 150 ms (reloj de las opciones) en un archivo de audio con la página BROWSE activa, el trabajador lo decodifica y llama a `Engine::previewPlay(shared_ptr<const Sample>)`: un canal de una voz, independiente de los 128 slots, a -6 dB fijos, remuestreo lineal y fades de 3 ms (entrada) y 15 ms (salida). Al cambiar la selección se llama a `previewStop()` (fade). Tiempo real: `process()` solo mueve `shared_ptr` por colas SPSC preasignadas; el sample soltado vuelve por una cola de basura (`collectPreviewGarbage()`), nunca se destruye en el hilo de audio (comprobado con el contador de reservas). `previewActive()` y `previewStartCount()` son atómicos para pruebas. `EngineStatus::seqRevision` sube con cada cambio de la secuencia (snapshot de undo, undo, redo).
+
+**Cargar en un pad.** WAV (por extensión `.wav`/`.wave`): `read` + `loadWavFromMemory`; el resto: `decodeToWav` + `loadWavFromMemory`. Límite: 5 minutos de audio (`ERROR: MAS DE 5 MIN`). Los `PadParams` del slot se conservan salvo `sampleStart`/`sampleEnd`, que vuelven a 0. Se recuerda la ruta de origen (`source` en el proyecto).
+
+**Lector de WAV (`loadWavFromMemory`).** Tolera WAV de DAWs y grabadoras: chunks extra antes o después de `data` (`bext`, `JUNK`, `PAD `, `LIST/INFO`, `iXML`, `acid`, `smpl`, `cue `, también de tamaño impar con su relleno), `fmt ` de 16, 18 o 40 bytes, 24 bits empaquetado o en contenedor de 32 (EXTENSIBLE), mono/estéreo/multicanal (se toman los 2 primeros) y de 8 kHz a 192 kHz. **Política (cambiada, antes era estricta):** un `data` con tamaño 0, `0xFFFFFFFF` (escritura en streaming) o mayor que lo que queda del archivo (grabadoras cortadas) ya NO se rechaza: se usa hasta el final del archivo (descartando el frame incompleto) y se deja un aviso en `Sample::warning`; hace falta al menos 1 frame. Un chunk previo a `data` que se sale del archivo, o un `fmt` roto, siguen siendo error. `acid` (tempo) y el primer loop de `smpl` se guardan en `Sample::acidBpm` y `Sample::hasLoop/loopStart/loopEnd` para uso futuro.
+
+**Proyectos.** `projectsDir()/<nombre>/project.json` + `samples/NNN_<nombre seguro>.wav` (float32, sin pérdida: `writeWavFloat32`). Guardar escribe en `_tmp_<nombre>` y renombra sobre el anterior (con marcha atrás si falla). Cargar valida TODO (JSON, rangos, rutas, cada WAV) antes de tocar el estado; si falla no cambia nada. Con el audio en marcha y el transporte parado (si estaba en marcha, se para) se aplica todo de una vez bajo `ctlMu`. La carga de la secuencia es deshacible (`loadSequence` guarda un snapshot de undo). Nombres: se sanean (`\ / : * ? " < > |`, controles, puntos/espacios en los extremos, `_` iniciales, nombres reservados de Windows; máx. 48 bytes); sin nombre = el actual o `PROJ_001`, `PROJ_002`... `_autosave` se muestra como `SESION ANTERIOR`.
+
+**Autosave.** Cada 60 s (reloj de las opciones), si hay cambios (`project.dirty`) y el transporte está parado, el trabajador guarda en `projectsDir()/_autosave`. `flushAutosave()` (también en `detachController()` y al destruir) guarda ahora si hay cambios; necesita el audio en marcha para leer la secuencia (si no, usa la última leída o, sin eventos, una secuencia vacía). `restoreAutosave()` carga `_autosave` (`SESION RESTAURADA`; el proyecto sigue marcado como cambiado). "Cambios" = firma del estado (parámetros de pads, mutes, tempo, swing, quantize, loop, click, escala, volumen, samples) + `seqRevision`/`eventCount`; la referencia se fija al construir, tras `prepareAudio`, al guardar y al cargar.
+
+### Contrato browse/proyectos para JNI
+
+El anfitrión (JNI, tablet) usa solo la API de `Groovebox`; nunca toca el disco por su cuenta salvo la implementación de `MediaLibrary`.
+
+```cpp
+// Biblioteca (include/mk2/app/media_library.hpp): ids opacos (ruta, content://...). Solo la llama el trabajador.
+gb.setMediaLibrary(std::make_shared<MiBiblioteca>());   // roots() y projectsDir() se llaman aquí, una vez
+gb.browseRoots();                  // nombres de las raíces + "PROYECTOS" (última)
+gb.browseSetRoot(i);  gb.browseUp();
+gb.browseOpen(i);                  // i = posición en la lista FILTRADA: carpeta entra, audio carga en selectedSlot, proyecto carga
+gb.browseSelect(i);                // mueve la selección y dispara la preescucha (150 ms)
+gb.browseLoadToSlot(i, slot);      // audio -> slot absoluto 0..127 (lo selecciona, no suena)
+gb.browseSetFilter("kick");  gb.browsePreviewEnabled(true);
+gb.saveProject("");                // "" = el actual o PROJ_001...; devuelve el nombre; aviso "SAVED" por message
+gb.loadProject(id);  gb.listProjects();  gb.currentProjectName();
+gb.isBusy();  gb.waitIdle();       // todo es asíncrono
+gb.flushAutosave();  gb.restoreAutosave();
+gb.setModeById("browse");          // la preescucha solo suena con la página BROWSE activa
+```
+
+`status()` añade los bloques `browse` y `project` (la UI los consulta periódicamente). JSON que debería generar el anfitrión a partir de `GrooveboxStatus`:
+
+```json
+{
+  "browse": {
+    "available": true,
+    "root": 0, "rootName": "Samples",
+    "roots": ["Samples", "Other", "PROYECTOS"],
+    "path": ["Samples", "drums"],
+    "entries": [ { "name": "kick.wav", "isDir": false, "isProject": false, "size": 88244 } ],
+    "offset": 0,
+    "sel": 3,
+    "total": 450,
+    "filter": "",
+    "busy": false,
+    "preview": true,
+    "error": ""
+  },
+  "project": { "name": "PROJ_003", "dirty": false },
+  "message": "LOADED A06"
+}
+```
+
+- `entries` es una ventana de hasta 200 entradas (`kBrowseWindow`) alrededor de `sel`; `offset` es el índice (en la lista filtrada) de `entries[0]`, así que la entrada `i` de la ventana es el índice `offset + i` para `browseOpen/browseSelect/browseLoadToSlot`.
+- `isProject = true` solo en la raíz `PROYECTOS` (`id` = nombre de carpeta: `listProjects()[k].id`); `_autosave` aparece como `SESION ANTERIOR`.
+- `busy` = `isBusy()`: mientras sea `true` la lista puede estar vacía o desactualizada (listando). Los errores llegan en `browse.error` y como `message` `ERROR: ...` (`FORMATO NO SOPORTADO`, `MAS DE 5 MIN`, `FALTA samples/...`).
+- `message` también lleva la confirmación pendiente del MK2 (`SAVE PROJ_003? JOG=OK`, `LOAD? JOG=OK`).
+- `browseFooter()` devuelve el pie que muestra el MK2.
+
+Formato de `project.json` (versión 1; la escritura es indentada, `swing` y los parámetros son floats exactos):
+
+```json
+{
+  "version": 1, "name": "PROJ_003",
+  "bpm": 123.4, "swing": 58.5,
+  "quantize": { "on": true, "grid": 2 },
+  "loopBars": 4, "clickMode": 2,
+  "scale": 5, "root": 2, "oct": 1, "levels16Type": 1, "volumeDb": -6,
+  "slots": [ { "slot": 5, "file": "samples/005_kick.wav", "name": "kick", "source": "<id de origen>",
+               "params": { "gainDb": 0, "pan": 0, "tuneSemis": 3, "mode": "oneshot", "poly": true, "chokeGroup": 0,
+                           "attackMs": 0, "decayMs": 0, "sustain": 1, "releaseMs": 30, "velSens": 1,
+                           "sampleStart": 0, "sampleEnd": 0, "filterType": 0, "cutoffHz": 20000, "reso": 0,
+                           "filterEnvAmt": 0, "filterEnvDecayMs": 200 } } ],
+  "mutes": [3, 7],
+  "sequence": [ { "tick": 100, "slot": 5, "vel": 100, "durTicks": 0, "tune": 0, "cutoff": 0, "length": 0 } ]
+}
+```
+
+`clickMode` 0 off / 1 rec / 2 on; `levels16Type` 0 vel / 1 tune / 2 filter / 3 decay; `grid` es el índice de `Grid` (0 = 1/4 ... 7 = 1/32T). `file` debe empezar por `samples/` y no puede contener `..`, `\` ni `:`. Parser: máx. 16 MB, profundidad 32, 262144 valores; hasta 8192 eventos y 128 slots; los números fuera de rango se recortan y los enteros inválidos (slot, vel, tick...) rechazan el proyecto.
 
 ## Engine (secuenciador)
 
@@ -284,4 +378,6 @@ no caben y se omiten.
 
 - La compresión es Huffman fijo (sin árboles dinámicos): imágenes muy detalladas pueden no caber.
 - Pulsar el jog (nota 111) está sin confirmar.
+- `parent()` de `MediaLibrary` no lo usa `Groovebox` (la navegación hacia arriba usa su propia pila de carpetas).
+- El audio debe estar en marcha para guardar proyectos (la secuencia se lee desde el hilo de audio); cargar espera hasta 1,5 s a que el audio publique la secuencia nueva.
 - Solo hay transporte WinMM; no hay hot-plug ni reconexión automática.

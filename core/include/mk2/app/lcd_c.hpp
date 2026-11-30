@@ -56,6 +56,13 @@ struct Model {
     std::array<bool, 16> mutes{};
     std::array<std::string, 16> names{};
     std::string message;
+    // Pagina BROWSE: 5 lineas (la seleccionada en inverso), carpeta actual y pie
+    bool bNoLib = false;     // sin biblioteca configurada
+    bool bLoading = false;   // el trabajador esta ocupado
+    std::string bFolder;
+    std::vector<std::string> bLines;
+    int bSel = -1;           // fila 0..4 seleccionada (-1 = ninguna)
+    std::string bFooter;     // "2.53s 44k ST >A06", "PROJ" o "DIR"
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -68,7 +75,9 @@ struct Model {
                countInBeat == o.countInBeat && armed == o.armed && bar == o.bar && beat == o.beat &&
                progressPx == o.progressPx && repeat == o.repeat && clip == o.clip && audioOff == o.audioOff &&
                slotLabel == o.slotLabel && padName == o.padName && vel == o.vel && levels16 == o.levels16 && wave == o.wave &&
-               cursorPx == o.cursorPx && mutes == o.mutes && names == o.names && message == o.message;
+               cursorPx == o.cursorPx && mutes == o.mutes && names == o.names && message == o.message &&
+               bNoLib == o.bNoLib && bLoading == o.bLoading && bFolder == o.bFolder && bLines == o.bLines &&
+               bSel == o.bSel && bFooter == o.bFooter;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -313,6 +322,26 @@ inline void drawPadMute(Ctx& c, const Model& m) {
         }
 }
 
+inline void drawBrowse(Ctx& c, const Model& m) {
+    bar(c, "BROWSE", m.bFolder);
+    if (m.bNoLib) {
+        const char* t = "SIN BIBLIOTECA";
+        c.fb.drawText((160 - Framebuffer::textWidth(t, 1)) / 2, 34, t, c.ink, 1);
+        return;
+    }
+    constexpr int kRows = 5;
+    for (int i = 0; i < kRows; ++i) {
+        const int y = 14 + i * 10;
+        const bool foc = i == m.bSel;
+        if (foc) c.fb.fillRect(0, y - 1, 160, 9, c.ink);
+        if (static_cast<size_t>(i) < m.bLines.size())
+            c.fb.drawText(2, y, mk2playui::fitText(m.bLines[static_cast<size_t>(i)], 1, 154), foc ? c.bg : c.ink, 1);
+    }
+    c.fb.fillRect(0, 63, 160, 1, c.ink);
+    const std::string foot = m.bLoading ? std::string("LOADING...") : m.bFooter;
+    c.fb.drawText(2, 64, mk2playui::fitText(foot, 1, 154), c.ink, 1);
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -330,6 +359,7 @@ inline void draw(Framebuffer& fb, const Model& m) {
     if (m.modeMenu) detail::drawMenu(c, m);
     else if (m.mode == Mode::Main) detail::drawMain(c, m);
     else if (m.mode == Mode::PadMute) detail::drawPadMute(c, m);
+    else if (m.mode == Mode::Browse) detail::drawBrowse(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

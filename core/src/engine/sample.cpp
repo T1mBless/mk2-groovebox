@@ -86,21 +86,47 @@ std::shared_ptr<const Sample> loadWavFromMemory(const uint8_t* bytes, size_t siz
     uint32_t rate = 0;
     size_t dataOff = 0, dataLen = 0;
 
+    // Politica de chunks (WAV "del mundo real"):
+    //   - Se recorren TODOS los chunks (tambien los posteriores a data) para leer smpl y acid; los desconocidos
+    //     (bext, JUNK, PAD, LIST/INFO, iXML, cue...) se saltan, con su byte de relleno si el tamano es impar.
+    //   - Un chunk que se sale del archivo ANTES de tener fmt y data es un error. Despues, se ignora y se termina.
+    //   - data con tamano 0, 0xFFFFFFFF (escritura en streaming) o mayor que lo que queda (grabadoras que
+    //     truncan): se usa hasta el final del archivo y se deja un aviso en Sample::warning. Antes se rechazaba.
+    bool dataToEof = false;
+    std::string warning;
+    bool hasLoop = false;
+    uint32_t loopStart = 0, loopEnd = 0;
+    double acidBpm = 0.0;
+
     size_t off = 12;
-    while (b.has(off, 8) && !(haveFmt && haveData)) {
+    while (b.has(off, 8)) {
         const uint32_t csize = b.u32(off + 4);
         const size_t body = off + 8;
+        const bool isData = b.tagIs(off, "data");
+        if (isData && !haveData) {
+            dataOff = body;
+            if (csize == 0 || csize == 0xFFFFFFFFu || csize > size - body) {
+                dataLen = size - body;
+                dataToEof = true;
+                warning = csize == 0xFFFFFFFFu || csize == 0
+                              ? "tamano de data no declarado: se usa hasta el final del archivo"
+                              : "data truncado: se carga lo que hay en el archivo";
+            } else {
+                dataLen = csize;
+            }
+            haveData = true;
+            if (dataToEof) break;
+            off = body + static_cast<size_t>(csize) + (csize & 1u);
+            continue;
+        }
         if (csize > size - body) {
-            // Un chunk que se sale del archivo: truncado o tamaño falso. Si ya tenemos fmt y
-            // data, un chunk final roto no importa (se detiene el bucle por la condición).
+            if (haveFmt && haveData) break;  // chunk final roto: no importa
             err = "el chunk '" + fourcc(bytes + off) +
                   "' excede el tamaño del archivo (truncado o tamaño falso)";
             return nullptr;
         }
         if (b.tagIs(off, "fmt ")) {
-            if (haveFmt) {
-                // se ignora un segundo fmt
-            } else {
+            if (!haveFmt) {  // un segundo fmt se ignora
                 if (csize < 16) {
                     err = "chunk fmt demasiado corto";
                     return nullptr;
@@ -124,11 +150,22 @@ std::shared_ptr<const Sample> loadWavFromMemory(const uint8_t* bytes, size_t siz
                 }
                 haveFmt = true;
             }
-        } else if (b.tagIs(off, "data")) {
-            if (!haveData) {
-                dataOff = body;
-                dataLen = csize;
-                haveData = true;
+        } else if (b.tagIs(off, "smpl")) {
+            // 36 bytes de cabecera (numLoops en +28) y 24 por loop (start en +8, end en +12 del loop).
+            if (csize >= 36 + 24 && b.u32(body + 28) >= 1 && !hasLoop) {
+                const uint32_t ls = b.u32(body + 36 + 8), le = b.u32(body + 36 + 12);
+                if (le > ls) {
+                    hasLoop = true;
+                    loopStart = ls;
+                    loopEnd = le;
+                }
+            }
+        } else if (b.tagIs(off, "acid")) {
+            if (csize >= 24) {
+                const uint32_t u = b.u32(body + 20);
+                float f;
+                std::memcpy(&f, &u, 4);
+                if (std::isfinite(f) && f >= 20.0f && f <= 999.0f) acidBpm = static_cast<double>(f);
             }
         }
         // Siguiente chunk: tamaño + byte de relleno si es impar. size_t no desborda porque
@@ -192,6 +229,13 @@ std::shared_ptr<const Sample> loadWavFromMemory(const uint8_t* bytes, size_t siz
     s->name = name;
     s->sampleRate = static_cast<int>(rate);
     s->channels = static_cast<int>(outCh);
+    s->warning = warning;
+    s->acidBpm = acidBpm;
+    if (hasLoop && loopEnd <= nFrames) {  // loop de smpl valido dentro del sample
+        s->hasLoop = true;
+        s->loopStart = loopStart;
+        s->loopEnd = loopEnd;
+    }
     const uint8_t* src = bytes + dataOff;
     for (size_t f = 0; f < nFrames; ++f) {
         const uint8_t* fr = src + f * frameBytes;
@@ -263,6 +307,51 @@ bool writeWav16(const std::string& path, const Sample& s) {
     std::ofstream f(path, std::ios::binary);
     if (!f) return false;
     f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return static_cast<bool>(f);
+}
+
+std::vector<uint8_t> encodeWavFloat32(const Sample& s) {
+    const size_t n = s.data.size();
+    const uint16_t ch = static_cast<uint16_t>(s.channels < 1 ? 1 : (s.channels > 2 ? 2 : s.channels));
+    const uint32_t dataBytes = static_cast<uint32_t>(n * 4);
+    std::vector<uint8_t> out;
+    out.reserve(44 + n * 4);
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto put16 = [&](uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v));
+        out.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto tag = [&](const char* t) { out.insert(out.end(), t, t + 4); };
+    tag("RIFF");
+    put32(36 + dataBytes);
+    tag("WAVE");
+    tag("fmt ");
+    put32(16);
+    put16(3);  // IEEE float
+    put16(ch);
+    put32(static_cast<uint32_t>(s.sampleRate));
+    put32(static_cast<uint32_t>(s.sampleRate) * ch * 4);
+    put16(static_cast<uint16_t>(ch * 4));
+    put16(32);
+    tag("data");
+    put32(dataBytes);
+    for (float v : s.data) {
+        if (!std::isfinite(v)) v = 0.0f;
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        put32(u);
+    }
+    return out;
+}
+
+bool writeWavFloat32(const std::string& path, const Sample& s) {
+    const std::vector<uint8_t> bytes = encodeWavFloat32(s);
+    std::ofstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    f.flush();
     return static_cast<bool>(f);
 }
 

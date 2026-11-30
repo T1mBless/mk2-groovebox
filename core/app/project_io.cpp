@@ -1,0 +1,491 @@
+#include "project_io.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <new>
+
+#include "json_mini.hpp"
+
+namespace mk2::app {
+namespace {
+
+namespace fs = std::filesystem;
+using json::Value;
+
+constexpr size_t kMaxJsonBytes = 16u * 1024u * 1024u;
+constexpr uintmax_t kMaxWavBytes = 512ull * 1024 * 1024;
+
+fs::path P(const std::string& s) { return fs::u8path(s); }
+
+bool writeBytes(const fs::path& p, const void* data, size_t n) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
+    f.flush();
+    return static_cast<bool>(f);
+}
+
+bool readBytes(const fs::path& p, uintmax_t maxBytes, std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    std::ifstream f(p, std::ios::binary);
+    if (!f) {
+        err = "no se pudo abrir " + p.filename().u8string();
+        return false;
+    }
+    f.seekg(0, std::ios::end);
+    const std::streamoff len = f.tellg();
+    f.seekg(0, std::ios::beg);
+    if (len < 0 || static_cast<uintmax_t>(len) > maxBytes) {
+        err = "archivo demasiado grande: " + p.filename().u8string();
+        return false;
+    }
+    try {
+        out.resize(static_cast<size_t>(len));
+    } catch (const std::bad_alloc&) {
+        err = "memoria insuficiente";
+        return false;
+    }
+    if (len > 0 && !f.read(reinterpret_cast<char*>(out.data()), len)) {
+        err = "error de lectura: " + p.filename().u8string();
+        return false;
+    }
+    return true;
+}
+
+std::string lowerAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+std::string safeStem(const std::string& in) {
+    std::string o;
+    for (unsigned char c : in) {
+        if (std::isalnum(c) || c == '-' || c == '_') o += static_cast<char>(c);
+        else if (c == ' ' || c == '.') o += '_';
+        else if (c >= 0x80) continue;  // sin UTF-8 en nombres de archivo de samples
+        else o += '_';
+        if (o.size() >= 40) break;
+    }
+    return o.empty() ? std::string("sample") : o;
+}
+
+bool safeRelativeSamplePath(const std::string& f) {
+    if (f.size() < 9 || f.size() > 200) return false;
+    if (f.compare(0, 8, "samples/") != 0) return false;
+    if (f.find('\\') != std::string::npos || f.find(':') != std::string::npos) return false;
+    size_t i = 0;
+    while (i <= f.size()) {
+        size_t j = f.find('/', i);
+        if (j == std::string::npos) j = f.size();
+        const std::string part = f.substr(i, j - i);
+        if (part.empty() || part == "." || part == "..") return false;
+        i = j + 1;
+    }
+    for (unsigned char c : f)
+        if (c < 0x20) return false;
+    return true;
+}
+
+// ---- Lectura con validacion ----
+struct Reader {
+    std::string err;
+    bool ok() const { return err.empty(); }
+    void fail(const std::string& m) {
+        if (err.empty()) err = m;
+    }
+    // Numero opcional: si existe debe ser un numero; se recorta a [lo, hi].
+    double num(const Value& o, const char* key, double def, double lo, double hi) {
+        const Value* v = o.get(key);
+        if (!v) return def;
+        if (!v->isNumber()) {
+            fail(std::string("campo no numerico: ") + key);
+            return def;
+        }
+        return std::min(std::max(v->n, lo), hi);
+    }
+    // Entero obligatorio y exacto dentro del rango.
+    long long intReq(const Value& o, const char* key, long long lo, long long hi) {
+        const Value* v = o.get(key);
+        if (!v || !v->isNumber() || v->n != std::floor(v->n) || v->n < static_cast<double>(lo) ||
+            v->n > static_cast<double>(hi)) {
+            fail(std::string("campo no valido: ") + key);
+            return lo;
+        }
+        return static_cast<long long>(v->n);
+    }
+    bool boolean(const Value& o, const char* key, bool def) {
+        const Value* v = o.get(key);
+        if (!v) return def;
+        if (!v->isBool()) {
+            fail(std::string("campo no booleano: ") + key);
+            return def;
+        }
+        return v->b;
+    }
+    std::string str(const Value& o, const char* key, size_t maxLen) {
+        const Value* v = o.get(key);
+        if (!v) return {};
+        if (!v->isString()) {
+            fail(std::string("campo no texto: ") + key);
+            return {};
+        }
+        return v->s.size() > maxLen ? v->s.substr(0, maxLen) : v->s;
+    }
+};
+
+void writeParams(json::Writer& w, const PadParams& p) {
+    w.key("params").beginObject();
+    w.kvF("gainDb", p.gainDb).kvF("pan", p.pan).kvF("tuneSemis", p.tuneSemis);
+    w.kv("mode", p.mode == PadParams::NoteOn ? "noteon" : "oneshot");
+    w.kvBool("poly", p.poly).kvInt("chokeGroup", p.chokeGroup);
+    w.kvF("attackMs", p.attackMs).kvF("decayMs", p.decayMs).kvF("sustain", p.sustain).kvF("releaseMs", p.releaseMs);
+    w.kvF("velSens", p.velSens).kvInt("sampleStart", p.sampleStart).kvInt("sampleEnd", p.sampleEnd);
+    w.kvInt("filterType", static_cast<int>(p.filterType)).kvF("cutoffHz", p.cutoffHz).kvF("reso", p.reso);
+    w.kvF("filterEnvAmt", p.filterEnvAmt).kvF("filterEnvDecayMs", p.filterEnvDecayMs);
+    w.endObject();
+}
+
+PadParams readParams(Reader& r, const Value& o) {
+    PadParams p;
+    if (!o.isObject()) {
+        r.fail("params no es un objeto");
+        return p;
+    }
+    p.gainDb = static_cast<float>(r.num(o, "gainDb", p.gainDb, -96, 24));
+    p.pan = static_cast<float>(r.num(o, "pan", p.pan, -1, 1));
+    p.tuneSemis = static_cast<float>(r.num(o, "tuneSemis", p.tuneSemis, -24, 24));
+    const Value* m = o.get("mode");
+    if (m) {
+        if (!m->isString() || (m->s != "oneshot" && m->s != "noteon")) r.fail("params.mode no valido");
+        else p.mode = m->s == "noteon" ? PadParams::NoteOn : PadParams::OneShot;
+    }
+    p.poly = r.boolean(o, "poly", p.poly);
+    p.chokeGroup = static_cast<int>(std::lround(r.num(o, "chokeGroup", p.chokeGroup, 0, 64)));
+    p.attackMs = static_cast<float>(r.num(o, "attackMs", p.attackMs, 0, 60000));
+    p.decayMs = static_cast<float>(r.num(o, "decayMs", p.decayMs, 0, 60000));
+    p.sustain = static_cast<float>(r.num(o, "sustain", p.sustain, 0, 1));
+    p.releaseMs = static_cast<float>(r.num(o, "releaseMs", p.releaseMs, 0, 60000));
+    p.velSens = static_cast<float>(r.num(o, "velSens", p.velSens, 0, 1));
+    p.sampleStart = static_cast<uint32_t>(std::llround(r.num(o, "sampleStart", 0, 0, 4294967295.0)));
+    p.sampleEnd = static_cast<uint32_t>(std::llround(r.num(o, "sampleEnd", 0, 0, 4294967295.0)));
+    p.filterType = static_cast<FilterType>(static_cast<int>(std::lround(r.num(o, "filterType", 0, 0, 3))));
+    p.cutoffHz = static_cast<float>(r.num(o, "cutoffHz", p.cutoffHz, 20, 20000));
+    p.reso = static_cast<float>(r.num(o, "reso", p.reso, 0, 1));
+    p.filterEnvAmt = static_cast<float>(r.num(o, "filterEnvAmt", p.filterEnvAmt, -4, 4));
+    p.filterEnvDecayMs = static_cast<float>(r.num(o, "filterEnvDecayMs", p.filterEnvDecayMs, 1, 60000));
+    return p;
+}
+
+}  // namespace
+
+std::string sanitizeProjectName(const std::string& in) {
+    std::string o;
+    for (unsigned char c : in) {
+        if (c < 0x20 || c == 0x7F || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' ||
+            c == '<' || c == '>' || c == '|')
+            o += '_';
+        else
+            o += static_cast<char>(c);
+    }
+    size_t a = 0;
+    while (a < o.size() && (o[a] == ' ' || o[a] == '.' || o[a] == '_')) ++a;
+    size_t b = o.size();
+    while (b > a && (o[b - 1] == ' ' || o[b - 1] == '.')) --b;
+    o = o.substr(a, b - a);
+    if (o.size() > 48) {
+        size_t cut = 48;
+        while (cut > 0 && (static_cast<unsigned char>(o[cut]) & 0xC0) == 0x80) --cut;  // no partir un UTF-8
+        o.resize(cut);
+        while (!o.empty() && (o.back() == ' ' || o.back() == '.')) o.pop_back();
+    }
+    const std::string l = lowerAscii(o);
+    static const char* const kReserved[] = {"con", "prn", "aux", "nul"};
+    bool reserved = false;
+    for (const char* r : kReserved)
+        if (l == r) reserved = true;
+    if (l.size() == 4 && (l.compare(0, 3, "com") == 0 || l.compare(0, 3, "lpt") == 0) && l[3] >= '0' && l[3] <= '9')
+        reserved = true;
+    if (reserved) o = "P_" + o;
+    return o;
+}
+
+std::string nextAutoProjectName(const std::string& projectsDir) {
+    std::error_code ec;
+    for (int i = 1; i < 100000; ++i) {
+        char b[24];
+        std::snprintf(b, sizeof b, "PROJ_%03d", i);
+        if (!fs::exists(P(projectsDir) / P(b), ec)) return b;
+    }
+    return "PROJ_X";
+}
+
+// ---------------------------------------------------------------------------
+std::string projectToJson(const ProjectData& d) {
+    json::Writer w(true);
+    w.beginObject();
+    w.kvInt("version", kProjectVersion).kv("name", d.name);
+    w.kvNum("bpm", d.bpm).kvF("swing", d.swing);
+    w.key("quantize").beginObject().kvBool("on", d.quantOn).kvInt("grid", d.quantGrid).endObject();
+    w.kvInt("loopBars", d.loopBars).kvInt("clickMode", d.clickMode);
+    w.kvInt("scale", d.scale).kvInt("root", d.root).kvInt("oct", d.oct);
+    w.kvInt("levels16Type", d.levels16Type).kvInt("volumeDb", d.volumeDb);
+    w.key("slots").beginArray();
+    for (const ProjectSlot& s : d.slots) {
+        w.beginObject();
+        w.kvInt("slot", s.slot).kv("file", s.file).kv("name", s.name).kv("source", s.source);
+        writeParams(w, s.params);
+        w.endObject();
+    }
+    w.endArray();
+    w.key("mutes").beginArray();
+    for (int m : d.mutes) w.integer(m);
+    w.endArray();
+    w.key("sequence").beginArray();
+    for (const SeqEvent& e : d.events) {
+        w.beginObject();
+        w.kvInt("tick", e.tick).kvInt("slot", e.slot).kvInt("vel", e.vel).kvInt("durTicks", e.durTicks);
+        w.kvInt("tune", e.tune).kvInt("cutoff", e.cutoff).kvInt("length", e.length);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
+    return w.take() + "\n";
+}
+
+bool projectFromJson(const std::string& text, ProjectData& out, std::string& err) {
+    err.clear();
+    Value root;
+    json::Limits lim;
+    lim.maxBytes = kMaxJsonBytes;
+    lim.maxNodes = 1u << 18;
+    if (!json::parse(text, root, err, lim)) {
+        err = "JSON no valido: " + err;
+        return false;
+    }
+    if (!root.isObject()) {
+        err = "project.json no es un objeto";
+        return false;
+    }
+    Reader r;
+    ProjectData d;
+    d.version = static_cast<int>(r.intReq(root, "version", 1, 1000000));
+    if (r.ok() && d.version > kProjectVersion) r.fail("version de proyecto no soportada: " + std::to_string(d.version));
+    d.name = r.str(root, "name", 200);
+    d.bpm = std::round(r.num(root, "bpm", kDefaultTempo, kMinTempo, kMaxTempo) * 10.0) / 10.0;
+    d.swing = static_cast<float>(r.num(root, "swing", 50.0, 50.0, 75.0));
+    if (const Value* q = root.get("quantize")) {
+        if (!q->isObject()) r.fail("quantize no es un objeto");
+        else {
+            d.quantOn = r.boolean(*q, "on", false);
+            d.quantGrid = static_cast<int>(std::lround(r.num(*q, "grid", 4, 0, kGridCount - 1)));
+        }
+    }
+    d.loopBars = static_cast<int>(std::lround(r.num(root, "loopBars", kDefaultLengthBars, 1, 8)));
+    if (d.loopBars != 1 && d.loopBars != 2 && d.loopBars != 4 && d.loopBars != 8) r.fail("loopBars debe ser 1, 2, 4 u 8");
+    d.clickMode = static_cast<int>(std::lround(r.num(root, "clickMode", 1, 0, 2)));
+    d.scale = static_cast<int>(std::lround(r.num(root, "scale", 0, 0, 14)));
+    d.root = static_cast<int>(std::lround(r.num(root, "root", 0, 0, 11)));
+    d.oct = static_cast<int>(std::lround(r.num(root, "oct", 0, -2, 2)));
+    d.levels16Type = static_cast<int>(std::lround(r.num(root, "levels16Type", 0, 0, 3)));
+    d.volumeDb = static_cast<int>(std::lround(r.num(root, "volumeDb", 0, -40, 6)));
+
+    if (const Value* sl = root.get("slots")) {
+        if (!sl->isArray() || sl->items.size() > static_cast<size_t>(kSlots)) r.fail("slots no valido");
+        else {
+            std::vector<bool> seen(kSlots, false);
+            for (const Value& e : sl->items) {
+                if (!r.ok()) break;
+                if (!e.isObject()) {
+                    r.fail("slot no es un objeto");
+                    break;
+                }
+                ProjectSlot ps;
+                ps.slot = static_cast<int>(r.intReq(e, "slot", 0, kSlots - 1));
+                if (r.ok() && seen[static_cast<size_t>(ps.slot)]) r.fail("slot repetido: " + std::to_string(ps.slot));
+                if (r.ok()) seen[static_cast<size_t>(ps.slot)] = true;
+                ps.file = r.str(e, "file", 300);
+                if (r.ok() && !safeRelativeSamplePath(ps.file)) r.fail("ruta de sample no valida: " + ps.file);
+                ps.name = r.str(e, "name", 200);
+                ps.source = r.str(e, "source", 1000);
+                if (const Value* pv = e.get("params")) ps.params = readParams(r, *pv);
+                d.slots.push_back(std::move(ps));
+            }
+        }
+    }
+    if (const Value* mu = root.get("mutes")) {
+        if (!mu->isArray() || mu->items.size() > static_cast<size_t>(kSlots)) r.fail("mutes no valido");
+        else
+            for (const Value& e : mu->items) {
+                if (!e.isNumber() || e.n != std::floor(e.n) || e.n < 0 || e.n >= kSlots) {
+                    r.fail("mute no valido");
+                    break;
+                }
+                d.mutes.push_back(static_cast<int>(e.n));
+            }
+    }
+    if (const Value* sq = root.get("sequence")) {
+        if (!sq->isArray() || sq->items.size() > kMaxSeqEvents) r.fail("sequence no valido o demasiado larga");
+        else
+            for (const Value& e : sq->items) {
+                if (!e.isObject()) {
+                    r.fail("evento no es un objeto");
+                    break;
+                }
+                SeqEvent ev;
+                ev.tick = static_cast<uint32_t>(r.intReq(e, "tick", 0, 8LL * kTicksPerBar - 1));
+                ev.slot = static_cast<uint16_t>(r.intReq(e, "slot", 0, kSlots - 1));
+                ev.vel = static_cast<uint8_t>(r.intReq(e, "vel", 1, 127));
+                ev.durTicks = static_cast<uint32_t>(r.intReq(e, "durTicks", 0, 1LL << 30));
+                ev.tune = static_cast<int8_t>(r.intReq(e, "tune", -kMaxHitTune, kMaxHitTune));
+                ev.cutoff = static_cast<uint8_t>(r.intReq(e, "cutoff", 0, 255));
+                ev.length = static_cast<uint8_t>(r.intReq(e, "length", 0, 255));
+                if (!r.ok()) break;
+                d.events.push_back(ev);
+            }
+    }
+    if (!r.ok()) {
+        err = r.err;
+        return false;
+    }
+    out = std::move(d);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+bool saveProjectDir(const std::string& projectsDir, const std::string& id, const ProjectData& d, std::string& err) {
+    err.clear();
+    if (projectsDir.empty() || id.empty()) {
+        err = "sin carpeta de proyectos";
+        return false;
+    }
+    std::error_code ec;
+    const fs::path base = P(projectsDir);
+    fs::create_directories(base, ec);
+    if (ec) {
+        err = "no se pudo crear la carpeta de proyectos: " + ec.message();
+        return false;
+    }
+    const fs::path target = base / P(id);
+    const fs::path tmp = base / P("_tmp_" + id);
+    const fs::path old = base / P("_old_" + id);
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "samples", ec);
+    if (ec) {
+        err = "no se pudo crear la carpeta temporal: " + ec.message();
+        return false;
+    }
+    auto bail = [&](const std::string& m) {
+        std::error_code e2;
+        fs::remove_all(tmp, e2);
+        err = m;
+        return false;
+    };
+    ProjectData pd = d;
+    for (ProjectSlot& s : pd.slots) {
+        if (!s.sample) return bail("slot " + std::to_string(s.slot) + " sin sample");
+        char nn[16];
+        std::snprintf(nn, sizeof nn, "%03d_", s.slot);
+        s.file = std::string("samples/") + nn + safeStem(s.name.empty() ? s.sample->name : s.name) + ".wav";
+        if (!writeWavFloat32((tmp / P(s.file)).u8string(), *s.sample)) return bail("no se pudo escribir " + s.file);
+    }
+    const std::string js = projectToJson(pd);
+    if (!writeBytes(tmp / "project.json", js.data(), js.size())) return bail("no se pudo escribir project.json");
+
+    fs::remove_all(old, ec);
+    bool hadOld = false;
+    if (fs::exists(target, ec)) {
+        fs::rename(target, old, ec);
+        if (ec) return bail("no se pudo reemplazar el proyecto anterior: " + ec.message());
+        hadOld = true;
+    }
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        const std::string m = "no se pudo mover el proyecto: " + ec.message();
+        std::error_code e2;
+        if (hadOld) fs::rename(old, target, e2);  // deshacer
+        return bail(m);
+    }
+    fs::remove_all(old, ec);
+    return true;
+}
+
+bool projectExists(const std::string& projectsDir, const std::string& id) {
+    if (projectsDir.empty() || id.empty()) return false;
+    std::error_code ec;
+    return fs::is_regular_file(P(projectsDir) / P(id) / "project.json", ec);
+}
+
+bool loadProjectDir(const std::string& projectsDir, const std::string& id, ProjectData& out, std::string& err) {
+    err.clear();
+    if (projectsDir.empty() || id.empty() || id.find_first_of("/\\") != std::string::npos || id == "." || id == "..") {
+        err = "proyecto no valido";
+        return false;
+    }
+    const fs::path dir = P(projectsDir) / P(id);
+    std::vector<uint8_t> bytes;
+    if (!readBytes(dir / "project.json", kMaxJsonBytes, bytes, err)) return false;
+    ProjectData d;
+    if (!projectFromJson(std::string(bytes.begin(), bytes.end()), d, err)) return false;
+    for (ProjectSlot& s : d.slots) {
+        std::string e2;
+        if (!readBytes(dir / P(s.file), kMaxWavBytes, bytes, e2)) {
+            err = "falta " + s.file;
+            return false;
+        }
+        std::string name = s.name.empty() ? fs::path(P(s.file)).stem().u8string() : s.name;
+        auto smp = loadWavFromMemory(bytes.data(), bytes.size(), name, e2);
+        if (!smp) {
+            err = s.file + ": " + e2;
+            return false;
+        }
+        const uint32_t frames = static_cast<uint32_t>(std::min<size_t>(smp->frames(), 0xFFFFFFFFu));
+        if (s.params.sampleEnd > frames) s.params.sampleEnd = 0;
+        if (s.params.sampleStart >= frames) s.params.sampleStart = 0;
+        s.sample = std::move(smp);
+    }
+    out = std::move(d);
+    return true;
+}
+
+std::vector<ProjectListing> listProjectDirs(const std::string& projectsDir) {
+    std::vector<ProjectListing> out;
+    if (projectsDir.empty()) return out;
+    std::error_code ec;
+    fs::directory_iterator it(P(projectsDir), fs::directory_options::skip_permission_denied, ec);
+    if (ec) return out;
+    ProjectListing autosave;
+    bool haveAuto = false;
+    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) break;
+        std::error_code e2;
+        if (!it->is_directory(e2)) continue;
+        const std::string name = it->path().filename().u8string();
+        if (name == kAutosaveId) {
+            if (fs::is_regular_file(it->path() / "project.json", e2)) {
+                autosave.id = name;
+                autosave.name = "SESION ANTERIOR";
+                autosave.autosave = true;
+                haveAuto = true;
+            }
+            continue;
+        }
+        if (name.empty() || name[0] == '_' || name[0] == '.') continue;
+        if (!fs::is_regular_file(it->path() / "project.json", e2)) continue;
+        ProjectListing l;
+        l.id = l.name = name;
+        out.push_back(std::move(l));
+    }
+    std::sort(out.begin(), out.end(), [](const ProjectListing& a, const ProjectListing& b) {
+        const std::string la = lowerAscii(a.name), lb = lowerAscii(b.name);
+        return la != lb ? la < lb : a.name < b.name;
+    });
+    if (haveAuto) out.insert(out.begin(), autosave);
+    return out;
+}
+
+}  // namespace mk2::app

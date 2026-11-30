@@ -99,6 +99,20 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
     tapHasLast_ = false;
     tapHave_ = tapW_ = 0;
     importPending_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> pl(prevMutex_);
+        PrevCmd pc;
+        while (prevQ_.try_pop(pc)) {
+        }
+        std::shared_ptr<const Sample> g;
+        while (prevGarbage_.try_pop(g)) {
+        }
+        prevA_ = PrevVoice();
+        prevB_ = PrevVoice();
+        for (auto& st : prevStuck_) st.reset();
+        sPreviewActive_.store(false, std::memory_order_relaxed);
+    }
+    seqRev_ = 0;
     recomputeTps();
     publishStatus();
 }
@@ -302,6 +316,7 @@ EngineStatus Engine::snapshotStatus() const {
     s.swing = sSwing_.load(rx);
     s.droppedEvents = sDropped_.load(rx);
     s.droppedCommands = droppedCmds_.load(rx);
+    s.seqRevision = sSeqRev_.load(rx);
     return s;
 }
 
@@ -369,13 +384,127 @@ void Engine::mixClick(float* out, int n) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Canal de preescucha
+// ---------------------------------------------------------------------------
+void Engine::pushPreview(PrevCmd&& c) {
+    std::lock_guard<std::mutex> lk(prevMutex_);
+    std::shared_ptr<const Sample> g;
+    while (prevGarbage_.try_pop(g)) g.reset();  // el destructor corre aqui, en el hilo de control
+    prevQ_.try_push(std::move(c));              // cola llena: se descarta (la preescucha es opcional)
+}
+
+void Engine::previewPlay(std::shared_ptr<const Sample> s) {
+    PrevCmd c;
+    c.stop = !s;
+    c.s = std::move(s);
+    pushPreview(std::move(c));
+}
+
+void Engine::previewStop() {
+    PrevCmd c;
+    c.stop = true;
+    pushPreview(std::move(c));
+}
+
+void Engine::collectPreviewGarbage() {
+    std::lock_guard<std::mutex> lk(prevMutex_);
+    std::shared_ptr<const Sample> g;
+    while (prevGarbage_.try_pop(g)) g.reset();
+}
+
+// Audio: manda el shared_ptr a la cola de basura (o lo deja en un hueco si esta llena; nunca lo destruye aqui
+// salvo que los 8 huecos tambien esten ocupados, lo que exigiria >70 samples sin recoger).
+void Engine::retirePreview(std::shared_ptr<const Sample>&& s) {
+    if (!s) return;
+    if (prevGarbage_.try_push(std::move(s))) return;
+    for (auto& st : prevStuck_)
+        if (!st) {
+            st = std::move(s);
+            return;
+        }
+}
+
+void Engine::drainPreview() {
+    for (auto& st : prevStuck_)
+        if (st && prevGarbage_.try_push(std::move(st))) st.reset();
+    PrevCmd c;
+    while (prevQ_.try_pop(c)) {
+        retirePreview(std::move(prevB_.s));
+        prevB_ = PrevVoice();
+        if (prevA_.s) {  // la actual se apaga con fade
+            prevB_.s = std::move(prevA_.s);
+            prevB_.pos = prevA_.pos;
+            prevB_.step = prevA_.step;
+            prevB_.env = prevA_.env;
+            prevB_.fadingOut = true;
+            prevA_ = PrevVoice();
+        }
+        if (!c.stop && c.s && c.s->frames() > 0) {
+            prevA_.s = std::move(c.s);
+            prevA_.pos = 0.0;
+            prevA_.step = prevA_.s->sampleRate > 0 ? static_cast<double>(prevA_.s->sampleRate) / static_cast<double>(rate_) : 1.0;
+            prevA_.env = 0.0f;
+            prevA_.fadingOut = false;
+            sPreviewStarts_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            retirePreview(std::move(c.s));
+        }
+    }
+}
+
+void Engine::mixPreview(float* out, int n) {
+    if (!prevA_.s && !prevB_.s) return;
+    mixPreviewVoice(prevB_, out, n);
+    mixPreviewVoice(prevA_, out, n);
+}
+
+void Engine::mixPreviewVoice(PrevVoice& v, float* out, int n) {
+    if (!v.s) return;
+    const Sample& s = *v.s;
+    const size_t frames = s.frames();
+    const float* d = s.data.data();
+    const bool st = s.channels >= 2;
+    const size_t ch = st ? 2 : 1;
+    const float inc = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.003 * rate_)));
+    const float dec = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.015 * rate_)));
+    for (int i = 0; i < n; ++i) {
+        const size_t i0 = static_cast<size_t>(v.pos);
+        if (i0 >= frames) {
+            retirePreview(std::move(v.s));
+            v = PrevVoice();
+            return;
+        }
+        const size_t i1 = i0 + 1 < frames ? i0 + 1 : i0;
+        const float f = static_cast<float>(v.pos - static_cast<double>(i0));
+        const float l = d[i0 * ch] + (d[i1 * ch] - d[i0 * ch]) * f;
+        const float r = st ? d[i0 * ch + 1] + (d[i1 * ch + 1] - d[i0 * ch + 1]) * f : l;
+        if (v.fadingOut) {
+            v.env -= dec;
+            if (v.env <= 0.0f) {
+                retirePreview(std::move(v.s));
+                v = PrevVoice();
+                return;
+            }
+        } else if (v.env < 1.0f) {
+            v.env = std::min(1.0f, v.env + inc);
+        }
+        const float g = kPreviewGain * v.env;
+        out[2 * i] = std::max(-1.0f, std::min(1.0f, out[2 * i] + l * g));
+        out[2 * i + 1] = std::max(-1.0f, std::min(1.0f, out[2 * i + 1] + r * g));
+        v.pos += v.step;
+    }
+}
+
 void Engine::snapshotUndo() {
+    ++seqRev_;
     undo_.pushSlot().copyFrom(seq());  // preasignado: solo copia los eventos usados
     redo_.clear();                     // un cambio nuevo invalida el futuro
 }
 
 void Engine::undoNow() {
     if (undo_.count == 0) return;
+    ++seqRev_;
     redo_.pushSlot().copyFrom(seq());
     seq().copyFrom(undo_.top());
     undo_.pop();
@@ -387,6 +516,7 @@ void Engine::undoNow() {
 
 void Engine::redoNow() {
     if (redo_.count == 0) return;
+    ++seqRev_;
     undo_.pushSlot().copyFrom(seq());
     seq().copyFrom(redo_.top());
     redo_.pop();
@@ -853,6 +983,7 @@ void Engine::advance(int n) {
 void Engine::process(float* out, int frames, int64_t hostTimeNs) {
     if (!out || frames <= 0) return;
     sampler_.beginBlock();
+    drainPreview();
 
     // Petición de exportación (ver copySequence) y de importación (loadSequence).
     {
@@ -907,6 +1038,7 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
         float* seg = out + 2 * static_cast<size_t>(curPos_);
         sampler_.renderPart(seg, n);
         mixClick(seg, n);
+        mixPreview(seg, n);
         advance(n);
         curPos_ = next;
         if (curPos_ >= frames) break;
@@ -944,6 +1076,8 @@ void Engine::publishStatus() {
     sFlags_.store(f, rx);
     sGrids_.store(static_cast<uint32_t>(repGrid_) | (static_cast<uint32_t>(quantGrid_) << 8), rx);
     sSwing_.store(swing_, rx);
+    sSeqRev_.store(seqRev_, rx);
+    sPreviewActive_.store(prevA_.s != nullptr, rx);
 }
 
 }  // namespace mk2

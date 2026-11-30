@@ -18,10 +18,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <memory>
+
+#include "fs_media_library.hpp"
 #include "mk2/app/groovebox.hpp"
 #include "mk2/audio_device.hpp"
 #include "mk2/engine/sequence.hpp"
@@ -59,11 +63,15 @@ struct Options {
     bool list = false;
     bool verbose = false;
     bool help = false;
+    std::vector<std::string> libraries;  // --library (repetible)
+    std::string projects = "./projects";
+    bool noRestore = false;
 };
 
 void usage(FILE* f) {
     std::fprintf(f,
         "Uso: mk2play [--kit <carpeta>] [--bpm N] [--exclusive] [--buffer N] [--port <filtro>] [--list] [--verbose]\n"
+        "             [--library <carpeta>]... [--projects <carpeta>] [--no-restore]\n"
         "  --kit <carpeta>  banco A = hasta 16 .wav de la carpeta (orden alfabetico);\n"
         "                   el kit sintetizado pasa al banco B\n"
         "  --bpm N          tempo inicial (30..300, def. 90)\n"
@@ -72,6 +80,9 @@ void usage(FILE* f) {
         "  --port <filtro>  filtro del puerto MIDI (def. \"MPC Studio Public\")\n"
         "  --list           lista los puertos MIDI y sale\n"
         "  --verbose        imprime cada golpe de pad\n"
+        "  --library <c>    carpeta del BROWSE (se puede repetir; cada una es una raiz)\n"
+        "  --projects <c>   carpeta de proyectos y autosave (def. ./projects)\n"
+        "  --no-restore     no restaura la sesion anterior (autosave) al arrancar\n"
         "  --help           esta ayuda\n");
     std::fputs(app::controlsHelp(), f);
     std::fputs("  Ctrl+C sale.\n", f);
@@ -88,6 +99,12 @@ bool parseArgs(int argc, char** argv, Options& o) {
             o.exclusive = true;
         } else if (a == "--verbose") {
             o.verbose = true;
+        } else if (a == "--no-restore") {
+            o.noRestore = true;
+        } else if (a == "--library" && i + 1 < argc) {
+            o.libraries.push_back(argv[++i]);
+        } else if (a == "--projects" && i + 1 < argc) {
+            o.projects = argv[++i];
         } else if (a == "--kit" && i + 1 < argc) {
             o.kitDir = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
@@ -211,6 +228,17 @@ int main(int argc, char** argv) {
     }
     std::printf("Kit        : %s\n", kitDesc.c_str());
 
+    // ---- Biblioteca (BROWSE) y proyectos ----
+    gb.setMediaLibrary(std::make_shared<app::FsMediaLibrary>(opt.libraries, opt.projects));
+    std::printf("Proyectos  : %s (%zu carpeta(s) de biblioteca)\n", opt.projects.c_str(), opt.libraries.size());
+    if (opt.noRestore) {
+        std::printf("Sesion     : no se restaura (--no-restore)\n");
+    } else if (!opt.kitDir.empty()) {
+        std::printf("Sesion     : no se restaura con --kit\n");
+    } else if (gb.restoreAutosave()) {
+        std::printf("Sesion     : restaurada (autosave)\n");
+    }
+
     // ---- MK2 ----
     WinMmTransport transport;
     if (!transport.open(opt.port)) {
@@ -244,6 +272,7 @@ int main(int argc, char** argv) {
 
     std::printf("\nSaliendo...\n");
     gb.silence();
+    gb.flushAutosave();  // con el audio todavia en marcha (necesita leer la secuencia)
     std::this_thread::sleep_for(milliseconds(100));
     audioDev.stop();
     gb.detachController();

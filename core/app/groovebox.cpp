@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <deque>
 #include <functional>
@@ -22,6 +24,7 @@
 #include "mk2/engine/test_kit.hpp"
 #include "mk2/framebuffer.hpp"
 #include "mk2/protocol.hpp"
+#include "project_io.hpp"
 
 namespace mk2::app {
 
@@ -35,6 +38,10 @@ const char* controlsHelp() {
            "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
            "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 16 AJUSTES); el LCD muestra el mapa\n"
            "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
+           "  BROWSE          jog = mueve (SHIFT +-8); pulsar jog = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
+           "                  carga el proyecto); SHIFT + pulsar jog = preescucha on/off; < > = carpeta padre / entra;\n"
+           "                  PLUS / MINUS = cambia de raiz; golpear un pad = carga el archivo en ESE pad;\n"
+           "                  SHIFT + BROWSE = guardar proyecto (jog = OK, cualquier otra tecla cancela)\n"
            "  < >  (NUDGE)    mueven el foco entre los campos de la pagina\n"
            "  Jog             ajusta el campo con foco; SHIFT + jog = fino; pulsar jog = enter;\n"
            "                  SHIFT + pulsar jog = valor por defecto; TAP mantenido + jog = BPM +-1\n"
@@ -289,6 +296,115 @@ struct QItem {
     std::string msg;  // mensaje temporal para el LCD (si no está vacío, el evento se ignora)
 };
 
+// ---- Browser y proyectos: tipos auxiliares ----
+constexpr int kPreviewDebounceMs = 150;
+constexpr int kMaxLoadSeconds = 300;  // limite de carga: 5 minutos de audio
+constexpr std::int64_t kAutosaveNs = 60 * kSec;
+constexpr std::int64_t kConfirmNs = 10 * kSec;
+
+std::string upperAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+}
+std::string lowerAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+std::string stemOf(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    return dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
+}
+bool isWavName(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    const std::string e = lowerAscii(name.substr(dot + 1));
+    return e == "wav" || e == "wave";
+}
+std::string sizeText(std::uint64_t b) {
+    char t[24];
+    if (b >= 1024ull * 1024) std::snprintf(t, sizeof t, "%.1fMB", static_cast<double>(b) / (1024.0 * 1024.0));
+    else std::snprintf(t, sizeof t, "%lluKB", static_cast<unsigned long long>((b + 1023) / 1024));
+    return t;
+}
+
+// Hash FNV-1a de 64 bits para detectar cambios del proyecto (dirty).
+struct Fnv {
+    std::uint64_t h = 1469598103934665603ull;
+    void u(std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (8 * i)) & 0xFF;
+            h *= 1099511628211ull;
+        }
+    }
+    void d(double v) {
+        std::uint64_t b;
+        std::memcpy(&b, &v, 8);
+        u(b);
+    }
+    void s(const std::string& x) {
+        for (unsigned char c : x) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        u(x.size());
+    }
+};
+
+struct ConfirmState {
+    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto
+    std::string id, text;
+    std::int64_t until = 0;
+};
+
+struct BEntry {
+    LibEntry e;
+    bool project = false;  // entrada de la raiz virtual PROYECTOS
+    bool audio = false;    // archivo de audio (no carpeta ni proyecto)
+};
+struct BLevel {
+    std::string dirId, name;
+    int sel = 0;  // seleccion recordada (indice en entries) al entrar en una subcarpeta
+};
+struct BrowseState {
+    std::vector<LibRoot> roots;  // las de la biblioteca; la raiz virtual PROYECTOS es la siguiente
+    int rootIdx = 0;
+    std::vector<BLevel> stack;
+    std::vector<BEntry> entries;
+    std::vector<int> view;  // indices en entries tras el filtro
+    int sel = 0;            // indice en view
+    std::string filter;
+    bool previewOn = true;
+    bool listed = false;
+    std::string error;
+    std::uint32_t gen = 0;      // generacion de la peticion de listado (descarta resultados viejos)
+    std::uint32_t prevGen = 0;  // generacion de la seleccion (descarta preescuchas viejas)
+    bool reqPending = false;    // preescucha pendiente de que pasen 150 ms
+    std::string reqId, reqName;
+    std::int64_t reqDue = 0;
+    std::string infoId;  // datos de la ultima preescucha decodificada (pie del LCD)
+    double infoSecs = 0.0;
+    int infoRate = 0, infoCh = 0;
+};
+
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName };
+struct Job {
+    JobKind kind = JobKind::List;
+    std::string id, name;
+    int slot = 0, vel = 100, restoreSel = 0;
+    bool play = false, projects = false;
+    std::uint32_t gen = 0;
+};
+
+struct BrowseLcd {
+    bool noLib = false, loading = false;
+    std::string folder;
+    std::vector<std::string> lines;
+    int sel = -1;
+    std::string footer;
+};
+
 // Estado de los controles del Engine. Protegido por Impl::ctlMu.
 struct Ctl {
     bool armed = false;
@@ -328,6 +444,7 @@ struct Ctl {
     int copyA = -1;
     int lastTuneMsg = 1000;
     std::array<bool, kSlots> muted{};
+    ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -371,6 +488,8 @@ struct PageSnap {
     int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
     std::array<bool, kSlots> muted{}, noteOn{};
     PadParams selParams;
+    std::string confirm;  // texto de la confirmacion pendiente ("" = ninguna)
+    BrowseLcd bl;
 };
 
 // Parte del estado publicable que solo conoce el hilo de UI.
@@ -391,12 +510,22 @@ struct Groovebox::Impl {
         for (auto& a : padSlot) a = -1;
         resetCtl();
         applyEngineDefaults();
+        resetBaseline();
     }
 
     ~Impl() {
+        stopWorker();      // primero el trabajador: ya no hay mas E/S
+        finalAutosave();   // guarda lo pendiente (sin esperar al audio mas de 100 ms)
         silence();
         detach(false);
         engine.sampler().collectGarbage();
+        engine.collectPreviewGarbage();
+    }
+
+    // "Sin cambios" = el estado actual (al construir y tras prepareAudio).
+    void resetBaseline() {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        savedSig = autoSig = computeSigLocked();
     }
 
     // ---- Utilidades ----
@@ -430,6 +559,7 @@ struct Groovebox::Impl {
         resetCtl();
         applyEngineDefaults();
         engine.sampler().setMasterGainDb(0.0f);
+        resetBaseline();
     }
 
     void render(float* out, int frames) {
@@ -448,6 +578,7 @@ struct Groovebox::Impl {
     void storeSample(int slot, std::shared_ptr<const Sample> smp, const std::string& name, Rgb hue) {
         std::lock_guard<std::mutex> lk(smpMu);
         samples[static_cast<size_t>(slot)] = std::move(smp);
+        srcs[static_cast<size_t>(slot)].clear();
         names[static_cast<size_t>(slot)] = name;
         hues[static_cast<size_t>(slot)] = hue;
     }
@@ -785,9 +916,11 @@ struct Groovebox::Impl {
     // ---- Paginas y campos (ctlMu) ----
     void setModeLocked(Mode m) {
         if (m == ctl.mode) return;
+        if (ctl.mode == Mode::Browse) brLeaveLocked();
         ctl.prevMode = ctl.mode;
         ctl.mode = m;
         ctl.copyA = -1;
+        if (m == Mode::Browse) brEnterPageLocked();
     }
     void setVolDb(int v) {
         ctl.volDb = std::min(std::max(v, -40), 6);
@@ -1383,6 +1516,9 @@ struct Groovebox::Impl {
             toggleMute(slotHere);
             return false;
         }
+        if (ctl.mode == Mode::Browse &&
+            brPadHit(slotHere, fullLevel.load() ? 127 : std::min(std::max(e.value, 1), 127)))
+            return false;  // BROWSE: el golpe carga el archivo seleccionado en ese pad
         const bool lv = ctl.levels16;
         const int slot = lv ? ctl.levelsSlot : slotHere;
         int vel = fullLevel.load() ? 127 : std::min(std::max(e.value, 1), 127);
@@ -1404,6 +1540,7 @@ struct Groovebox::Impl {
 
     // Devuelve true si el evento debe pasar al hilo de UI (ver QItem).
     bool handle(const Event& e, QItem& it) {
+        if (ctl.confirm.kind != 0 && confirmIntercept(e)) return false;
         switch (e.kind) {
             case EventKind::Pad:
                 if (e.pad < 0 || e.pad > 15) return false;
@@ -1442,6 +1579,8 @@ struct Groovebox::Impl {
                     doSetBpm(currentBpm(t) + static_cast<double>(e.delta) * (shift.load() ? 0.1 : 1.0), t);
                 } else if (ctl.tuneHeld) {
                     tuneJog(e.delta, shift.load());
+                } else if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
+                    brJogLocked(e.delta, shift.load());
                 } else {
                     adjustFocus(e.delta, shift.load());
                 }
@@ -1585,16 +1724,32 @@ struct Groovebox::Impl {
                 break;
             case Button::PLUS:
             case Button::MINUS:  // +-1 paso sobre el campo con foco (Loop solo parado: lo comprueba el campo)
-                adjustFocus(b == Button::PLUS ? 1 : -1, sh);
+                if (ctl.mode == Mode::Browse && !ctl.modeHeld) brSetRootLocked(br.rootIdx + (b == Button::PLUS ? 1 : -1));
+                else adjustFocus(b == Button::PLUS ? 1 : -1, sh);
                 break;
-            case Button::NUDGE_LEFT: moveFocus(-1); break;
-            case Button::NUDGE_RIGHT: moveFocus(1); break;
+            case Button::NUDGE_LEFT:
+                if (ctl.mode == Mode::Browse && !ctl.modeHeld) brUpLocked();
+                else moveFocus(-1);
+                break;
+            case Button::NUDGE_RIGHT:
+                if (ctl.mode == Mode::Browse && !ctl.modeHeld) brEnterLocked();
+                else moveFocus(1);
+                break;
             case Button::JOG_PRESS:
-                if (sh) defaultAt(ctl.focus[static_cast<size_t>(ctl.mode)]);
-                else enterFocus();
+                if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
+                    if (sh) brTogglePreviewLocked();
+                    else brPressLocked();
+                } else if (sh) {
+                    defaultAt(ctl.focus[static_cast<size_t>(ctl.mode)]);
+                } else {
+                    enterFocus();
+                }
                 break;
             case Button::MAIN: setModeLocked(Mode::Main); break;
-            case Button::BROWSE: setModeLocked(Mode::Browse); break;
+            case Button::BROWSE:
+                if (sh) askSaveLocked();  // SHIFT + BROWSE: guardar (pide confirmacion con el jog)
+                else setModeLocked(Mode::Browse);
+                break;
             case Button::PROGRAM_SELECT: setModeLocked(Mode::Program); break;
             case Button::PAD_MUTE:
                 setModeLocked(ctl.mode == Mode::PadMute ? (ctl.prevMode == Mode::PadMute ? Mode::Main : ctl.prevMode)
@@ -1808,6 +1963,11 @@ struct Groovebox::Impl {
         ps.muted = ctl.muted;
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
         ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
+        if (ctl.confirm.kind != 0) {
+            if (clock() > ctl.confirm.until) ctl.confirm = ConfirmState();
+            else ps.confirm = ctl.confirm.text;
+        }
+        if (ctl.mode == Mode::Browse) buildBrowseLcd(ps.bl);
     }
 
     Rgb padColor(const PageSnap& ps, int bk, int p, bool has, Rgb hue, bool lvHas, Rgb lvHue) const {
@@ -2048,7 +2208,15 @@ struct Groovebox::Impl {
         m.padName = nameAt(ps.selectedSlot);
         m.vel = rt.lastVel;
         m.levels16 = ps.levels16;
-        m.message = now < rt.msgUntil ? rt.tempMsg : std::string();
+        m.message = !ps.confirm.empty() ? ps.confirm : (now < rt.msgUntil ? rt.tempMsg : std::string());
+        if (m.mode == Mode::Browse) {
+            m.bNoLib = ps.bl.noLib;
+            m.bLoading = ps.bl.loading;
+            m.bFolder = ps.bl.folder;
+            m.bLines = ps.bl.lines;
+            m.bSel = ps.bl.sel;
+            m.bFooter = ps.bl.footer;
+        }
         if (m.mode == Mode::Program) {
             m.titleLeft = "PAD " + m.slotLabel;
             m.titleRight = m.padName;
@@ -2181,9 +2349,810 @@ struct Groovebox::Impl {
                 for (int k = 0; k < 16; ++k) s.levels16Labels.push_back(noteNameLocked(k));
             s.lcdPalette = ctl.palette;
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
+            fillBrowseStatusLocked(s.browse);
+            s.project.name = curProject;
+            s.project.dirty = dirtyLocked();
         }
         return s;
     }
+
+    // =========================================================================
+    // Biblioteca, browser y proyectos
+    // =========================================================================
+    // ---- Trabajador: toda la E/S y la decodificacion ocurren aqui ----
+    void startWorker() {
+        if (workerRun.exchange(true)) return;
+        worker = std::thread([this] { workerLoop(); });
+    }
+    void stopWorker() {
+        const bool was = workerRun.exchange(false);
+        jobCv.notify_all();
+        if (was && worker.joinable()) worker.join();
+    }
+    void post(Job&& j) {  // cualquier hilo, con o sin ctlMu (jobMu es hoja)
+        std::lock_guard<std::mutex> lk(jobMu);
+        if (j.kind == JobKind::List)  // un listado nuevo sustituye a los pendientes
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const Job& x) { return x.kind == JobKind::List; }),
+                       jobs.end());
+        jobs.push_back(std::move(j));
+        jobCv.notify_all();
+    }
+    void setBusy(bool b) {
+        std::lock_guard<std::mutex> lk(jobMu);
+        workerBusy = b;
+        jobCv.notify_all();
+    }
+    bool isBusy() const {
+        std::lock_guard<std::mutex> lk(jobMu);
+        return !jobs.empty() || workerBusy;
+    }
+    bool waitIdle(int timeoutMs) {
+        std::unique_lock<std::mutex> lk(jobMu);
+        return jobCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this] { return jobs.empty() && !workerBusy; });
+    }
+
+    void workerLoop() {
+        std::int64_t lastAuto = clock();
+        while (workerRun.load()) {
+            Job job;
+            bool have = false;
+            {
+                std::unique_lock<std::mutex> lk(jobMu);
+                jobCv.wait_for(lk, std::chrono::milliseconds(20), [this] { return !jobs.empty() || !workerRun.load(); });
+                if (!workerRun.load()) break;
+                if (!jobs.empty()) {
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                    workerBusy = true;
+                    have = true;
+                }
+            }
+            if (have) {
+                runJob(job);
+                setBusy(false);
+                continue;
+            }
+            previewTick();
+            const std::int64_t now = clock();
+            if (now - lastAuto >= kAutosaveNs) {
+                lastAuto = now;
+                autosaveTick();
+            }
+        }
+    }
+
+    void runJob(const Job& j) {
+        switch (j.kind) {
+            case JobKind::List: jobList(j); break;
+            case JobKind::LoadSlot: jobLoadSlot(j); break;
+            case JobKind::Save: doSave(j.id, false, 1500, false); break;
+            case JobKind::LoadProject: lastLoadOk = doLoadProject(j.id); break;
+            case JobKind::AutoName: refreshAutoName(); break;
+            case JobKind::Autosave: {
+                bool need;
+                {
+                    std::lock_guard<std::mutex> lk(ctlMu);
+                    need = lib && !projDir.empty() && computeSigLocked() != autoSig;
+                }
+                if (need) doSave(kAutosaveId, true, 300, true);
+                break;
+            }
+        }
+    }
+
+    void failLocked(const std::string& m) {  // ctlMu tomado
+        br.error = m;
+        say("ERROR: " + upperAscii(m));
+    }
+    void fail(const std::string& m) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        failLocked(m);
+    }
+
+    // Lee y decodifica un archivo de la biblioteca (WAV directo; el resto por decodeToWav) y aplica el limite.
+    static bool decodeLibFile(MediaLibrary& l, const std::string& id, const std::string& name,
+                              std::shared_ptr<const Sample>& out, std::string& err) {
+        std::vector<std::uint8_t> bytes;
+        if (isWavName(name)) {
+            if (!l.read(id, bytes, err)) return false;
+        } else if (!l.decodeToWav(id, bytes, err)) {
+            if (err.empty()) err = "FORMATO NO SOPORTADO";
+            return false;
+        }
+        auto s = loadWavFromMemory(bytes.data(), bytes.size(), stemOf(name), err);
+        if (!s) return false;
+        bytes.clear();
+        bytes.shrink_to_fit();
+        if (s->sampleRate > 0 && s->frames() > static_cast<size_t>(s->sampleRate) * kMaxLoadSeconds) {
+            err = "MAS DE 5 MIN";
+            return false;
+        }
+        out = std::move(s);
+        return true;
+    }
+
+    void postAutoName() {  // recalcula el siguiente "PROJ_nnn" en el trabajador (cuenta como trabajo)
+        Job j;
+        j.kind = JobKind::AutoName;
+        post(std::move(j));
+    }
+    void refreshAutoName() {
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            dir = projDir;
+        }
+        const std::string n = dir.empty() ? std::string() : nextAutoProjectName(dir);
+        std::lock_guard<std::mutex> lk(ctlMu);
+        autoName = n;
+    }
+
+    // ---- Listado ----
+    void jobList(const Job& j) {
+        std::shared_ptr<MediaLibrary> l;
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (j.gen != br.gen) return;
+            l = lib;
+            dir = projDir;
+        }
+        std::vector<BEntry> out;
+        std::string err;
+        if (j.projects) {
+            for (const ProjectListing& p : listProjectDirs(dir)) {
+                BEntry b;
+                b.e.id = p.id;
+                b.e.name = p.name;
+                b.project = true;
+                out.push_back(std::move(b));
+            }
+        } else if (l) {
+            std::vector<LibEntry> le;
+            if (l->list(j.id, le, err)) {
+                for (LibEntry& x : le) {
+                    BEntry b;
+                    b.audio = !x.isDir;
+                    b.e = std::move(x);
+                    out.push_back(std::move(b));
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(ctlMu);
+        if (j.gen != br.gen) return;
+        br.entries = std::move(out);
+        br.listed = true;
+        rebuildViewLocked(std::string());
+        br.sel = br.view.empty() ? 0 : std::min(std::max(j.restoreSel, 0), static_cast<int>(br.view.size()) - 1);
+        if (!err.empty()) failLocked(err);
+        else br.error.clear();
+        selectionChangedLocked();
+    }
+
+    // ---- Carga en un pad ----
+    void jobLoadSlot(const Job& j) {
+        std::shared_ptr<MediaLibrary> l;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            l = lib;
+        }
+        if (!l) {
+            fail("SIN BIBLIOTECA");
+            return;
+        }
+        std::shared_ptr<const Sample> smp;
+        std::string err;
+        if (!decodeLibFile(*l, j.id, j.name, smp, err)) {
+            fail(err);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!engine.sampler().setSample(j.slot, smp)) {
+                failLocked("COLA LLENA");
+                return;
+            }
+            PadParams& p = padParams[static_cast<size_t>(j.slot)];  // los PadParams se conservan, salvo start/end
+            p.sampleStart = 0;
+            p.sampleEnd = 0;
+            engine.sampler().setPadParams(j.slot, p);
+            storeSample(j.slot, smp, stemOf(j.name), hueColor(j.slot % kPadsPerBank, 16));
+            setSrc(j.slot, j.id);
+            ctl.selectedSlot = j.slot;
+            br.error.clear();
+            say("LOADED " + slotLabel(j.slot));
+            if (j.play) engine.sampler().noteOn(j.slot, static_cast<std::uint8_t>(j.vel));  // sin grabar
+        }
+        engine.sampler().collectGarbage();
+    }
+
+    // ---- Preescucha: a los 150 ms parado en un archivo de audio ----
+    void previewTick() {
+        std::shared_ptr<MediaLibrary> l;
+        std::string id, name;
+        std::uint32_t gen;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!br.reqPending || !lib || clock() < br.reqDue) return;
+            br.reqPending = false;
+            l = lib;
+            id = br.reqId;
+            name = br.reqName;
+            gen = br.prevGen;
+            setBusy(true);  // jobMu es hoja: se puede tomar con ctlMu
+        }
+        std::shared_ptr<const Sample> smp;
+        std::string err;
+        const bool ok = decodeLibFile(*l, id, name, smp, err);
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (ok && gen == br.prevGen && br.previewOn && ctl.mode == Mode::Browse) {
+                br.infoId = id;
+                br.infoSecs = smp->sampleRate > 0 ? static_cast<double>(smp->frames()) / smp->sampleRate : 0.0;
+                br.infoRate = smp->sampleRate;
+                br.infoCh = smp->channels;
+                engine.previewPlay(smp);
+            }
+        }
+        engine.collectPreviewGarbage();
+        setBusy(false);
+    }
+
+    // ---- Estado del browser (ctlMu tomado en todo lo que sigue) ----
+    int rootCountLocked() const { return static_cast<int>(br.roots.size()) + (projDir.empty() ? 0 : 1); }
+    bool atProjectsLocked() const {
+        return !projDir.empty() && br.rootIdx == static_cast<int>(br.roots.size()) && br.stack.size() <= 1;
+    }
+    const BEntry* selectedEntry() const {
+        if (br.sel < 0 || br.sel >= static_cast<int>(br.view.size())) return nullptr;
+        return &br.entries[static_cast<size_t>(br.view[static_cast<size_t>(br.sel)])];
+    }
+    void rebuildViewLocked(const std::string& keepId) {
+        const std::string needle = lowerAscii(br.filter);
+        br.view.clear();
+        int keep = -1;
+        for (size_t i = 0; i < br.entries.size(); ++i) {
+            if (!needle.empty() && lowerAscii(br.entries[i].e.name).find(needle) == std::string::npos) continue;
+            if (!keepId.empty() && br.entries[i].e.id == keepId) keep = static_cast<int>(br.view.size());
+            br.view.push_back(static_cast<int>(i));
+        }
+        const int n = static_cast<int>(br.view.size());
+        br.sel = keep >= 0 ? keep : std::min(std::max(br.sel, 0), std::max(0, n - 1));
+    }
+    void stopPreviewLocked() {
+        ++br.prevGen;
+        br.reqPending = false;
+        engine.previewStop();
+    }
+    // La seleccion cambio (o llego un listado): corta la preescucha y, si toca, programa la siguiente.
+    void selectionChangedLocked() {
+        stopPreviewLocked();
+        const BEntry* e = selectedEntry();
+        if (e && e->audio && br.previewOn && lib && ctl.mode == Mode::Browse) {
+            br.reqPending = true;
+            br.reqId = e->e.id;
+            br.reqName = e->e.name;
+            br.reqDue = clock() + static_cast<std::int64_t>(kPreviewDebounceMs) * kMs;
+        }
+    }
+    void requestListLocked(int restoreSel) {
+        ++br.gen;
+        br.entries.clear();
+        br.view.clear();
+        br.sel = 0;
+        br.listed = false;
+        br.error.clear();
+        stopPreviewLocked();
+        Job j;
+        j.kind = JobKind::List;
+        j.id = br.stack.empty() ? std::string() : br.stack.back().dirId;
+        j.gen = br.gen;
+        j.restoreSel = restoreSel;
+        j.projects = atProjectsLocked();
+        post(std::move(j));
+    }
+    void brSetRootLocked(int idx) {
+        const int n = rootCountLocked();
+        if (!lib || n == 0) return;
+        idx = ((idx % n) + n) % n;
+        br.rootIdx = idx;
+        br.filter.clear();
+        br.stack.clear();
+        BLevel l;
+        if (idx < static_cast<int>(br.roots.size())) {
+            l.dirId = br.roots[static_cast<size_t>(idx)].id;
+            l.name = br.roots[static_cast<size_t>(idx)].name;
+        } else {
+            l.name = "PROYECTOS";
+        }
+        br.stack.push_back(l);
+        requestListLocked(0);
+    }
+    void brMoveLocked(int delta) {
+        if (br.view.empty()) return;
+        const int ns = std::min(std::max(br.sel + delta, 0), static_cast<int>(br.view.size()) - 1);
+        if (ns == br.sel) return;
+        br.sel = ns;
+        selectionChangedLocked();
+    }
+    bool brEnterLocked() {  // entra en la carpeta seleccionada
+        const BEntry* e = selectedEntry();
+        if (!e || !e->e.isDir) return false;
+        BLevel l;
+        l.dirId = e->e.id;
+        l.name = e->e.name;
+        br.stack.back().sel = br.view[static_cast<size_t>(br.sel)];
+        br.filter.clear();
+        br.stack.push_back(std::move(l));
+        requestListLocked(0);
+        return true;
+    }
+    void brUpLocked() {
+        if (br.stack.size() <= 1) return;
+        br.stack.pop_back();
+        br.filter.clear();
+        requestListLocked(br.stack.back().sel);
+    }
+    void brLoadEntryLocked(const BEntry& e, int slot, bool play, int vel) {
+        Job j;
+        j.kind = JobKind::LoadSlot;
+        j.id = e.e.id;
+        j.name = e.e.name;
+        j.slot = slot;
+        j.play = play;
+        j.vel = vel;
+        post(std::move(j));
+    }
+    void brLoadProjectLocked(const std::string& id) {
+        Job j;
+        j.kind = JobKind::LoadProject;
+        j.id = id;
+        post(std::move(j));
+    }
+    // Jog (MK2). SHIFT = +-8.
+    void brJogLocked(int delta, bool sh) { brMoveLocked(delta * (sh ? 8 : 1)); }
+    // Pulsar el jog (MK2): carpeta = entra; audio = carga en el pad seleccionado; proyecto = pide confirmacion.
+    void brPressLocked() {
+        if (!lib) {
+            say("SIN BIBLIOTECA");
+            return;
+        }
+        const BEntry* e = selectedEntry();
+        if (!e) return;
+        if (e->e.isDir) {
+            brEnterLocked();
+        } else if (e->project) {
+            ctl.confirm.kind = 2;
+            ctl.confirm.id = e->e.id;
+            ctl.confirm.text = "LOAD? JOG=OK";
+            ctl.confirm.until = clock() + kConfirmNs;
+        } else if (e->audio) {
+            brLoadEntryLocked(*e, ctl.selectedSlot, false, 0);
+        }
+    }
+    // Golpe de pad en BROWSE: carga el archivo seleccionado en ESE pad y lo hace sonar al terminar.
+    bool brPadHit(int slot, int vel) {
+        const BEntry* e = selectedEntry();
+        if (!lib || !e || !e->audio) return false;
+        ctl.selectedSlot = slot;
+        brLoadEntryLocked(*e, slot, true, vel);
+        return true;
+    }
+    void brTogglePreviewLocked() {
+        br.previewOn = !br.previewOn;
+        say(br.previewOn ? "PREVIEW ON" : "PREVIEW OFF");
+        selectionChangedLocked();
+    }
+    void brLeaveLocked() { stopPreviewLocked(); }
+    void brEnterPageLocked() {
+        if (!lib) return;
+        if (br.stack.empty()) brSetRootLocked(br.rootIdx);
+        else selectionChangedLocked();
+    }
+
+    // ---- Confirmaciones del MK2 ----
+    void cancelConfirmLocked() {
+        if (ctl.confirm.kind == 0) return;
+        ctl.confirm = ConfirmState();
+        say("CANCELLED");
+    }
+    void askSaveLocked() {
+        if (!lib || projDir.empty()) {
+            say("SIN BIBLIOTECA");
+            return;
+        }
+        const std::string name = !curProject.empty() ? curProject : (autoName.empty() ? std::string("PROJ_001") : autoName);
+        ctl.confirm.kind = 1;
+        ctl.confirm.id = name;
+        ctl.confirm.text = "SAVE " + name + "? JOG=OK";
+        ctl.confirm.until = clock() + kConfirmNs;
+    }
+    void runConfirmLocked() {
+        const ConfirmState c = ctl.confirm;
+        ctl.confirm = ConfirmState();
+        Job j;
+        j.id = c.id;
+        j.kind = c.kind == 1 ? JobKind::Save : JobKind::LoadProject;
+        post(std::move(j));
+    }
+    // true = el evento se consume (es el "OK" del jog).
+    bool confirmIntercept(const Event& e) {
+        if (clock() > ctl.confirm.until) {
+            ctl.confirm = ConfirmState();
+            return false;
+        }
+        switch (e.kind) {
+            case EventKind::Button:
+                if (e.button == Button::SHIFT || e.button == Button::TOUCH_STRIP_TOUCH || !e.pressed) return false;
+                if (e.button == Button::JOG_PRESS && !shift.load()) {
+                    runConfirmLocked();
+                    return true;
+                }
+                cancelConfirmLocked();
+                return false;
+            case EventKind::Jog:
+                if (e.delta != 0) cancelConfirmLocked();
+                return false;
+            case EventKind::Pad:
+                if (e.pressed) cancelConfirmLocked();
+                return false;
+            default: return false;
+        }
+    }
+
+    // ---- Proyectos ----
+    std::uint64_t computeSigLocked() {
+        Fnv f;
+        const EngineStatus est = engine.snapshotStatus();
+        f.d(ctl.bpm);
+        f.d(ctl.swing);
+        f.u(ctl.quantOn ? 1 + static_cast<std::uint64_t>(ctl.qGrid) : 0);
+        f.u(static_cast<std::uint64_t>(ctl.bars));
+        f.u(static_cast<std::uint64_t>(clickIdx(ctl.click)));
+        f.u(static_cast<std::uint64_t>(ctl.scale + 100 * ctl.root + 10000 * (ctl.oct + 2) + 100000 * static_cast<int>(ctl.lv16)));
+        f.u(static_cast<std::uint64_t>(ctl.volDb + 100));
+        for (size_t i = 0; i < ctl.muted.size(); ++i) f.u(ctl.muted[i] ? i + 1 : 0);
+        f.u(est.seqRevision);
+        f.u(est.eventCount);
+        std::lock_guard<std::mutex> lk(smpMu);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            f.u(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(samples[i].get())));
+            f.s(names[i]);
+            const PadParams& p = padParams[i];
+            f.d(p.gainDb);
+            f.d(p.pan);
+            f.d(p.tuneSemis);
+            f.u(static_cast<std::uint64_t>(p.mode));
+            f.u(p.poly ? 1 : 0);
+            f.u(static_cast<std::uint64_t>(p.chokeGroup));
+            f.d(p.attackMs);
+            f.d(p.decayMs);
+            f.d(p.sustain);
+            f.d(p.releaseMs);
+            f.d(p.velSens);
+            f.u(p.sampleStart);
+            f.u(p.sampleEnd);
+            f.u(static_cast<std::uint64_t>(p.filterType));
+            f.d(p.cutoffHz);
+            f.d(p.reso);
+            f.d(p.filterEnvAmt);
+            f.d(p.filterEnvDecayMs);
+        }
+        return f.h;
+    }
+    bool dirtyLocked() { return computeSigLocked() != savedSig; }
+
+    void captureLocked(ProjectData& d, std::uint64_t& sig) {
+        d.version = kProjectVersion;
+        d.name = curProject;
+        d.bpm = currentBpm(clock());
+        d.swing = static_cast<float>(ctl.swing);
+        d.quantOn = ctl.quantOn;
+        d.quantGrid = static_cast<int>(ctl.qGrid);
+        d.loopBars = ctl.bars;
+        d.clickMode = clickIdx(ctl.click);
+        d.scale = ctl.scale;
+        d.root = ctl.root;
+        d.oct = ctl.oct;
+        d.levels16Type = static_cast<int>(ctl.lv16);
+        d.volumeDb = ctl.volDb;
+        {
+            std::lock_guard<std::mutex> lk(smpMu);
+            for (int i = 0; i < kSlots; ++i) {
+                const auto k = static_cast<size_t>(i);
+                if (!samples[k]) continue;
+                ProjectSlot ps;
+                ps.slot = i;
+                ps.name = names[k];
+                ps.source = srcs[k];
+                ps.params = padParams[k];
+                ps.sample = samples[k];
+                d.slots.push_back(std::move(ps));
+            }
+        }
+        for (int i = 0; i < kSlots; ++i)
+            if (ctl.muted[static_cast<size_t>(i)]) d.mutes.push_back(i);
+        sig = computeSigLocked();
+    }
+
+    // Guarda en projectsDir/<id>. autosave = true no cambia el nombre actual ni "dirty".
+    bool doSave(const std::string& id, bool autosave, int seqTimeoutMs, bool allowStale) {
+        ProjectData d;
+        std::uint64_t sig = 0;
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!lib || projDir.empty()) {
+                if (!autosave) failLocked("SIN BIBLIOTECA");
+                return false;
+            }
+            dir = projDir;
+            captureLocked(d, sig);
+            d.name = autosave ? curProject : id;
+        }
+        std::vector<SeqEvent> ev;
+        if (engine.copySequence(ev, seqTimeoutMs)) {
+            seqCache = ev;
+            seqCacheValid = true;
+        } else if (allowStale && (seqCacheValid || engine.snapshotStatus().eventCount == 0)) {
+            ev = seqCacheValid ? seqCache : std::vector<SeqEvent>();
+        } else {
+            if (!autosave) fail("NO SE PUDO LEER LA SECUENCIA");
+            return false;
+        }
+        d.events = std::move(ev);
+        std::string err;
+        if (!saveProjectDir(dir, id, d, err)) {
+            if (!autosave) fail(err);
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(ctlMu);
+        if (autosave) {
+            autoSig = sig;
+        } else {
+            curProject = id;
+            savedSig = autoSig = sig;
+            br.error.clear();
+            say("SAVED");
+        }
+        postAutoName();
+        return true;
+    }
+
+    void autosaveTick() {
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!lib || projDir.empty() || isRunning() || computeSigLocked() == autoSig) return;
+        }
+        doSave(kAutosaveId, true, 300, false);
+    }
+
+    void applyProjectLocked(const ProjectData& d) {
+        engine.stop();  // el transporte para antes de aplicar (las ordenes siguientes van detras en la cola)
+        ctl.userStopped = true;
+        doSetBpm(d.bpm, clock(), false);
+        setSwingValue(static_cast<double>(d.swing));
+        ctl.quantOn = d.quantOn;
+        ctl.qGrid = static_cast<Grid>(d.quantGrid);
+        engine.setQuantize(ctl.quantOn, ctl.qGrid);
+        ctl.bars = d.loopBars;
+        engine.setLengthBars(d.loopBars);
+        setClickIdx(d.clickMode);
+        ctl.scale = d.scale;
+        ctl.root = d.root;
+        ctl.oct = d.oct;
+        ctl.lv16 = static_cast<Levels16Type>(d.levels16Type);
+        setVolDb(d.volumeDb);
+        std::array<const ProjectSlot*, kSlots> by{};
+        for (const ProjectSlot& s : d.slots) by[static_cast<size_t>(s.slot)] = &s;
+        Sampler& sm = engine.sampler();
+        for (int i = 0; i < kSlots; ++i) {
+            const auto k = static_cast<size_t>(i);
+            if (by[k]) {
+                sm.setSample(i, by[k]->sample);
+                storeSample(i, by[k]->sample, by[k]->name, hueColor(i % kPadsPerBank, 16));
+                setSrc(i, by[k]->source);
+                padParams[k] = by[k]->params;
+                sm.setPadParams(i, padParams[k]);
+            } else {
+                if (sampleAt(i)) {
+                    sm.setSample(i, nullptr);
+                    storeSample(i, nullptr, std::string(), Rgb{});
+                }
+                padParams[k] = PadParams();
+                sm.setPadParams(i, padParams[k]);
+            }
+        }
+        std::array<bool, kSlots> mu{};
+        for (int m : d.mutes) mu[static_cast<size_t>(m)] = true;
+        for (int i = 0; i < kSlots; ++i) {
+            const auto k = static_cast<size_t>(i);
+            if (ctl.muted[k] != mu[k]) engine.setSlotMute(i, mu[k]);
+            ctl.muted[k] = mu[k];
+        }
+        ctl.confirm = ConfirmState();
+    }
+
+    bool doLoadProject(const std::string& id) {
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!lib || projDir.empty()) {
+                failLocked("SIN BIBLIOTECA");
+                return false;
+            }
+            dir = projDir;
+        }
+        ProjectData d;
+        std::string err;
+        if (!loadProjectDir(dir, id, d, err)) {  // valida TODO antes de tocar nada
+            fail(err);
+            return false;
+        }
+        const std::uint32_t revBefore = engine.snapshotStatus().seqRevision;
+        {
+            SeqEvent dummy;
+            const SeqEvent* src = d.events.empty() ? &dummy : d.events.data();
+            bool ok = false;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (!(ok = engine.loadSequence(src, d.events.size())) && std::chrono::steady_clock::now() < limit)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (!ok) {
+                fail("NO SE PUDO CARGAR LA SECUENCIA");
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);  // atomico respecto al MK2 y a la UI
+            applyProjectLocked(d);
+        }
+        engine.sampler().collectGarbage();
+        // Esperar a que el audio publique la secuencia nueva para fijar la referencia de "dirty".
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (engine.snapshotStatus().seqRevision == revBefore && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const bool isAuto = id == kAutosaveId;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        curProject = isAuto ? d.name : id;
+        const std::uint64_t sig = computeSigLocked();
+        autoSig = sig;
+        savedSig = isAuto ? ~sig : sig;  // la sesion restaurada sigue "sin guardar"
+        br.error.clear();
+        say(isAuto ? "SESION RESTAURADA" : "LOADED " + id);
+        postAutoName();
+        return true;
+    }
+
+    void flushAutosaveHost() {
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!workerRun.load() || !lib || projDir.empty()) return;
+        }
+        Job j;
+        j.kind = JobKind::Autosave;
+        post(std::move(j));
+        waitIdle(5000);
+    }
+
+    void finalAutosave() {  // tras parar el trabajador
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (!lib || projDir.empty() || computeSigLocked() == autoSig) return;
+        }
+        doSave(kAutosaveId, true, 100, true);
+    }
+
+    // ---- Lectura del estado (status y LCD), ctlMu tomado ----
+    void fillBrowseStatusLocked(BrowseStatus& b) {
+        b.available = lib != nullptr;
+        b.preview = br.previewOn;
+        b.filter = br.filter;
+        b.error = br.error;
+        if (!lib) return;
+        for (const LibRoot& r : br.roots) b.roots.push_back(r.name);
+        if (!projDir.empty()) b.roots.push_back("PROYECTOS");
+        b.root = br.rootIdx;
+        b.rootName = br.rootIdx >= 0 && br.rootIdx < static_cast<int>(b.roots.size()) ? b.roots[static_cast<size_t>(br.rootIdx)] : std::string();
+        for (const BLevel& l : br.stack) b.path.push_back(l.name);
+        const int n = static_cast<int>(br.view.size());
+        b.total = n;
+        b.sel = br.sel;
+        b.offset = std::min(std::max(br.sel - kBrowseWindow / 2, 0), std::max(0, n - kBrowseWindow));
+        const int end = std::min(n, b.offset + kBrowseWindow);
+        for (int i = b.offset; i < end; ++i) {
+            const BEntry& e = br.entries[static_cast<size_t>(br.view[static_cast<size_t>(i)])];
+            BrowseEntryView v;
+            v.name = e.e.name;
+            v.isDir = e.e.isDir;
+            v.isProject = e.project;
+            v.size = e.e.size;
+            b.entries.push_back(std::move(v));
+        }
+        b.busy = isBusy();
+    }
+
+    void buildBrowseLcd(BrowseLcd& bl) {
+        bl.noLib = !lib;
+        if (!lib) return;
+        bl.loading = isBusy();
+        bl.folder = br.stack.empty() ? std::string() : br.stack.back().name;
+        const int n = static_cast<int>(br.view.size());
+        const int top = std::min(std::max(br.sel - 2, 0), std::max(0, n - 5));
+        for (int i = 0; i < 5 && top + i < n; ++i) {
+            const BEntry& e = br.entries[static_cast<size_t>(br.view[static_cast<size_t>(top + i)])];
+            bl.lines.push_back((e.e.isDir ? "[D] " : "") + e.e.name);
+            if (top + i == br.sel) bl.sel = i;
+        }
+        if (n == 0 && br.listed) bl.lines.push_back("(VACIO)");
+        const BEntry* e = selectedEntry();
+        if (!e) return;
+        if (e->e.isDir) {
+            bl.footer = "DIR";
+        } else if (e->project) {
+            bl.footer = "PROJ";
+        } else {
+            char t[40];
+            if (br.infoId == e->e.id)
+                std::snprintf(t, sizeof t, "%.2fs %dk %s", br.infoSecs, br.infoRate / 1000, br.infoCh >= 2 ? "ST" : "MO");
+            else
+                std::snprintf(t, sizeof t, "%s", sizeText(e->e.size).c_str());
+            bl.footer = std::string(t) + " >" + slotLabel(ctl.selectedSlot);
+        }
+    }
+
+    void setSrc(int slot, const std::string& src) {
+        std::lock_guard<std::mutex> lk(smpMu);
+        srcs[static_cast<size_t>(slot)] = src;
+    }
+
+    // ---- API publica (ctlMu) ----
+    void setMediaLibrary(std::shared_ptr<MediaLibrary> l) {
+        std::vector<LibRoot> roots;
+        std::string pd;
+        if (l) {
+            roots = l->roots();
+            pd = l->projectsDir();
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            const std::uint32_t g = br.gen, pg = br.prevGen;
+            br = BrowseState();
+            br.gen = g + 1;
+            br.prevGen = pg + 1;
+            lib = l;
+            projDir = pd;
+            br.roots = std::move(roots);
+            engine.previewStop();
+            if (l) {
+                brSetRootLocked(0);
+                postAutoName();
+            }
+        }
+        if (l) startWorker();
+    }
+    std::vector<std::string> browseRoots() {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        std::vector<std::string> v;
+        for (const LibRoot& r : br.roots) v.push_back(r.name);
+        if (lib && !projDir.empty()) v.push_back("PROYECTOS");
+        return v;
+    }
+
+    // ---- Datos del browser y proyectos ----
+    std::shared_ptr<MediaLibrary> lib;  // ctlMu
+    std::string projDir, curProject, autoName;
+    BrowseState br;
+    std::uint64_t savedSig = 0, autoSig = 0;
+    std::vector<SeqEvent> seqCache;  // ultima secuencia leida (solo trabajador y destructor)
+    bool seqCacheValid = false;
+    std::atomic<bool> lastLoadOk{false};
+    std::array<std::string, kSlots> srcs;  // ruta de origen de cada slot (smpMu)
+    mutable std::mutex jobMu;
+    std::condition_variable jobCv;
+    std::deque<Job> jobs;
+    bool workerBusy = false;  // jobMu
+    std::atomic<bool> workerRun{false};
+    std::thread worker;
 
     // ---- Datos ----
     GrooveboxOptions opt;
@@ -2254,7 +3223,10 @@ bool Groovebox::loadKitFolder(const std::string& dir, int bank, std::vector<std:
 }
 
 bool Groovebox::attachController(MidiTransport& t, bool startUiThread) { return p_->attach(t, startUiThread); }
-void Groovebox::detachController(bool deviceGone) { p_->detach(deviceGone); }
+void Groovebox::detachController(bool deviceGone) {
+    p_->flushAutosaveHost();
+    p_->detach(deviceGone);
+}
 void Groovebox::pumpUi() { p_->pump(); }
 void Groovebox::silence() { p_->silence(); }
 
@@ -2443,6 +3415,130 @@ bool Groovebox::slotPeaks(int slot, int buckets, std::vector<float>& out) const 
 std::uint32_t Groovebox::triggerCount(int slot) const { return p_->engine.triggerCount(slot); }
 
 void Groovebox::setBank(int bank) { p_->bank = std::min(std::max(bank, 0), kBanks - 1); }
+
+void Groovebox::setMediaLibrary(std::shared_ptr<MediaLibrary> lib) { p_->setMediaLibrary(std::move(lib)); }
+std::vector<std::string> Groovebox::browseRoots() const { return p_->browseRoots(); }
+bool Groovebox::browseSetRoot(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (!p_->lib || index < 0 || index >= p_->rootCountLocked()) return false;
+    p_->brSetRootLocked(index);
+    return true;
+}
+bool Groovebox::browseOpen(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    Impl& i = *p_;
+    if (!i.lib || index < 0 || index >= static_cast<int>(i.br.view.size())) return false;
+    i.br.sel = index;
+    const BEntry* e = i.selectedEntry();
+    if (e->e.isDir) return i.brEnterLocked();
+    if (e->project) {
+        i.brLoadProjectLocked(e->e.id);
+        return true;
+    }
+    i.brLoadEntryLocked(*e, i.ctl.selectedSlot, false, 0);
+    return true;
+}
+void Groovebox::browseUp() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->brUpLocked();
+}
+bool Groovebox::browseSelect(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (!p_->lib || index < 0 || index >= static_cast<int>(p_->br.view.size())) return false;
+    p_->br.sel = index;
+    p_->selectionChangedLocked();
+    return true;
+}
+bool Groovebox::browseLoadToSlot(int index, int slot) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    Impl& i = *p_;
+    if (!i.lib || slot < 0 || slot >= kSlots || index < 0 || index >= static_cast<int>(i.br.view.size())) return false;
+    const BEntry& e = i.br.entries[static_cast<size_t>(i.br.view[static_cast<size_t>(index)])];
+    if (!e.audio) return false;
+    i.brLoadEntryLocked(e, slot, false, 0);
+    return true;
+}
+void Groovebox::browseSetFilter(const std::string& text) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    Impl& i = *p_;
+    if (!i.lib) return;
+    const BEntry* e = i.selectedEntry();
+    const std::string keep = e ? e->e.id : std::string();
+    i.br.filter = text.size() > 200 ? text.substr(0, 200) : text;
+    i.rebuildViewLocked(keep);
+    i.selectionChangedLocked();
+}
+void Groovebox::browsePreviewEnabled(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->br.previewOn = on;
+    p_->selectionChangedLocked();
+}
+std::string Groovebox::saveProject(const std::string& name) {
+    Impl& i = *p_;
+    std::string n = sanitizeProjectName(name);
+    {
+        std::lock_guard<std::mutex> lk(i.ctlMu);
+        if (!i.lib || i.projDir.empty()) return std::string();
+        if (n.empty()) n = !i.curProject.empty() ? i.curProject : (i.autoName.empty() ? std::string("PROJ_001") : i.autoName);
+    }
+    Job j;
+    j.kind = JobKind::Save;
+    j.id = n;
+    i.post(std::move(j));
+    return n;
+}
+bool Groovebox::loadProject(const std::string& id) {
+    Impl& i = *p_;
+    {
+        std::lock_guard<std::mutex> lk(i.ctlMu);
+        if (!i.lib || i.projDir.empty()) return false;
+    }
+    Job j;
+    j.kind = JobKind::LoadProject;
+    j.id = id;
+    i.post(std::move(j));
+    return true;
+}
+std::vector<ProjectInfo> Groovebox::listProjects() const {
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lk(p_->ctlMu);
+        dir = p_->projDir;
+    }
+    std::vector<ProjectInfo> out;
+    for (const ProjectListing& l : listProjectDirs(dir)) out.push_back({l.id, l.name, l.autosave});
+    return out;
+}
+std::string Groovebox::currentProjectName() const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    return p_->curProject;
+}
+std::string Groovebox::browseFooter() const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    BrowseLcd bl;
+    p_->buildBrowseLcd(bl);
+    return bl.footer;
+}
+bool Groovebox::isBusy() const { return p_->isBusy(); }
+bool Groovebox::waitIdle(int timeoutMs) { return p_->waitIdle(timeoutMs); }
+void Groovebox::flushAutosave() { p_->flushAutosaveHost(); }
+bool Groovebox::restoreAutosave() {
+    Impl& i = *p_;
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lk(i.ctlMu);
+        if (!i.lib || i.projDir.empty()) return false;
+        dir = i.projDir;
+    }
+    if (!projectExists(dir, kAutosaveId)) return false;
+    i.lastLoadOk = false;
+    Job j;
+    j.kind = JobKind::LoadProject;
+    j.id = kAutosaveId;
+    i.post(std::move(j));
+    i.waitIdle(30000);
+    return i.lastLoadOk.load();
+}
 
 GrooveboxStatus Groovebox::status() const { return p_->status(); }
 Engine& Groovebox::engine() { return p_->engine; }

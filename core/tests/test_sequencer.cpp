@@ -1469,6 +1469,113 @@ TEST(perf_32_voices_dense_sequence) {
 }
 
 // ---------------------------------------------------------------------------
+// Canal de preescucha
+// ---------------------------------------------------------------------------
+TEST(preview_plays_at_minus_6_db_independent_of_the_slots) {
+    Rig r;
+    r.capture = true;
+    r.eng.previewPlay(makeConst(kSr, 1.0f));  // 1 s a 48 kHz
+    r.run(2048);
+    CHECK(r.eng.previewActive());
+    CHECK_EQ(r.eng.previewStartCount(), 1u);
+    // Tras el fade de entrada (3 ms) el nivel es -6 dB exactos y es mono -> ambos canales
+    const size_t n = r.audioL.size();
+    CHECK_NEAR(r.audioL[n - 1], Engine::kPreviewGain, 1e-4);
+    CHECK_NEAR(r.buf[2 * 2047 + 1], Engine::kPreviewGain, 1e-4);
+    CHECK_NEAR(Engine::kPreviewGain, std::pow(10.0, -6.0 / 20.0), 1e-6);
+    CHECK_NEAR(r.audioL[0], 0.0, 0.01);  // empieza con fade, sin clic
+    // No consume voces ni slots
+    CHECK_EQ(r.eng.sampler().activeVoices(), 0);
+    CHECK_EQ(r.eng.triggerCount(0), 0u);
+    r.eng.previewStop();
+    r.audioL.clear();
+    r.run(2048);
+    CHECK(!r.eng.previewActive());
+    CHECK_NEAR(r.audioL[0], Engine::kPreviewGain, 0.02);  // el fade de salida arranca desde el nivel pleno
+    CHECK(r.audioL[400] > 0.0f && r.audioL[400] < Engine::kPreviewGain);  // a mitad de fade (15 ms = 720)
+    CHECK_NEAR(r.audioL[1000], 0.0, 1e-6);                                // fade terminado
+    r.eng.collectPreviewGarbage();
+}
+
+TEST(preview_resamples_and_ends_by_itself) {
+    Rig r;
+    r.capture = true;
+    auto s = std::make_shared<Sample>();
+    s->name = "lento";
+    s->sampleRate = kSr / 2;  // 24 kHz: dura el doble
+    s->channels = 2;
+    s->data.assign(2 * 2400, 1.0f);  // 0,1 s -> 0,2 s a 48 kHz
+    r.eng.previewPlay(s);
+    r.run(4000);
+    CHECK(r.eng.previewActive());  // 2400 frames a 24 kHz = 4800 a 48 kHz: aun suena
+    CHECK_NEAR(r.audioL[3000], Engine::kPreviewGain, 1e-4);  // estereo constante, sin perdida de nivel
+    r.run(1000);
+    CHECK(!r.eng.previewActive());  // termino solo (el sample vuelve a la basura, no se libera en audio)
+    r.eng.collectPreviewGarbage();
+}
+
+TEST(preview_replace_fades_old_and_starts_new) {
+    Rig r;
+    r.capture = true;
+    r.eng.previewPlay(makeConst(kSr * 2, 0.8f));
+    r.run(2000);
+    r.eng.previewPlay(makeConst(kSr * 2, 0.4f));
+    r.audioL.clear();
+    r.run(2000);
+    CHECK_EQ(r.eng.previewStartCount(), 2u);
+    CHECK(r.eng.previewActive());
+    // Tras el fade (15 ms) solo queda la nueva: 0,4 * -6 dB
+    CHECK_NEAR(r.audioL[1500], 0.4 * Engine::kPreviewGain, 1e-4);
+    // En el cruce nunca supera la suma de ambas ni da un salto brusco
+    float maxStep = 0.0f;
+    for (size_t i = 1; i < r.audioL.size(); ++i) maxStep = std::max(maxStep, std::fabs(r.audioL[i] - r.audioL[i - 1]));
+    CHECK(maxStep < 0.01f);
+    r.eng.previewPlay(nullptr);  // equivale a parar
+    r.run(2000);
+    CHECK(!r.eng.previewActive());
+    r.eng.collectPreviewGarbage();
+}
+
+TEST(preview_does_not_allocate_in_process) {
+    Rig r;
+    auto a = makeConst(kSr, 0.5f), b = makeConst(1000, 0.25f);
+    r.run(256);
+    r.eng.previewPlay(a);
+    r.eng.previewPlay(b);  // reemplaza con la anterior en fade
+    r.eng.previewStop();
+    r.eng.previewPlay(a);
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    for (int i = 0; i < 40; ++i) r.run(256);  // incluye el fin natural de `b` y el fade
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);  // ningun destructor de Sample en el hilo de audio
+    r.eng.previewStop();
+    r.run(2048);
+    r.eng.collectPreviewGarbage();  // ahora si se libera, en el hilo de control
+    CHECK_EQ(a.use_count(), 1L);
+    CHECK_EQ(b.use_count(), 1L);
+}
+
+TEST(seq_revision_changes_with_undo_redo_and_recording) {
+    Rig r;
+    r.eng.sampler().setSample(0, impulse());
+    const uint32_t r0 = r.eng.snapshotStatus().seqRevision;
+    const SeqEvent evs[1] = {ev(0, 0)};
+    CHECK(r.eng.loadSequence(evs, 1));
+    r.run(64);
+    const uint32_t r1 = r.eng.snapshotStatus().seqRevision;
+    CHECK(r1 != r0);
+    r.eng.undo();
+    r.run(64);
+    const uint32_t r2 = r.eng.snapshotStatus().seqRevision;
+    CHECK(r2 != r1);
+    r.run(64);
+    CHECK_EQ(r.eng.snapshotStatus().seqRevision, r2);  // sin cambios, estable
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     for (const auto& t : registry()) {
         const int before = g_failures;

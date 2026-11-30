@@ -2,17 +2,27 @@
 // Mini framework copiado de test_engine.cpp.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "mk2/app/groovebox.hpp"
+#include "fs_media_library.hpp"
 #include "mk2/app/lcd_c.hpp"
+#include "mk2/app/media_library.hpp"
+#include "project_io.hpp"
 #include "mk2/engine/sample.hpp"
 #include "mk2/framebuffer.hpp"
 #include "mk2/protocol.hpp"
@@ -136,7 +146,7 @@ struct Rig {
     static void hook(void* ctx, int, Engine::HookKind k, int slot, int vel) {
         static_cast<Rig*>(ctx)->hits.push_back({k, slot, vel});
     }
-    std::int64_t clk() const { return 10000000000LL + samples * 1000000000LL / kRate; }
+    std::int64_t clk() const { return 10000000000LL + samples.load() * 1000000000LL / kRate; }
     void render(int blocks) {
         for (int i = 0; i < blocks; ++i) {
             gb.renderAudio(buf.data(), kBlock);
@@ -187,7 +197,7 @@ struct Rig {
         return -1;
     }
 
-    std::int64_t samples = 0;
+    std::atomic<std::int64_t> samples{0};  // atomico: el trabajador lee el reloj falso
     std::vector<float> buf = std::vector<float>(kBlock * 2);
     Groovebox gb;
     FakeTransport t;
@@ -1356,7 +1366,7 @@ TEST(lcd_frames_are_two_tone_and_small) {
                           {"PROGRAM", Mode::Program, false},
                           {"MODE", Mode::Main, true},
                           {"PADMUTE", Mode::PadMute, false},
-                          {"STUB", Mode::Browse, false}};
+                          {"STUB", Mode::Mixer, false}};
     for (int pal = 0; pal < 3; ++pal)
         for (const Case& c : cases) {
             r.gb.setMode(c.mode);
@@ -2234,6 +2244,1066 @@ TEST(lcd_frames_with_16l_and_filter_fields_stay_within_the_png_budget) {
             std::printf("  LCD %-11s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
             CHECK(png < 2400);
         }
+}
+
+// ===========================================================================
+// BROWSE y proyectos (M2-A). FakeMediaLibrary en memoria con WAV sinteticos y carpetas anidadas.
+// ===========================================================================
+namespace {
+
+using app::BrowseStatus;
+using app::LibEntry;
+using app::LibRoot;
+using app::MediaLibrary;
+namespace fs = std::filesystem;
+
+std::vector<std::uint8_t> wavBytes(int frames, int rate, int ch, float amp = 0.5f) {
+    Sample s;
+    s.sampleRate = rate;
+    s.channels = ch;
+    for (int i = 0; i < frames; ++i)
+        for (int c = 0; c < ch; ++c) s.data.push_back(amp * std::sin(0.05f * static_cast<float>(i) * static_cast<float>(c + 1)));
+    return encodeWavFloat32(s);
+}
+
+// Biblioteca falsa: arbol en memoria. Anota desde que hilos se la llama (nunca debe ser el del MIDI/audio).
+class FakeLib : public MediaLibrary {
+public:
+    struct Node {
+        bool dir = false;
+        std::string name;
+        std::vector<std::uint8_t> data;
+        std::vector<std::string> kids;
+        std::string parent;
+    };
+    explicit FakeLib(std::string projects) : projects_(std::move(projects)) {}
+    std::string addRoot(const std::string& name) {
+        Node n;
+        n.dir = true;
+        n.name = name;
+        nodes_[name] = n;
+        roots_.push_back({name, name});
+        return name;
+    }
+    std::string addDir(const std::string& parent, const std::string& name) {
+        const std::string id = parent + "/" + name;
+        Node n;
+        n.dir = true;
+        n.name = name;
+        n.parent = parent;
+        nodes_[id] = n;
+        nodes_[parent].kids.push_back(id);
+        return id;
+    }
+    std::string addFile(const std::string& parent, const std::string& name, std::vector<std::uint8_t> data) {
+        const std::string id = parent + "/" + name;
+        Node n;
+        n.name = name;
+        n.data = std::move(data);
+        n.parent = parent;
+        nodes_[id] = n;
+        nodes_[parent].kids.push_back(id);
+        return id;
+    }
+    void touchThread() {
+        std::lock_guard<std::mutex> lk(mu);
+        threads.insert(std::this_thread::get_id());
+    }
+    std::vector<LibRoot> roots() override { return roots_; }
+    bool list(const std::string& dirId, std::vector<LibEntry>& out, std::string& err) override {
+        touchThread();
+        ++lists;
+        out.clear();
+        const auto it = nodes_.find(dirId);
+        if (it == nodes_.end() || !it->second.dir) {
+            err = "carpeta inexistente";
+            return false;
+        }
+        for (const std::string& k : it->second.kids) {
+            const Node& n = nodes_[k];
+            LibEntry e;
+            e.id = k;
+            e.name = n.name;
+            e.isDir = n.dir;
+            e.size = n.data.size();
+            out.push_back(e);
+        }
+        auto low = [](std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        std::sort(out.begin(), out.end(), [&](const LibEntry& a, const LibEntry& b) {
+            if (a.isDir != b.isDir) return a.isDir;
+            return low(a.name) < low(b.name);
+        });
+        return true;
+    }
+    std::string parent(const std::string& dirId) override { return nodes_[dirId].parent; }
+    bool read(const std::string& fileId, std::vector<std::uint8_t>& out, std::string& err) override {
+        touchThread();
+        ++reads;
+        const auto it = nodes_.find(fileId);
+        if (it == nodes_.end() || it->second.dir) {
+            err = "archivo inexistente";
+            return false;
+        }
+        out = it->second.data;
+        return true;
+    }
+    std::string projectsDir() override { return projects_; }
+
+    std::mutex mu;
+    std::set<std::thread::id> threads;
+    std::atomic<int> reads{0}, lists{0};
+
+private:
+    std::map<std::string, Node> nodes_;
+    std::vector<LibRoot> roots_;
+    std::string projects_;
+};
+
+std::string testTmp(const char* name) {
+    const fs::path p = fs::path(MK2_TEST_OUT_DIR) / "gb_tests" / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p, ec);
+    return p.string();
+}
+
+// Arbol de la biblioteca de las pruebas:
+//   Samples/ drums/{sub/{deep.wav}, kick.wav, snare.wav}  Loops/  zeta/{z.wav}
+//            a_kick.wav  b_snare.wav  c_song.mp3  d_bad.wav  e_long.wav(301 s)
+//   Other/   o1.wav
+struct Lib {
+    std::shared_ptr<FakeLib> lib;
+    std::string projDir;
+    explicit Lib(const char* name) {
+        projDir = testTmp(name);
+        lib = std::make_shared<FakeLib>(projDir);
+        const auto s = lib->addRoot("Samples");
+        const auto drums = lib->addDir(s, "drums");
+        const auto sub = lib->addDir(drums, "sub");
+        lib->addFile(sub, "deep.wav", wavBytes(300, 44100, 1));
+        lib->addFile(drums, "kick.wav", wavBytes(1000, 44100, 1));
+        lib->addFile(drums, "snare.wav", wavBytes(2000, 44100, 2));
+        lib->addDir(s, "Loops");
+        const auto z = lib->addDir(s, "zeta");
+        lib->addFile(z, "z.wav", wavBytes(100, 22050, 1));
+        lib->addFile(s, "a_kick.wav", wavBytes(111573, 44100, 2));  // 2,53 s a 44,1 kHz estereo
+        lib->addFile(s, "b_snare.wav", wavBytes(4800, 48000, 1));
+        lib->addFile(s, "c_song.mp3", std::vector<std::uint8_t>(5000, 7));
+        lib->addFile(s, "d_bad.wav", std::vector<std::uint8_t>(300, 9));
+        lib->addFile(s, "e_long.wav", wavBytes(301 * 8000, 8000, 1));
+        const auto o = lib->addRoot("Other");
+        lib->addFile(o, "o1.wav", wavBytes(500, 44100, 1));
+    }
+};
+
+// Renderiza (avanzando el reloj falso) hasta que el trabajador queda libre.
+void settle(Rig& r, int ms = 10000) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int quiet = 0;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(ms)) {
+        r.render(1);
+        if (!r.gb.isBusy()) {
+            if (++quiet >= 3) return;
+        } else {
+            quiet = 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::fprintf(stderr, "settle: tiempo agotado\n");
+    ++g_failures;
+}
+template <class F>
+bool waitFor(Rig& r, F pred, int ms = 5000) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(ms)) {
+        if (pred()) return true;
+        r.render(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
+}
+// Hilo que renderiza el audio sin avanzar mucho el tiempo (para llamadas del anfitrion que bloquean).
+struct Pump {
+    explicit Pump(Rig& rig) : r(rig) {
+        t = std::thread([this] {
+            std::vector<float> b(kBlock * 2);
+            while (run.load()) {
+                r.gb.renderAudio(b.data(), kBlock);
+                r.samples += kBlock;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
+    ~Pump() {
+        run = false;
+        t.join();
+    }
+    Rig& r;
+    std::atomic<bool> run{true};
+    std::thread t;
+};
+
+std::string selName(const BrowseStatus& b) {
+    const std::string none = "<ninguna>";
+    const int i = b.sel - b.offset;
+    return i >= 0 && i < static_cast<int>(b.entries.size()) ? b.entries[static_cast<size_t>(i)].name : none;
+}
+void goToEntry(Rig& r, const char* name) {  // mueve la seleccion con el jog hasta una entrada
+    for (int guard = 0; guard < 400; ++guard) {
+        const auto b = r.gb.status().browse;
+        if (selName(b) == name) return;
+        int target = -1;
+        for (size_t i = 0; i < b.entries.size(); ++i)
+            if (b.entries[i].name == name) target = b.offset + static_cast<int>(i);
+        if (target < 0) break;
+        r.jog(target > b.sel ? 1 : -1);
+    }
+    std::fprintf(stderr, "no se encontro la entrada %s\n", name);
+    ++g_failures;
+}
+void browseStart(Rig& r, Lib& l) {
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.browsePreviewEnabled(false);
+    r.press(Button::BROWSE);
+    settle(r);
+}
+std::vector<SeqEvent> readSeq(Rig& r) {
+    std::vector<SeqEvent> out;
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread t([&] {
+        ok = r.gb.engine().copySequence(out, 5000);
+        done = true;
+    });
+    while (!done.load()) {
+        r.render(1);
+        std::this_thread::yield();
+    }
+    t.join();
+    CHECK(ok);
+    return out;
+}
+bool sameEvents(const std::vector<SeqEvent>& a, const std::vector<SeqEvent>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].tick != b[i].tick || a[i].slot != b[i].slot || a[i].vel != b[i].vel || a[i].durTicks != b[i].durTicks ||
+            a[i].tune != b[i].tune || a[i].cutoff != b[i].cutoff || a[i].length != b[i].length)
+            return false;
+    return true;
+}
+float peakOf(const std::vector<float>& v) {
+    float p = 0.0f;
+    for (float x : v) p = std::max(p, std::fabs(x));
+    return p;
+}
+
+}  // namespace
+
+TEST(browse_without_library_shows_sin_biblioteca_and_does_not_crash) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.press(Button::BROWSE);
+    CHECK(r.gb.page().mode == Mode::Browse);
+    CHECK(!r.gb.status().browse.available);
+    r.jog(3);
+    r.press(Button::JOG_PRESS);
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_RIGHT);
+    r.press(Button::PLUS);
+    shiftPress(r, Button::BROWSE);  // guardar sin biblioteca
+    r.press(Button::JOG_PRESS);
+    r.padHit(2, 100);  // sin biblioteca el pad suena normal
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 2), 1);
+    CHECK(!r.gb.browseOpen(0) && !r.gb.browseSetRoot(0) && !r.gb.browseSelect(0));
+    CHECK_EQ(r.gb.saveProject("x"), std::string(""));
+    CHECK(!r.gb.loadProject("x"));
+    CHECK(r.gb.browseRoots().empty());
+    app::lcdc::Model m;
+    m.mode = Mode::Browse;
+    m.bNoLib = true;
+    Framebuffer fb;
+    app::lcdc::draw(fb, m);
+    CHECK_EQ(fb.toLcdMessages().size(), static_cast<size_t>(6));
+}
+
+TEST(browse_navigation_jog_shift_nudge_plus_minus) {
+    Rig r;
+    Lib l("nav");
+    CHECK(r.attach());
+    browseStart(r, l);
+    auto b = r.gb.status().browse;
+    CHECK(b.available);
+    CHECK_EQ(b.total, 8);
+    CHECK_EQ(b.sel, 0);
+    CHECK_EQ(b.path.size(), static_cast<size_t>(1));
+    CHECK_EQ(b.rootName, std::string("Samples"));
+    CHECK_EQ(r.gb.browseRoots().size(), static_cast<size_t>(3));  // Samples, Other, PROYECTOS
+    CHECK_EQ(b.roots.size(), static_cast<size_t>(3));
+    // carpetas primero (sin distinguir mayusculas), luego archivos
+    const char* want[8] = {"drums", "Loops", "zeta", "a_kick.wav", "b_snare.wav", "c_song.mp3", "d_bad.wav", "e_long.wav"};
+    for (int i = 0; i < 8 && i < static_cast<int>(b.entries.size()); ++i) CHECK_EQ(b.entries[static_cast<size_t>(i)].name, std::string(want[i]));
+    CHECK(b.entries[0].isDir && !b.entries[3].isDir);
+    // jog y SHIFT + jog (+-8, con tope)
+    r.jog(1);
+    r.jog(1);
+    CHECK_EQ(r.gb.status().browse.sel, 2);
+    r.down(Button::SHIFT);
+    r.jog(1);
+    CHECK_EQ(r.gb.status().browse.sel, 7);  // 2 + 8 recortado a la ultima
+    r.jog(-1);
+    CHECK_EQ(r.gb.status().browse.sel, 0);  // 7 - 8 recortado a 0
+    r.up(Button::SHIFT);
+    r.jog(-1);
+    CHECK_EQ(r.gb.status().browse.sel, 0);
+    // NUDGE >: entra en una carpeta; NUDGE <: vuelve recordando la seleccion
+    goToEntry(r, "zeta");
+    r.press(Button::NUDGE_RIGHT);
+    settle(r);
+    b = r.gb.status().browse;
+    CHECK_EQ(b.path.size(), static_cast<size_t>(2));
+    CHECK_EQ(b.path.back(), std::string("zeta"));
+    CHECK_EQ(b.total, 1);
+    r.press(Button::NUDGE_LEFT);
+    settle(r);
+    b = r.gb.status().browse;
+    CHECK_EQ(b.path.size(), static_cast<size_t>(1));
+    CHECK_EQ(selName(b), std::string("zeta"));
+    // NUDGE > sobre un archivo no hace nada; NUDGE < en una raiz tampoco
+    goToEntry(r, "a_kick.wav");
+    r.press(Button::NUDGE_RIGHT);
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(1));
+    r.press(Button::NUDGE_LEFT);
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(1));
+    CHECK_EQ(selName(r.gb.status().browse), std::string("a_kick.wav"));
+    // Pulsar el jog en una carpeta entra (dos niveles)
+    goToEntry(r, "drums");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    goToEntry(r, "sub");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    b = r.gb.status().browse;
+    CHECK_EQ(b.path.size(), static_cast<size_t>(3));
+    CHECK_EQ(b.total, 1);
+    r.press(Button::NUDGE_LEFT);
+    settle(r);
+    CHECK_EQ(selName(r.gb.status().browse), std::string("sub"));
+    r.press(Button::NUDGE_LEFT);
+    settle(r);
+    CHECK_EQ(selName(r.gb.status().browse), std::string("drums"));
+    // PLUS / MINUS cambian de raiz (la biblioteca mas PROYECTOS)
+    r.press(Button::PLUS);
+    settle(r);
+    b = r.gb.status().browse;
+    CHECK_EQ(b.rootName, std::string("Other"));
+    CHECK_EQ(b.total, 1);
+    r.press(Button::PLUS);
+    settle(r);
+    b = r.gb.status().browse;
+    CHECK_EQ(b.rootName, std::string("PROYECTOS"));
+    CHECK_EQ(b.total, 0);
+    r.press(Button::PLUS);  // da la vuelta
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.rootName, std::string("Samples"));
+    r.press(Button::MINUS);
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.rootName, std::string("PROYECTOS"));
+    // Ningun acceso a la biblioteca desde el hilo del callback MIDI (este) ni del audio
+    CHECK(!l.lib->threads.empty());
+    CHECK(l.lib->threads.count(std::this_thread::get_id()) == 0);
+    // el LCD de BROWSE se envia (tras el splash) y respeta el limite de SysEx
+    r.advanceMs(1200);
+    const size_t before = r.t.sysex.size();
+    r.gb.pumpUi();
+    CHECK(r.t.sysex.size() > before);
+    for (const auto& m : r.t.sysex) CHECK(m.size() <= kLcdMaxSysexSafe);
+}
+
+TEST(browse_preview_debounce_fade_and_toggle) {
+    Rig r;
+    Lib l("prev");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.press(Button::BROWSE);  // preescucha activada por defecto
+    settle(r);
+    CHECK(r.gb.status().browse.preview);
+    const std::uint32_t base = r.gb.engine().previewStartCount();
+    goToEntry(r, "a_kick.wav");  // 3 pasos de jog: cada uno reinicia la espera de 150 ms
+    r.advanceMs(100);
+    r.render(2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_EQ(r.gb.engine().previewStartCount(), base);  // aun no: pasaron 100 ms
+    r.advanceMs(80);
+    CHECK(waitFor(r, [&] { return r.gb.engine().previewStartCount() == base + 1; }));
+    r.render(4);
+    CHECK(r.gb.engine().previewActive());
+    // el pie del LCD con los datos del archivo
+    CHECK_EQ(r.gb.browseFooter(), std::string("2.53s 44k ST >A01"));
+    // suena por el canal de preview (no por los slots) a -6 dB
+    const auto cap = r.capture(4);
+    const float pk = peakOf(cap);
+    CHECK(pk > 0.05f && pk <= 0.5f * Engine::kPreviewGain + 1e-3f);
+    CHECK_EQ(r.gb.engine().sampler().activeVoices(), 0);
+    // cambiar de seleccion corta con fade (en 15 ms ya no suena)
+    r.jog(1);
+    r.render(1);
+    const auto tail = r.capture(8);  // 8 bloques de 256 = 42 ms
+    CHECK(std::fabs(tail.back()) < 1e-6f);
+    CHECK(!r.gb.engine().previewActive());
+    // seleccion nueva (otro archivo, otro formato): se preescucha tras 150 ms
+    r.advanceMs(200);
+    CHECK(waitFor(r, [&] { return r.gb.engine().previewStartCount() == base + 2; }));
+    // carpeta o proyecto: no suena nada
+    goToEntry(r, "drums");
+    r.advanceMs(300);
+    r.render(2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_EQ(r.gb.engine().previewStartCount(), base + 2);
+    // SHIFT + pulsar el jog: PREVIEW OFF
+    shiftPress(r, Button::JOG_PRESS);
+    CHECK(!r.gb.status().browse.preview);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("PREVIEW OFF"));
+    goToEntry(r, "b_snare.wav");
+    r.advanceMs(400);
+    r.render(2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_EQ(r.gb.engine().previewStartCount(), base + 2);  // con la preescucha apagada no arranca
+    shiftPress(r, Button::JOG_PRESS);
+    CHECK(r.gb.status().browse.preview);
+    r.advanceMs(200);
+    CHECK(waitFor(r, [&] { return r.gb.engine().previewStartCount() == base + 3; }));
+    // salir de BROWSE corta la preescucha
+    r.press(Button::MAIN);
+    r.render(8);
+    CHECK(!r.gb.engine().previewActive());
+}
+
+TEST(browse_pad_hit_loads_into_that_pad_and_plays_once) {
+    Rig r;
+    Lib l("pad");
+    r.gb.loadTestKit(0);
+    // parametros del pad A06 (slot 5): se conservan, salvo start y end que vuelven a 0
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    r.gb.adjustField(fieldIdx(r, "tune"), 3, false);
+    r.gb.adjustField(fieldIdx(r, "start"), 4, false);
+    CHECK(fieldValue(r, "start") != std::string("0.000"));
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+03.0"));
+    CHECK(r.attach());
+    browseStart(r, l);
+    goToEntry(r, "a_kick.wav");
+    r.padHit(5, 100);
+    settle(r);
+    CHECK_EQ(r.gb.slotName(5), std::string("a_kick"));
+    const auto info = r.gb.slotInfo(5);
+    CHECK(info.valid && info.frames == 111573 && info.sampleRate == 44100 && info.channels == 2);
+    CHECK_EQ(r.gb.status().selectedSlot, 5);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("LOADED A06"));
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+03.0"));
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    r.gb.setMode(Mode::Browse);
+    // suena una vez al terminar de cargar (por el Sampler, sin grabar) y el pad viejo no sono
+    const auto cap = r.capture(20);
+    CHECK(peakOf(cap) > 0.05f);
+    CHECK_EQ(countNoteOn(r, 5), 0);  // no paso por el Engine (no se graba)
+    CHECK(r.gb.engine().sampler().activeVoices() >= 1);
+    // otro pad distinto recibe otro archivo
+    goToEntry(r, "b_snare.wav");
+    r.padHit(9, 90);
+    settle(r);
+    CHECK_EQ(r.gb.slotName(9), std::string("b_snare"));
+    CHECK_EQ(r.gb.slotInfo(9).sampleRate, 48000);
+    CHECK_EQ(r.gb.slotName(5), std::string("a_kick"));
+    // con una carpeta seleccionada el pad suena normal (sonido anterior del pad)
+    goToEntry(r, "drums");
+    const int before = countNoteOn(r, 2);
+    r.padHit(2, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 2), before + 1);
+    CHECK_EQ(r.gb.slotName(2), std::string("clap"));  // el pad no se toco
+}
+
+TEST(browse_jog_press_loads_into_selected_pad_and_errors_do_not_crash) {
+    Rig r;
+    Lib l("jogload");
+    CHECK(r.attach());
+    browseStart(r, l);
+    r.gb.selectSlot(9);
+    goToEntry(r, "a_kick.wav");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.slotName(9), std::string("a_kick"));
+    CHECK(r.gb.slotInfo(9).valid);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("LOADED A10"));
+    // formato no soportado en escritorio
+    goToEntry(r, "c_song.mp3");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("ERROR: FORMATO NO SOPORTADO"));
+    CHECK_EQ(r.gb.status().browse.error, std::string("formato no soportado"));
+    CHECK_EQ(r.gb.slotName(9), std::string("a_kick"));  // el slot no cambia
+    // archivo corrupto
+    goToEntry(r, "d_bad.wav");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().message.rfind("ERROR:", 0) == 0);
+    CHECK_EQ(r.gb.slotName(9), std::string("a_kick"));
+    // limite de 5 minutos
+    goToEntry(r, "e_long.wav");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("ERROR: MAS DE 5 MIN"));
+    CHECK_EQ(r.gb.slotName(9), std::string("a_kick"));
+    // un archivo que justo cabe (300 s) si carga
+    const auto id = l.lib->addFile("Samples", "f_exact.wav", wavBytes(300 * 8000, 8000, 1));
+    (void)id;
+    r.press(Button::NUDGE_LEFT);  // en la raiz no hace nada: relistar con PLUS y MINUS
+    r.press(Button::PLUS);
+    settle(r);
+    r.press(Button::MINUS);
+    settle(r);
+    goToEntry(r, "f_exact.wav");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.slotName(9), std::string("f_exact"));
+    CHECK(l.lib->threads.count(std::this_thread::get_id()) == 0);
+}
+
+TEST(browse_host_api_open_select_filter_window_and_load_to_slot) {
+    Rig r;
+    auto lib = std::make_shared<FakeLib>(testTmp("hostapi"));
+    const auto root = lib->addRoot("Big");
+    const auto dir = lib->addDir(root, "pack");
+    for (int i = 0; i < 450; ++i) {
+        char n[24];
+        std::snprintf(n, sizeof n, "s%03d.wav", i);
+        lib->addFile(dir, n, wavBytes(50 + i, 44100, 1));
+    }
+    r.gb.setMediaLibrary(lib);
+    r.gb.browsePreviewEnabled(false);
+    settle(r);
+    CHECK(r.gb.browseOpen(0));  // entra en "pack"
+    settle(r);
+    auto b = r.gb.status().browse;
+    CHECK_EQ(b.total, 450);
+    CHECK_EQ(b.entries.size(), static_cast<size_t>(app::kBrowseWindow));
+    CHECK_EQ(b.offset, 0);
+    CHECK_EQ(b.path.size(), static_cast<size_t>(2));
+    CHECK(r.gb.browseSelect(300));
+    b = r.gb.status().browse;
+    CHECK_EQ(b.sel, 300);
+    CHECK_EQ(b.offset, 200);  // ventana de 200 alrededor de la seleccion, sin pasarse del final
+    CHECK_EQ(b.entries.size(), static_cast<size_t>(200));
+    CHECK(b.sel - b.offset >= 0 && b.sel - b.offset < 200);
+    CHECK_EQ(selName(b), std::string("s300.wav"));
+    CHECK(r.gb.browseSelect(5));
+    CHECK_EQ(r.gb.status().browse.offset, 0);
+    CHECK(!r.gb.browseSelect(450) && !r.gb.browseSelect(-1));
+    // filtro (sin distinguir mayusculas): conserva la seleccion si sigue visible
+    r.gb.browseSelect(123);
+    r.gb.browseSetFilter("S12");
+    b = r.gb.status().browse;
+    CHECK_EQ(b.total, 10);  // s120..s129
+    CHECK_EQ(selName(b), std::string("s123.wav"));
+    CHECK_EQ(b.filter, std::string("S12"));
+    r.gb.browseSetFilter("nada");
+    CHECK_EQ(r.gb.status().browse.total, 0);
+    r.gb.browseSetFilter("");
+    CHECK_EQ(r.gb.status().browse.total, 450);
+    // cargar la entrada 7 en el slot 40 (no suena, no cambia de pagina)
+    CHECK(r.gb.browseLoadToSlot(7, 40));
+    settle(r);
+    CHECK_EQ(r.gb.slotName(40), std::string("s007"));
+    CHECK_EQ(r.gb.slotInfo(40).frames, 57);
+    CHECK_EQ(r.gb.status().selectedSlot, 40);
+    CHECK(!r.gb.browseLoadToSlot(7, 128) && !r.gb.browseLoadToSlot(999, 3));
+    // browseOpen de un archivo = cargar en el pad seleccionado
+    r.gb.selectSlot(41);
+    r.gb.browseSelect(9);
+    CHECK(r.gb.browseOpen(9));
+    settle(r);
+    CHECK_EQ(r.gb.slotName(41), std::string("s009"));
+    // arriba y cambio de raiz
+    r.gb.browseUp();
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(1));
+    CHECK_EQ(selName(r.gb.status().browse), std::string("pack"));
+    r.gb.browseUp();  // en una raiz no hace nada
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.path.size(), static_cast<size_t>(1));
+    CHECK(r.gb.browseSetRoot(1));  // PROYECTOS
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.rootName, std::string("PROYECTOS"));
+    CHECK(!r.gb.browseSetRoot(2) && !r.gb.browseSetRoot(-1));
+}
+
+TEST(project_save_and_load_roundtrip_through_groovebox) {
+    Rig r;
+    Lib l("proj_rt");
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    // parametros, mutes y estado global
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    r.gb.adjustField(fieldIdx(r, "tune"), 3, false);
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);
+    r.gb.adjustField(fieldIdx(r, "cutoff"), -2, false);
+    r.gb.adjustField(fieldIdx(r, "atk"), 2, false);
+    r.gb.toggleSlotMute(3);
+    r.gb.setBpm(137.5);
+    r.gb.hostSetSwing(60.0f);
+    r.gb.hostSetQuantize(true, Grid::Q8);
+    r.gb.hostSetLengthBars(4);
+    r.gb.hostSetClickMode(2);
+    CHECK(r.gb.hostSetScale("dorian"));
+    r.gb.hostSetRoot(2);
+    r.gb.hostSetOct(1);
+    CHECK(r.gb.hostSetLevels16Type("tune"));
+    r.gb.hostSetSwing(60.0f);
+    SeqEvent evs[4];
+    for (int i = 0; i < 4; ++i) {
+        evs[i].tick = static_cast<std::uint32_t>(100 + 3000 * i);
+        evs[i].slot = static_cast<std::uint16_t>(i * 2);
+        evs[i].vel = static_cast<std::uint8_t>(40 + i * 20);
+        evs[i].durTicks = static_cast<std::uint32_t>(i * 50);
+        evs[i].tune = static_cast<std::int8_t>(i * 5 - 7);
+        evs[i].cutoff = static_cast<std::uint8_t>(30 * i);
+        evs[i].length = static_cast<std::uint8_t>(10 + i);
+    }
+    CHECK(r.gb.engine().loadSequence(evs, 4));
+    r.render(4);
+    const auto seqBefore = readSeq(r);
+    CHECK_EQ(seqBefore.size(), static_cast<size_t>(4));
+    std::vector<std::vector<float>> peaks(16);
+    for (int i = 0; i < 16; ++i) CHECK(r.gb.slotPeaks(i, 512, peaks[static_cast<size_t>(i)]));
+    r.gb.setMode(Mode::Program);
+    const std::string tuneBefore = fieldValue(r, "tune"), cutoffBefore = fieldValue(r, "cutoff");
+    CHECK(r.gb.status().project.dirty);  // sin guardar todavia
+    CHECK_EQ(r.gb.saveProject("Mi:Proyecto"), std::string("Mi_Proyecto"));
+    settle(r);
+    CHECK_EQ(r.gb.currentProjectName(), std::string("Mi_Proyecto"));
+    CHECK(!r.gb.status().project.dirty);
+    CHECK_EQ(r.gb.status().project.name, std::string("Mi_Proyecto"));
+    CHECK(fs::is_regular_file(fs::path(l.projDir) / "Mi_Proyecto" / "project.json"));
+    // cambiar casi todo
+    r.gb.setBpm(80.0);
+    r.gb.toggleSlotMute(3);
+    r.gb.toggleSlotMute(4);
+    r.gb.hostSetSwing(52.0f);
+    r.gb.hostSetQuantize(false, Grid::Q16);
+    r.gb.hostSetScale("blues");
+    r.gb.loadTestKit(1);  // llena el banco B (no esta en el proyecto)
+    r.gb.hostClearSequence();
+    r.gb.selectSlot(5);
+    r.gb.adjustField(fieldIdx(r, "tune"), -5, false);
+    r.render(4);
+    CHECK(r.gb.status().project.dirty);
+    CHECK_EQ(readSeq(r).size(), static_cast<size_t>(0));
+    // cargar con el transporte en marcha: se para
+    r.gb.play();
+    r.render(4);
+    CHECK(r.gb.status().transport == Transport::Playing);
+    CHECK(r.gb.loadProject("Mi_Proyecto"));
+    settle(r);
+    r.render(4);
+    const auto st = r.gb.status();
+    CHECK(st.transport == Transport::Stopped);
+    CHECK(std::abs(st.bpm - 137.5) < 1e-9);
+    CHECK(std::abs(st.swing - 60.0f) < 1e-6f);
+    CHECK(st.quantize && st.quantizeGrid == Grid::Q8);
+    CHECK_EQ(st.lengthBars, 4);
+    CHECK(st.clickMode == ClickMode::Always);
+    CHECK_EQ(st.scale, 5);  // dorian
+    CHECK_EQ(st.root, 2);
+    CHECK_EQ(st.oct, 1);
+    CHECK(st.levels16Type == Levels16Type::Tune);
+    CHECK(!st.project.dirty);
+    CHECK_EQ(st.project.name, std::string("Mi_Proyecto"));
+    CHECK(r.gb.engine().slotMuted(3) && !r.gb.engine().slotMuted(4));
+    CHECK(st.padMutes[3] && !st.padMutes[4]);
+    CHECK(sameEvents(readSeq(r), seqBefore));
+    for (int i = 0; i < 16; ++i) {
+        std::vector<float> p;
+        CHECK(r.gb.slotPeaks(i, 512, p));
+        CHECK(p == peaks[static_cast<size_t>(i)]);  // samples bit a bit (los picos salen de los mismos datos)
+    }
+    for (int i = 16; i < 32; ++i) CHECK(!r.gb.slotInfo(i).valid);  // el banco B desaparece
+    CHECK_EQ(r.gb.slotName(0), std::string("kick"));
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "tune"), tuneBefore);
+    CHECK_EQ(fieldValue(r, "cutoff"), cutoffBefore);
+    // el slot suena igual que antes (mismo Sample): pico estable
+    r.gb.hostPadDown(0, 100);
+    const auto cap = r.capture(8);
+    CHECK(peakOf(cap) > 0.01f);
+    // y se lista
+    const auto lp = r.gb.listProjects();
+    int found = 0;  // (el autosave puede aparecer: el reloj falso avanza rapido al leer la secuencia)
+    for (const auto& pi : lp)
+        if (pi.id == "Mi_Proyecto") ++found;
+    CHECK_EQ(found, 1);
+}
+
+TEST(project_corrupt_load_leaves_the_current_state_untouched) {
+    Rig r;
+    Lib l("proj_bad");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    r.gb.setBpm(111.0);
+    r.gb.toggleSlotMute(2);
+    r.render(2);
+    CHECK_EQ(r.gb.saveProject("good"), std::string("good"));
+    settle(r);
+    // copias rotas
+    const fs::path base = fs::path(l.projDir);
+    fs::copy(base / "good", base / "bad_json", fs::copy_options::recursive);
+    fs::copy(base / "good", base / "no_wav", fs::copy_options::recursive);
+    fs::copy(base / "good", base / "bad_wav", fs::copy_options::recursive);
+    {
+        std::ofstream f(base / "bad_json" / "project.json", std::ios::binary | std::ios::trunc);
+        f << "{\"version\": 1, \"slots\": [ {\"slot\": ";
+    }
+    fs::remove(fs::directory_iterator(base / "no_wav" / "samples")->path());
+    {
+        std::ofstream f(fs::directory_iterator(base / "bad_wav" / "samples")->path(), std::ios::binary | std::ios::trunc);
+        f << "RIFFxxxxWAVEnope";
+    }
+    // estado distinto del guardado
+    r.gb.setBpm(99.0);
+    r.gb.loadTestKit(1);
+    r.gb.toggleSlotMute(2);  // unmute
+    r.gb.toggleSlotMute(7);
+    r.render(4);
+    std::vector<std::vector<float>> peaks(32);
+    for (int i = 0; i < 32; ++i) r.gb.slotPeaks(i, 512, peaks[static_cast<size_t>(i)]);
+    const auto seqBefore = readSeq(r);
+    const auto stBefore = r.gb.status();
+    for (const char* id : {"bad_json", "no_wav", "bad_wav", "no_existe"}) {
+        CHECK(r.gb.loadProject(id));
+        settle(r);
+        r.gb.pumpUi();
+        CHECK(r.gb.status().message.rfind("ERROR:", 0) == 0);
+        CHECK(!r.gb.status().browse.error.empty());
+        const auto st = r.gb.status();
+        CHECK(std::abs(st.bpm - stBefore.bpm) < 1e-9);
+        CHECK_EQ(st.project.name, stBefore.project.name);
+        CHECK(st.padMutes == stBefore.padMutes);
+        CHECK(!r.gb.engine().slotMuted(2) && r.gb.engine().slotMuted(7));
+        for (int i = 0; i < 32; ++i) {
+            std::vector<float> p;
+            r.gb.slotPeaks(i, 512, p);
+            CHECK(p == peaks[static_cast<size_t>(i)]);
+        }
+        CHECK(sameEvents(readSeq(r), seqBefore));
+    }
+    CHECK(r.gb.loadProject("good"));  // y el bueno sigue cargando
+    settle(r);
+    r.render(2);
+    CHECK(std::abs(r.gb.status().bpm - 111.0) < 1e-9);
+}
+
+TEST(project_shift_browse_confirmation_and_save) {
+    const std::string dir = testTmp("proj_conf");
+    {   // dos proyectos previos: el siguiente automatico es PROJ_003
+        app::ProjectData d;
+        std::string err;
+        CHECK(app::saveProjectDir(dir, "PROJ_001", d, err));
+        CHECK(app::saveProjectDir(dir, "PROJ_002", d, err));
+    }
+    Rig r;
+    auto lib = std::make_shared<FakeLib>(dir);
+    lib->addRoot("R");
+    CHECK(r.attach());
+    r.gb.loadTestKit(0);
+    r.gb.setMediaLibrary(lib);
+    settle(r);
+    r.render(2);
+    // SHIFT + BROWSE pide confirmacion; soltar BROWSE y SHIFT no cancela
+    r.down(Button::SHIFT);
+    r.down(Button::BROWSE);
+    r.up(Button::BROWSE);
+    r.up(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SAVE PROJ_003? JOG=OK"));
+    CHECK(r.gb.page().mode == Mode::Main);  // no cambia de pagina
+    // cualquier otra tecla cancela
+    r.press(Button::MAIN);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    r.press(Button::JOG_PRESS);  // ya no hay nada que confirmar
+    settle(r);
+    CHECK(!fs::exists(fs::path(dir) / "PROJ_003"));
+    // mover el jog tambien cancela; golpear un pad tambien (y suena)
+    shiftPress(r, Button::BROWSE);
+    r.jog(1);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    shiftPress(r, Button::BROWSE);
+    r.padHit(1, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r, 1), 1);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    CHECK(!fs::exists(fs::path(dir) / "PROJ_003"));
+    // confirmar con el jog: guarda y avisa
+    shiftPress(r, Button::BROWSE);
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SAVED"));
+    CHECK(fs::is_regular_file(fs::path(dir) / "PROJ_003" / "project.json"));
+    CHECK_EQ(r.gb.currentProjectName(), std::string("PROJ_003"));
+    CHECK(!r.gb.status().project.dirty);
+    // el siguiente SHIFT + BROWSE propone el nombre actual
+    shiftPress(r, Button::BROWSE);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SAVE PROJ_003? JOG=OK"));
+    r.press(Button::MAIN);
+    // en BROWSE, la raiz PROYECTOS lista los proyectos; pulsar el jog pide LOAD? y una segunda pulsacion carga
+    r.press(Button::BROWSE);
+    r.press(Button::MINUS);
+    settle(r);
+    auto b = r.gb.status().browse;
+    CHECK_EQ(b.rootName, std::string("PROYECTOS"));
+    CHECK_EQ(b.total, 3);
+    CHECK(b.entries[0].isProject);
+    goToEntry(r, "PROJ_002");
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("LOAD? JOG=OK"));
+    r.jog(-1);  // moverse cancela
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("LOAD? JOG=OK"));  // otro proyecto: pide de nuevo
+    goToEntry(r, "PROJ_002");
+    r.press(Button::JOG_PRESS);
+    CHECK_EQ(r.gb.browseFooter(), std::string("PROJ"));
+    r.press(Button::JOG_PRESS);  // segunda pulsacion: carga
+    settle(r);
+    r.render(2);
+    CHECK_EQ(r.gb.currentProjectName(), std::string("PROJ_002"));
+    CHECK(!r.gb.slotInfo(0).valid);  // PROJ_002 estaba vacio: el kit desaparece
+}
+
+TEST(project_autosave_flush_and_restore) {
+    const std::string dir = testTmp("proj_auto");
+    {
+        Rig r;
+        auto lib = std::make_shared<FakeLib>(dir);
+        lib->addRoot("R");
+        r.gb.setMediaLibrary(lib);
+        settle(r);
+        CHECK(!r.gb.restoreAutosave());  // aun no hay nada
+        r.gb.loadTestKit(0);
+        r.gb.setBpm(101.5);
+        r.gb.toggleSlotMute(6);
+        r.render(4);
+        // cada 60 s (del reloj de las opciones) con cambios y el transporte parado
+        CHECK(!fs::exists(fs::path(dir) / "_autosave"));
+        r.advanceMs(61000);
+        const fs::path pj = fs::path(dir) / "_autosave" / "project.json";
+        CHECK(waitFor(r, [&] { return fs::is_regular_file(pj); }, 8000));
+        settle(r);
+        r.gb.pumpUi();
+        CHECK(r.gb.status().project.dirty);  // el autosave no cuenta como guardado
+        CHECK(r.gb.currentProjectName().empty());
+        // sin cambios nuevos no vuelve a guardar; con el transporte en marcha tampoco
+        std::error_code ec;
+        const auto t0 = fs::last_write_time(pj, ec);
+        r.gb.play();
+        r.gb.setBpm(120.0);
+        r.render(4);
+        r.advanceMs(61000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        r.render(2);
+        CHECK(fs::last_write_time(pj, ec) == t0);
+        r.gb.stop();
+        r.render(4);
+        // flushAutosave guarda ahora (el anfitrion; el trabajador necesita audio para leer la secuencia)
+        {
+            Pump pump(r);
+            r.gb.flushAutosave();
+        }
+        CHECK(fs::last_write_time(pj, ec) != t0);
+    }
+    {   // nueva sesion: restoreAutosave la carga
+        Rig r;
+        CHECK(r.attach());
+        auto lib = std::make_shared<FakeLib>(dir);
+        lib->addRoot("R");
+        r.gb.setMediaLibrary(lib);
+        settle(r);
+        bool ok;
+        {
+            Pump pump(r);
+            ok = r.gb.restoreAutosave();
+        }
+        CHECK(ok);
+        r.render(4);
+        r.gb.pumpUi();
+        CHECK_EQ(r.gb.status().message, std::string("SESION RESTAURADA"));
+        CHECK(std::abs(r.gb.status().bpm - 120.0) < 1e-9);
+        CHECK(r.gb.slotInfo(0).valid && r.gb.slotName(0) == "kick");
+        CHECK(r.gb.engine().slotMuted(6));
+        CHECK(r.gb.status().project.dirty);  // sigue pendiente de guardar con nombre
+        // "_autosave" solo aparece como SESION ANTERIOR
+        const auto lp = r.gb.listProjects();
+        CHECK_EQ(lp.size(), static_cast<size_t>(1));
+        if (!lp.empty()) CHECK(lp[0].autosave && lp[0].name == "SESION ANTERIOR" && lp[0].id == "_autosave");
+        r.gb.browseSetRoot(1);
+        settle(r);
+        const auto b = r.gb.status().browse;
+        CHECK_EQ(b.total, 1);
+        if (!b.entries.empty()) CHECK_EQ(b.entries[0].name, std::string("SESION ANTERIOR"));
+    }
+    {   // al destruir con cambios se guarda solo (con la ultima secuencia leida o, si no, con audio)
+        const std::string d2 = testTmp("proj_auto_dtor");
+        {
+            Rig r;
+            auto lib = std::make_shared<FakeLib>(d2);
+            lib->addRoot("R");
+            r.gb.setMediaLibrary(lib);
+            r.gb.loadTestKit(0);
+            r.render(2);
+            settle(r);
+        }
+        CHECK(fs::is_regular_file(fs::path(d2) / "_autosave" / "project.json"));
+    }
+    {   // detachController tambien guarda
+        const std::string d3 = testTmp("proj_auto_detach");
+        Rig r;
+        auto lib = std::make_shared<FakeLib>(d3);
+        lib->addRoot("R");
+        CHECK(r.attach());
+        r.gb.setMediaLibrary(lib);
+        r.gb.loadTestKit(0);
+        r.render(2);
+        settle(r);
+        {
+            Pump pump(r);
+            r.gb.detachController();
+        }
+        CHECK(fs::is_regular_file(fs::path(d3) / "_autosave" / "project.json"));
+    }
+}
+
+TEST(browse_lcd_frames_stay_within_the_png_budget) {
+    app::lcdc::Model base;
+    base.mode = Mode::Browse;
+    base.bFolder = "una carpeta con nombre muy largo de verdad";
+    base.bLines = {"[D] drums", "[D] loops", "a_kick_con_un_nombre_larguisimo_que_no_cabe_en_pantalla.wav", "b_snare.wav",
+                   "ñandú ✓ raro.wav"};
+    base.bSel = 2;
+    base.bFooter = "2.53s 44k ST >A06";
+    struct Case {
+        const char* name;
+        bool noLib, loading;
+        int sel;
+        const char* msg;
+    };
+    const Case cases[] = {{"lista", false, false, 2, ""},
+                          {"loading", false, true, 0, ""},
+                          {"ultima fila", false, false, 4, "LOADED A06"},
+                          {"confirmar", false, false, 1, "SAVE PROJ_003? JOG=OK"},
+                          {"error", false, false, -1, "ERROR: FORMATO NO SOPORTADO"},
+                          {"sin biblioteca", true, false, -1, ""}};
+    for (int pal = 0; pal < 3; ++pal)
+        for (const Case& c : cases) {
+            app::lcdc::Model m = base;
+            m.palette = pal;
+            m.bNoLib = c.noLib;
+            m.bLoading = c.loading;
+            m.bSel = c.sel;
+            m.message = c.msg;
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD BROWSE %-14s paleta %d: %zu B de PNG\n", c.name, pal, png);
+            CHECK(png < 2400);
+            std::array<std::uint8_t, 3> t0{fb.data()[0], fb.data()[1], fb.data()[2]};
+            std::vector<std::array<std::uint8_t, 3>> colors{t0};
+            for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+            }
+            CHECK_EQ(colors.size(), static_cast<size_t>(2));  // dos tonos exactos
+        }
+}
+
+TEST(browse_with_fs_media_library_on_a_real_folder) {
+    const std::string dir = testTmp("fs_real");
+    const fs::path root = fs::path(dir) / "Muestras";
+    fs::create_directories(root / "bombos");
+    {
+        Sample s;
+        s.sampleRate = 32000;
+        s.channels = 1;
+        for (int i = 0; i < 3200; ++i) s.data.push_back(0.4f * std::sin(0.1f * static_cast<float>(i)));
+        CHECK(writeWav16((root / "bombos" / "k1.wav").string(), s));
+        CHECK(writeWavFloat32((root / "caja.wav").string(), s));
+        std::ofstream f(root / "x.mp3", std::ios::binary);
+        f << "no es un mp3 de verdad";
+    }
+    Rig r;
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(std::make_shared<app::FsMediaLibrary>(std::vector<std::string>{root.string()}, (fs::path(dir) / "projects").string()));
+    r.gb.browsePreviewEnabled(false);
+    r.press(Button::BROWSE);
+    settle(r);
+    auto b = r.gb.status().browse;
+    CHECK_EQ(b.total, 3);
+    CHECK_EQ(b.rootName, std::string("Muestras"));
+    CHECK_EQ(selName(b), std::string("bombos"));
+    r.gb.selectSlot(12);
+    goToEntry(r, "caja.wav");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.slotName(12), std::string("caja"));
+    CHECK_EQ(r.gb.slotInfo(12).sampleRate, 32000);
+    goToEntry(r, "bombos");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    const auto pathNow = r.gb.status().browse.path;
+    CHECK_EQ(pathNow.empty() ? std::string() : pathNow.back(), std::string("bombos"));
+    r.press(Button::JOG_PRESS);  // k1.wav -> pad 12
+    settle(r);
+    CHECK_EQ(r.gb.slotName(12), std::string("k1"));
+    r.press(Button::NUDGE_LEFT);
+    settle(r);
+    goToEntry(r, "x.mp3");
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.status().browse.error, std::string("FORMATO NO SOPORTADO"));
+    CHECK_EQ(r.gb.slotName(12), std::string("k1"));
+    // guardar y recargar con la ruta real
+    CHECK_EQ(r.gb.saveProject("real"), std::string("real"));
+    settle(r);
+    CHECK(fs::is_regular_file(fs::path(dir) / "projects" / "real" / "project.json"));
 }
 
 // ---------------------------------------------------------------------------

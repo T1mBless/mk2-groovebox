@@ -10,6 +10,10 @@
 //   - UI interno (attachController con startUiThread = true): cola de eventos, LEDs, pads RGB, LCD,
 //     jog (volumen), strip (afinación), destellos (también los de la secuencia), collectGarbage.
 //   - Acciones del anfitrión (play, stop...): cualquier hilo salvo el de audio.
+//   - Trabajador propio (se crea en setMediaLibrary): TODA la E/S y decodificación del browser y de los
+//     proyectos (listar carpetas, leer y decodificar WAV, preescucha, guardar/cargar proyectos, autosave).
+//     Nunca ocurre en el hilo de audio ni en el callback MIDI: estos solo encolan trabajos. Orden de locks:
+//     ctlMu -> (smpMu | statusMu | qMu | jobMu); el trabajador no toma ctlMu con otro lock cogido.
 //
 // Reloj: un único nowNs() (std::chrono::steady_clock: QPC en Windows, CLOCK_MONOTONIC en Android)
 // para audio y MIDI. GrooveboxOptions::clock permite inyectar otro (tests).
@@ -22,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "mk2/app/media_library.hpp"
 #include "mk2/engine/engine.hpp"
 #include "mk2/transport.hpp"
 
@@ -91,6 +96,42 @@ struct GrooveboxOptions {
     std::function<std::int64_t()> clock;
 };
 
+// --- Browser y proyectos (ver "Contrato browse/proyectos para JNI" en core/README.md) ---
+struct BrowseEntryView {
+    std::string name;
+    bool isDir = false;
+    bool isProject = false;  // entrada de la raiz virtual PROYECTOS
+    std::uint64_t size = 0;
+};
+
+struct BrowseStatus {
+    bool available = false;                // hay biblioteca configurada
+    int root = 0;                          // indice de la raiz actual en `roots`
+    std::string rootName;
+    std::vector<std::string> roots;        // nombres de las raices (la ultima, "PROYECTOS", si hay carpeta de proyectos)
+    std::vector<std::string> path;         // nombres de carpeta desde la raiz (incluida) hasta la actual
+    std::vector<BrowseEntryView> entries;  // ventana de hasta kBrowseWindow entradas alrededor de la seleccion
+    int offset = 0;                        // indice (en la lista filtrada) de entries[0]
+    int sel = 0;                           // seleccion, en la lista filtrada
+    int total = 0;                         // entradas de la lista filtrada
+    std::string filter;
+    bool busy = false;                     // el trabajador esta ocupado (isBusy())
+    bool preview = true;                   // preescucha automatica activada
+    std::string error;                     // ultimo error del browser ("" = ninguno)
+};
+constexpr int kBrowseWindow = 200;
+
+struct ProjectStatus {
+    std::string name;    // "" = sin guardar todavia
+    bool dirty = false;  // hay cambios desde el ultimo guardado/carga
+};
+
+struct ProjectInfo {
+    std::string id;    // carpeta del proyecto: lo que se pasa a loadProject
+    std::string name;  // para mostrar ("SESION ANTERIOR" para el autosave)
+    bool autosave = false;
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -143,6 +184,8 @@ struct GrooveboxStatus {
     std::vector<std::string> levels16Labels;
     int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
+    BrowseStatus browse;
+    ProjectStatus project;
 };
 
 // Datos del sample de un slot (valid = false si esta vacio).
@@ -252,6 +295,40 @@ public:
     bool slotPeaks(int slot, int buckets, std::vector<float>& out) const;
     // Disparos acumulados del slot (secuencia, repeat, pads); la UI destella al cambiar.
     std::uint32_t triggerCount(int slot) const;
+
+    // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
+    // Todo es asincrono: las llamadas encolan trabajo para el hilo trabajador y vuelven. El resultado se lee en
+    // status().browse / status().project / status().message; isBusy() dice si queda trabajo y waitIdle() espera.
+    // Seguros desde cualquier hilo salvo el de audio. Sin biblioteca, los metodos browse*/saveProject/loadProject
+    // no hacen nada. La preescucha solo suena con la pagina BROWSE activa.
+    // `lib` se usa solo desde el trabajador (roots() y projectsDir() se llaman una vez aqui); nullptr la quita.
+    void setMediaLibrary(std::shared_ptr<MediaLibrary> lib);
+    // Nombres de las raices: las de la biblioteca mas "PROYECTOS" (ultima) si hay carpeta de proyectos.
+    std::vector<std::string> browseRoots() const;
+    bool browseSetRoot(int index);          // cambia de raiz (relista); false si el indice no existe
+    // `index` = posicion en la lista FILTRADA (status().browse.offset + i). Carpeta: entra. Audio: lo carga en
+    // el pad seleccionado (selectedSlot). Proyecto: lo carga (sin confirmacion: la confirmacion es del MK2).
+    bool browseOpen(int index);
+    void browseUp();                        // carpeta padre (en una raiz no hace nada)
+    bool browseSelect(int index);           // mueve la seleccion y dispara la preescucha (150 ms de espera)
+    // Carga la entrada de audio `index` en el slot absoluto `slot` (0..127), lo selecciona y no lo hace sonar.
+    bool browseLoadToSlot(int index, int slot);
+    void browseSetFilter(const std::string& text);  // filtra por nombre (sin distinguir mayusculas)
+    void browsePreviewEnabled(bool on);
+    // Guarda el proyecto en projectsDir()/<nombre>. Nombre vacio = el actual o PROJ_001, PROJ_002... Devuelve el
+    // nombre que se usara ("" si no hay biblioteca). El aviso "SAVED" o el error llegan por status().message.
+    std::string saveProject(const std::string& name);
+    bool loadProject(const std::string& id);        // id de listProjects(); para el transporte y aplica todo junto
+    std::vector<ProjectInfo> listProjects() const;  // lee el disco en el hilo que llama: no usar en el callback MIDI
+    std::string currentProjectName() const;
+    std::string browseFooter() const;      // pie del LCD del MK2 en BROWSE ("2.53s 44k ST >A06", "PROJ", "DIR")
+    bool isBusy() const;                    // el trabajador tiene trabajo en cola o en curso
+    bool waitIdle(int timeoutMs = 10000);   // espera a !isBusy() (pruebas); false si vence el tiempo
+    // Autosave: cada 60 s (reloj de las opciones) si hay cambios y el transporte esta parado, en
+    // projectsDir()/_autosave. flushAutosave() guarda ahora si hay cambios y espera; tambien se llama al
+    // detachController() y al destruir. restoreAutosave() carga _autosave si existe ("SESION RESTAURADA").
+    void flushAutosave();
+    bool restoreAutosave();
 
     GrooveboxStatus status() const;  // copia; solo locks cortos
     Engine& engine();
