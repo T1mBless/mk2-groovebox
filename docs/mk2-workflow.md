@@ -2,7 +2,7 @@
 
 Objetivo: que el MPC Studio MK2 maneje la groovebox casi sin tocar la tablet, como una MPC One o Live. La tablet queda como **la pantalla grande y el panel de edición profunda** que le faltan al controlador.
 
-Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2026-11-30). M1.1 en desarrollo: undo/redo de 16 niveles (SHIFT+UNDO = REDO, SHIFT+ERASE = borrar secuencia), filtro por pad, 16 LEVELS con tipos VEL/TUNE/FILTER/DECAY y strip con modos FILTER y PITCH.
+Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2026-11-30). **M1.1 validado en hardware** (2026-11-30): undo/redo de 16 niveles (SHIFT+UNDO = REDO, SHIFT+ERASE = borrar secuencia), filtro por pad, 16 LEVELS con tipos VEL/TUNE/FILTER/DECAY y strip con modos FILTER y PITCH.
 
 ## 1. Principio: modos, campos, cursor y jog (como en una MPC)
 
