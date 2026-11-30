@@ -851,9 +851,11 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(pg.focus, 3);  // Tune
     const char* pids[] = {"pad", "sample", "len", "tune", "vol", "pan", "mode", "poly",
                           "choke", "atk", "dec", "sus", "rel", "start", "end", "velsens",
-                          "ftype", "cutoff", "reso", "fenv", "fdecay", "mach"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(22));
-    for (size_t i = 0; i < pg.fields.size() && i < 22; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
+                          "ftype", "cutoff", "reso", "fenv", "fdecay", "mach",
+                          // M1.3 BAKE: campos nuevos al final
+                          "bwhat", "btune", "bmach", "bfilt", "btrim", "benv", "bnorm", "bake", "quality", "unbake"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(32));
+    for (size_t i = 0; i < pg.fields.size() && i < 32; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
     CHECK(!pg.fields[1].editable);  // sample
     CHECK(!pg.fields[2].editable);  // len
     CHECK(pg.fields[3].editable);
@@ -3812,6 +3814,304 @@ TEST(jog_acceleration_applies_only_to_fast_numeric_fields) {
     r.advanceMs(1000);
     for (int i = 0; i < 8; ++i) r.jogRaw(1);
     CHECK_EQ(fieldValue(r, "bits"), std::string("11"));
+}
+
+// ---------------------------------------------------------------------------
+// M1.3: BAKE / calidades rapidas / UNBAKE (pagina PROGRAM)
+// ---------------------------------------------------------------------------
+namespace {
+// Golpe en el pad `slot` (vel 100) y captura del canal izquierdo; deja que la voz siga hasta el siguiente golpe.
+std::vector<float> bakeHit(Rig& r, int slot) {
+    r.render(2);
+    for (int i = 0; i < 4000 && r.gb.status().voices > 0; ++i) r.render(1);  // que termine el golpe anterior
+    r.gb.hostPadDown(slot, 100);
+    auto c = r.capture(40);
+    r.gb.hostPadUp(slot);
+    return c;
+}
+double errEnergyOf(const std::vector<float>& a, const std::vector<float>& b) {
+    double e = 0.0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) e += static_cast<double>(a[i] - b[i]) * (a[i] - b[i]);
+    return e;
+}
+double maxDiffOf(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = a.size() == b.size() ? 0.0 : 1e9;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) m = std::max(m, static_cast<double>(std::fabs(a[i] - b[i])));
+    return m;
+}
+// Estilo tablet: ENTER (pide confirmacion) y ENTER otra vez (hornea); espera al trabajador.
+void bakeWithEnter(Rig& r, const char* field) {
+    r.gb.focusField(fieldIdx(r, field));
+    r.gb.pressEnter();
+    r.gb.pressEnter();
+    settle(r);
+}
+void bakeProgramSetup(Rig& r, int slot) {
+    r.gb.loadTestKit(0);
+    r.render(2);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(slot);
+}
+}  // namespace
+
+TEST(bake_fields_are_appended_with_defaults_and_bwhat_cycles_the_five_switches) {
+    Rig r;
+    bakeProgramSetup(r, 5);
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("TUN+MCH+TRM"));
+    CHECK_EQ(fieldValue(r, "btune"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "bmach"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "bfilt"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "btrim"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "benv"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "bnorm"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "bake"), std::string("JOG=BAKE"));
+    CHECK_EQ(fieldValue(r, "quality"), std::string("HI-FI"));
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("-"));
+    CHECK_EQ(fieldIdx(r, "bwhat"), 22);  // justo despues de "mach": los indices anteriores no se mueven
+    r.gb.adjustField(fieldIdx(r, "bwhat"), 1, false);
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("ALL"));
+    CHECK_EQ(fieldValue(r, "benv"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "bfilt"), std::string("ON"));
+    r.gb.adjustField(fieldIdx(r, "bwhat"), 1, false);
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("MCH"));
+    r.gb.adjustField(fieldIdx(r, "bwhat"), -2, false);
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("TUN+MCH+TRM"));
+    r.gb.adjustField(fieldIdx(r, "btune"), -1, false);  // a medida
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("MCH+TRM"));
+    r.gb.adjustField(fieldIdx(r, "benv"), 1, false);
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("MCH+TRM+ENV"));
+    r.gb.adjustField(fieldIdx(r, "bwhat"), 1, false);  // fuera de la lista: entra por el principio
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("TUN+MCH+TRM"));
+    r.gb.adjustField(fieldIdx(r, "bnorm"), 1, false);
+    CHECK_EQ(fieldValue(r, "bnorm"), std::string("ON"));
+    r.gb.fieldDefault(fieldIdx(r, "bnorm"));
+    CHECK_EQ(fieldValue(r, "bnorm"), std::string("OFF"));
+    r.gb.adjustField(fieldIdx(r, "quality"), 100, false);
+    CHECK_EQ(fieldValue(r, "quality"), std::string("LO-FI"));
+    r.gb.adjustField(fieldIdx(r, "quality"), -1, false);
+    CHECK_EQ(fieldValue(r, "quality"), std::string("LONG"));
+}
+
+TEST(bake_enter_asks_then_bakes_and_the_pad_sounds_the_same_as_before) {
+    Rig r;
+    bakeProgramSetup(r, 5);
+    r.gb.adjustField(fieldIdx(r, "tune"), 7, false);  // +7 st
+    r.gb.adjustField(fieldIdx(r, "mach"), 2, false);  // 12/26
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);  // LP (no se hornea por defecto: sigue en vivo)
+    r.gb.adjustField(fieldIdx(r, "cutoff"), -12, false);
+    const auto before = bakeHit(r, 5);
+    CHECK(peakOf(before) > 0.01f);
+    const auto info0 = r.gb.slotInfo(5);
+    const std::string name0 = r.gb.slotName(5);
+    CHECK(!name0.empty());
+    r.gb.focusField(fieldIdx(r, "bake"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().message, std::string("BAKE A06? JOG=OK"));
+    CHECK_EQ(r.gb.slotName(5), name0);  // todavia nada
+    r.gb.pressEnter();
+    settle(r);
+    CHECK(!r.gb.status().baking);
+    CHECK_EQ(r.gb.status().message, std::string("BAKED A06"));
+    CHECK_EQ(r.gb.slotName(5), name0 + "~1");
+    const auto info1 = r.gb.slotInfo(5);
+    const double expect = static_cast<double>(info0.frames) / std::pow(2.0, 7.0 / 12.0);
+    CHECK(std::fabs(static_cast<double>(info1.frames) - expect) <= 2.0);
+    CHECK_EQ(info1.sampleRate, kRate);
+    CHECK_EQ(info1.channels, info0.channels);
+    // Parametros horneados reiniciados; el filtro (no marcado) se conserva
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+00.0"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("LP"));
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("JOG=UNDO"));
+    CHECK(r.gb.status().unbakeAvailable);
+    // Suena igual (en vivo, antes y despues)
+    const auto after = bakeHit(r, 5);
+    CHECK(maxDiffOf(before, after) < 1e-4);
+    CHECK(peakOf(after) > 0.01f);
+    // Un segundo horneado: kick~1 -> kick~2
+    bakeWithEnter(r, "bake");
+    CHECK_EQ(r.gb.slotName(5), name0 + "~2");
+    // Pad vacio: no pide confirmacion
+    r.gb.selectSlot(100);
+    r.gb.focusField(fieldIdx(r, "bake"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().message, std::string("EMPTY PAD"));
+}
+
+TEST(bake_with_filter_env_marked_and_normalize_sounds_the_same_with_the_params_reset) {
+    Rig r;
+    bakeProgramSetup(r, 5);
+    r.gb.adjustField(fieldIdx(r, "ftype"), 1, false);
+    r.gb.adjustField(fieldIdx(r, "cutoff"), -12, false);
+    r.gb.adjustField(fieldIdx(r, "atk"), 3, false);   // 30 ms
+    r.gb.adjustField(fieldIdx(r, "sus"), -4, false);  // 80 %
+    const auto before = bakeHit(r, 5);
+    r.gb.fieldDefault(fieldIdx(r, "bwhat"));
+    r.gb.adjustField(fieldIdx(r, "bwhat"), 1, false);  // ALL
+    CHECK_EQ(fieldValue(r, "bwhat"), std::string("ALL"));
+    bakeWithEnter(r, "bake");
+    CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "atk"), std::string("0ms"));
+    CHECK_EQ(fieldValue(r, "sus"), std::string("100%"));
+    CHECK_EQ(fieldValue(r, "rel"), std::string("30ms"));
+    const auto after = bakeHit(r, 5);
+    CHECK(maxDiffOf(before, after) < 1e-4);
+    // con bnorm: el pico del sample horneado pasa a -1 dBFS (se oye mas fuerte o igual que antes)
+    r.gb.adjustField(fieldIdx(r, "bnorm"), 1, false);
+    bakeWithEnter(r, "bake");
+    const auto norm = bakeHit(r, 5);
+    CHECK(peakOf(norm) >= peakOf(after) - 1e-4f);
+}
+
+TEST(bake_jog_confirmation_on_the_mk2_cancels_on_turn_and_runs_on_release) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.render(2);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    focusOn(r, "bake");
+    const std::string name0 = r.gb.slotName(5);
+    r.press(Button::JOG_PRESS);  // actua al soltar: pide confirmacion
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("BAKE A06? JOG=OK"));
+    CHECK_EQ(r.gb.slotName(5), name0);
+    r.jog(1);  // girar cancela
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("BAKE A06? JOG=OK"));
+    // pulsar con giro (jog pulsado + giro) no es OK
+    r.down(Button::JOG_PRESS);
+    r.jogRaw(1);
+    r.up(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    settle(r);
+    CHECK_EQ(r.gb.slotName(5), name0);
+    CHECK(!r.gb.status().baking);
+    // pulsar de nuevo dos veces: hornea
+    focusOn(r, "bake");
+    r.press(Button::JOG_PRESS);
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.slotName(5), name0 + "~1");
+    CHECK_EQ(r.gb.status().message, std::string("BAKED A06"));
+    // la tecla del campo "quality" tambien pide confirmacion, con el nombre de la calidad
+    focusOn(r, "quality");
+    r.gb.adjustField(fieldIdx(r, "quality"), 3, false);
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("LO-FI A06? JOG=OK"));
+}
+
+TEST(unbake_restores_sample_and_params_bit_exactly_one_level_per_pad) {
+    Rig r;
+    bakeProgramSetup(r, 5);
+    r.gb.adjustField(fieldIdx(r, "tune"), 12, false);
+    r.gb.adjustField(fieldIdx(r, "mach"), 2, false);
+    const auto before = bakeHit(r, 5);
+    const auto info0 = r.gb.slotInfo(5);
+    const std::string name0 = r.gb.slotName(5);
+    bakeWithEnter(r, "bake");
+    CHECK(r.gb.slotInfo(5).frames != info0.frames);
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("JOG=UNDO"));
+    r.gb.selectSlot(6);  // otro pad: sin respaldo
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("-"));
+    r.gb.selectSlot(5);
+    r.gb.focusField(fieldIdx(r, "unbake"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().message, std::string("UNBAKED"));
+    CHECK_EQ(r.gb.slotName(5), name0);
+    CHECK_EQ(r.gb.slotInfo(5).frames, info0.frames);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    CHECK_EQ(fieldValue(r, "mach"), std::string("12/26"));
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("-"));
+    const auto after = bakeHit(r, 5);
+    CHECK(before == after);  // bit a bit
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().message, std::string("NOTHING TO UNBAKE"));
+    // un nuevo BAKE sustituye al respaldo; cargar otro sample en el pad lo invalida
+    bakeWithEnter(r, "bake");
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("JOG=UNDO"));
+    r.gb.loadTestKit(0);
+    r.render(2);
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("-"));
+}
+
+TEST(bake_quality_lofi_applies_lofi8_and_chaining_degrades_more) {
+    const int kPad = 0;  // kick: contenido tonal (en ruido el segundo paso suaviza y el error frente al original no crece)
+    std::vector<float> ref, orig, one, two;
+    {
+        Rig r;  // referencia: el pad con la maquina LOFI8 en vivo, sin hornear
+        bakeProgramSetup(r, kPad);
+        orig = bakeHit(r, kPad);
+        r.gb.adjustField(fieldIdx(r, "mach"), 7, false);  // GLOBAL(-1) + 7 = LOFI8
+        CHECK_EQ(fieldValue(r, "mach"), std::string("LOFI8"));
+        ref = bakeHit(r, kPad);
+    }
+    Rig r;
+    bakeProgramSetup(r, kPad);
+    r.gb.adjustField(fieldIdx(r, "quality"), 3, false);
+    CHECK_EQ(fieldValue(r, "quality"), std::string("LO-FI"));
+    bakeWithEnter(r, "quality");
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    CHECK(r.gb.slotName(kPad).size() > 2 && r.gb.slotName(kPad).substr(r.gb.slotName(kPad).size() - 2) == "~1");
+    one = bakeHit(r, kPad);
+    CHECK(maxDiffOf(ref, one) < 1e-4);
+    CHECK(errEnergyOf(orig, one) > 0.0);
+    bakeWithEnter(r, "quality");
+    two = bakeHit(r, kPad);
+    CHECK(errEnergyOf(orig, two) > errEnergyOf(orig, one) * 1.001);
+    CHECK_EQ(fieldValue(r, "mach"), std::string("CLEAN"));
+    // calidades: la maquina del pad cambia el nivel de degradacion HI-FI < LO-FI
+    Rig a;
+    bakeProgramSetup(a, kPad);
+    const auto o2 = bakeHit(a, kPad);
+    bakeWithEnter(a, "quality");  // HI-FI (por defecto)
+    const auto hi = bakeHit(a, kPad);
+    CHECK(errEnergyOf(o2, hi) > 0.0);
+    CHECK(errEnergyOf(o2, hi) < errEnergyOf(orig, one));
+}
+
+TEST(baked_sample_is_saved_with_the_project_and_the_original_is_not) {
+    Rig r;
+    Lib l("proj_bake");
+    r.gb.setMediaLibrary(l.lib);
+    bakeProgramSetup(r, 5);
+    r.gb.adjustField(fieldIdx(r, "tune"), 12, false);
+    const auto info0 = r.gb.slotInfo(5);
+    bakeWithEnter(r, "bake");
+    const auto info1 = r.gb.slotInfo(5);
+    const std::string name1 = r.gb.slotName(5);
+    CHECK(info1.frames < info0.frames);
+    CHECK(r.gb.status().project.dirty);
+    const auto baked = bakeHit(r, 5);
+    CHECK_EQ(r.gb.saveProject("bk"), std::string("bk"));
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    // El proyecto lleva un wav por slot con sample (16), con el sample horneado, no el original
+    int wavs = 0;
+    for (const auto& e : fs::recursive_directory_iterator(fs::path(l.projDir) / "bk"))
+        if (e.path().extension() == ".wav") ++wavs;
+    CHECK_EQ(wavs, 16);
+    // Se deshace (el original sigue en memoria) y se carga el proyecto: vuelve el horneado, sin respaldo
+    r.gb.focusField(fieldIdx(r, "unbake"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.slotInfo(5).frames, info0.frames);
+    CHECK(r.gb.loadProject("bk"));
+    settle(r);
+    r.render(4);
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(5);
+    CHECK_EQ(r.gb.slotInfo(5).frames, info1.frames);
+    CHECK_EQ(r.gb.slotName(5), name1);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+00.0"));
+    CHECK_EQ(fieldValue(r, "unbake"), std::string("-"));
+    const auto loaded = bakeHit(r, 5);
+    CHECK(maxDiffOf(baked, loaded) < 1e-5);
 }
 
 // ---------------------------------------------------------------------------

@@ -11,7 +11,8 @@
 //     jog (volumen), strip (afinación), destellos (también los de la secuencia), collectGarbage.
 //   - Acciones del anfitrión (play, stop...): cualquier hilo salvo el de audio.
 //   - Trabajador propio (se crea en setMediaLibrary): TODA la E/S y decodificación del browser y de los
-//     proyectos (listar carpetas, leer y decodificar WAV, preescucha, guardar/cargar proyectos, autosave).
+//     proyectos (listar carpetas, leer y decodificar WAV, preescucha, guardar/cargar proyectos, autosave) y el
+//     BAKE de pads (render offline con un Sampler temporal; se arranca solo aunque no haya biblioteca).
 //     Nunca ocurre en el hilo de audio ni en el callback MIDI: estos solo encolan trabajos. Orden de locks:
 //     ctlMu -> (smpMu | statusMu | qMu | jobMu); el trabajador no toma ctlMu con otro lock cogido.
 //
@@ -189,6 +190,9 @@ struct GrooveboxStatus {
     std::string message;
     // Paginas y pads
     int selectedSlot = 0;                 // slot seleccionado (absoluto 0..127)
+    bool baking = false;                  // BAKE / calidad rapida en curso (el trabajador renderiza; message = "BAKING...")
+    bool bakeTruncated = false;           // el ultimo BAKE se corto a 5 min ("BAKE: CORTADO A 5 MIN")
+    bool unbakeAvailable = false;        // el slot seleccionado tiene respaldo para UNBAKE
     StripMode stripMode = StripMode::Tune;
     bool levels16 = false;
     Levels16Type levels16Type = Levels16Type::Vel;

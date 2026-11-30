@@ -19,6 +19,7 @@
 #include "mk2/app/lcd_c.hpp"
 #include "mk2/app/mk2play_ui.hpp"
 #include "mk2/device.hpp"
+#include "mk2/engine/bake.hpp"
 #include "mk2/engine/kit_loader.hpp"
 #include "mk2/engine/sampler.hpp"
 #include "mk2/engine/test_kit.hpp"
@@ -367,8 +368,26 @@ struct Fnv {
     }
 };
 
+// BAKE: bits de "que hornear" (Ctl::bakeMask).
+constexpr int kBkTune = 1, kBkMach = 2, kBkFilt = 4, kBkTrim = 8, kBkEnv = 16;
+constexpr int kBkAll = kBkTune | kBkMach | kBkFilt | kBkTrim | kBkEnv;
+constexpr int kBkDefault = kBkTune | kBkMach | kBkTrim;
+// Combinaciones tipicas que recorre el campo `bwhat` (la primera es la de por defecto).
+constexpr int kBkPresets[] = {kBkDefault, kBkAll, kBkMach, kBkTune, kBkFilt, kBkTrim, kBkMach | kBkFilt,
+                              kBkTune | kBkMach | kBkFilt | kBkTrim, 0};
+constexpr int kBkPresetCount = static_cast<int>(sizeof kBkPresets / sizeof kBkPresets[0]);
+
+// Respaldo de un pad antes del ultimo BAKE (un nivel por pad). Protegido por smpMu.
+struct BakeUndo {
+    bool valid = false;
+    std::shared_ptr<const Sample> sample;
+    std::string name, src;
+    PadParams params;
+};
+
 struct ConfirmState {
-    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto
+    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad)
+    int slot = -1, arg = 0;
     std::string id, text;
     std::int64_t until = 0;
 };
@@ -403,11 +422,13 @@ struct BrowseState {
     int infoRate = 0, infoCh = 0;
 };
 
-enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName };
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake };
 struct Job {
     JobKind kind = JobKind::List;
     std::string id, name;
     int slot = 0, vel = 100, restoreSel = 0;
+    int quality = -1, bakeMask = 0;  // Bake: calidad rapida (-1 = BAKE normal) y "que hornear"
+    bool bakeNorm = false;
     bool play = false, projects = false;
     std::uint32_t gen = 0;
 };
@@ -465,6 +486,10 @@ struct Ctl {
     bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
     std::array<std::int64_t, 8> jogT{};  // instantes de los ultimos pasos del jog (anillo) para la aceleracion
     int jogTN = 0;                       // pasos registrados (acumulado; indice = jogTN % 8)
+    // BAKE (pagina PROGRAM): que hornear (kBk*), normalizar y calidad rapida elegida (0..3)
+    int bakeMask = kBkDefault;
+    bool bakeNorm = false;
+    int bakeQual = 0;
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -599,6 +624,7 @@ struct Groovebox::Impl {
     void storeSample(int slot, std::shared_ptr<const Sample> smp, const std::string& name, Rgb hue) {
         std::lock_guard<std::mutex> lk(smpMu);
         samples[static_cast<size_t>(slot)] = std::move(smp);
+        bakeUndo[static_cast<size_t>(slot)] = BakeUndo();  // cualquier cambio de sample invalida el respaldo del BAKE
         srcs[static_cast<size_t>(slot)].clear();
         names[static_cast<size_t>(slot)] = name;
         hues[static_cast<size_t>(slot)] = hue;
@@ -1518,6 +1544,89 @@ struct Groovebox::Impl {
             x.adjust = [this, s, setM](int d, Gran g) { setM(padParams[static_cast<size_t>(s)].machine + enumStep(d, g)); };
             x.setDefault = [setM] { setM(kMachineGlobal); };
             x.norm = [setM](double v) { setM(std::min(kMachineCount, static_cast<int>(v * (kMachineCount + 1))) - 1); };
+            f.push_back(std::move(x));
+        }
+        bakeFields(f, s);
+    }
+
+    // ---- BAKE (campos al FINAL de PROGRAM para no mover indices) ----
+    static std::string bakeMaskText(int mask) {
+        if (mask == kBkAll) return "ALL";
+        if (mask == 0) return "NONE";
+        static const struct {
+            int bit;
+            const char* t;
+        } k[] = {{kBkTune, "TUN"}, {kBkMach, "MCH"}, {kBkFilt, "FLT"}, {kBkTrim, "TRM"}, {kBkEnv, "ENV"}};
+        std::string r;
+        for (const auto& e : k)
+            if (mask & e.bit) r += (r.empty() ? "" : "+") + std::string(e.t);
+        return r;
+    }
+    BakeOptions bakeOptionsLocked() const {
+        BakeOptions o;
+        o.tune = (ctl.bakeMask & kBkTune) != 0;
+        o.mach = (ctl.bakeMask & kBkMach) != 0;
+        o.filt = (ctl.bakeMask & kBkFilt) != 0;
+        o.trim = (ctl.bakeMask & kBkTrim) != 0;
+        o.env = (ctl.bakeMask & kBkEnv) != 0;
+        o.normalize = ctl.bakeNorm;
+        return o;
+    }
+    bool unbakeAvailable(int slot) const {
+        if (slot < 0 || slot >= kSlots) return false;
+        std::lock_guard<std::mutex> lk(smpMu);
+        return bakeUndo[static_cast<size_t>(slot)].valid;
+    }
+    void bakeFields(std::vector<Field>& f, int s) {
+        {  // que hornear: recorre combinaciones tipicas; los 5 campos de abajo afinan bit a bit
+            Field x = mk("bwhat", "BkWhat", bakeMaskText(ctl.bakeMask));
+            x.adjust = [this](int d, Gran g) {
+                int i = -1;
+                for (int k = 0; k < kBkPresetCount; ++k)
+                    if (kBkPresets[k] == ctl.bakeMask) i = k;
+                if (i < 0) i = d > 0 ? -1 : kBkPresetCount;  // mascara a medida: entra por el extremo
+                i = std::min(std::max(i + enumStep(d, g), 0), kBkPresetCount - 1);
+                ctl.bakeMask = kBkPresets[i];
+            };
+            x.setDefault = [this] { ctl.bakeMask = kBkDefault; };
+            f.push_back(std::move(x));
+        }
+        auto bit = [&](const char* id, const char* label, int mask) {
+            Field x = mk(id, label, (ctl.bakeMask & mask) ? "ON" : "OFF");
+            x.adjust = [this, mask](int d, Gran) { ctl.bakeMask = d > 0 ? (ctl.bakeMask | mask) : (ctl.bakeMask & ~mask); };
+            x.setDefault = [this, mask] {
+                ctl.bakeMask = (kBkDefault & mask) ? (ctl.bakeMask | mask) : (ctl.bakeMask & ~mask);
+            };
+            f.push_back(std::move(x));
+        };
+        bit("btune", "BkTune", kBkTune);
+        bit("bmach", "BkMach", kBkMach);
+        bit("bfilt", "BkFilt", kBkFilt);
+        bit("btrim", "BkTrim", kBkTrim);
+        bit("benv", "BkEnv", kBkEnv);
+        {
+            Field x = mk("bnorm", "BkNorm", ctl.bakeNorm ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { ctl.bakeNorm = d > 0; };
+            x.setDefault = [this] { ctl.bakeNorm = false; };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("bake", "BAKE", baking.load() ? "BAKING..." : "JOG=BAKE");
+            x.enter = [this, s] { askBakeLocked(s, -1); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("quality", "Qual", bakeQualityName(ctl.bakeQual));
+            x.adjust = [this](int d, Gran g) {
+                ctl.bakeQual = std::min(std::max(ctl.bakeQual + enumStep(d, g), 0), kBakeQualityCount - 1);
+            };
+            x.setDefault = [this] { ctl.bakeQual = 0; };
+            x.enter = [this, s] { askBakeLocked(s, ctl.bakeQual); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("unbake", "Unbake", unbakeAvailable(s) ? "JOG=UNDO" : "-");
+            x.enter = [this, s] { doUnbakeLocked(s); };
             f.push_back(std::move(x));
         }
     }
@@ -2479,7 +2588,8 @@ struct Groovebox::Impl {
         m.padName = nameAt(ps.selectedSlot);
         m.vel = rt.lastVel;
         m.levels16 = ps.levels16;
-        m.message = !ps.confirm.empty() ? ps.confirm : (now < rt.msgUntil ? rt.tempMsg : std::string());
+        m.message = !ps.confirm.empty() ? ps.confirm
+                    : (baking.load() ? std::string("BAKING...") : (now < rt.msgUntil ? rt.tempMsg : std::string()));
         if (m.mode == Mode::Browse) {
             m.bNoLib = ps.bl.noLib;
             m.bLoading = ps.bl.loading;
@@ -2574,6 +2684,9 @@ struct Groovebox::Impl {
             s.meterR = cache.meterR;
             s.clip = cache.clip;
         }
+        s.baking = baking.load();
+        s.bakeTruncated = bakeCut.load();
+        if (s.baking) s.message = "BAKING...";
         const EngineStatus est = engine.snapshotStatus();
         s.transport = est.transport;
         s.bpm = est.tempo;
@@ -2610,6 +2723,7 @@ struct Groovebox::Impl {
             std::lock_guard<std::mutex> lk(ctlMu);
             s.volumeDb = ctl.volDb;
             s.selectedSlot = ctl.selectedSlot;
+            s.unbakeAvailable = unbakeAvailable(ctl.selectedSlot);
             s.stripMode = ctl.strip;
             s.levels16 = ctl.levels16;
             s.levels16Type = ctl.lv16;
@@ -2713,6 +2827,7 @@ struct Groovebox::Impl {
             case JobKind::Save: doSave(j.id, false, 1500, false); break;
             case JobKind::LoadProject: lastLoadOk = doLoadProject(j.id); break;
             case JobKind::AutoName: refreshAutoName(); break;
+            case JobKind::Bake: jobBake(j); break;
             case JobKind::Autosave: {
                 bool need;
                 {
@@ -3055,10 +3170,159 @@ struct Groovebox::Impl {
     void runConfirmLocked() {
         const ConfirmState c = ctl.confirm;
         ctl.confirm = ConfirmState();
+        if (c.kind == 3 || c.kind == 4) {
+            postBakeLocked(c.slot, c.kind == 4 ? c.arg : -1);
+            return;
+        }
         Job j;
         j.id = c.id;
         j.kind = c.kind == 1 ? JobKind::Save : JobKind::LoadProject;
         post(std::move(j));
+    }
+
+    // ---- BAKE: confirmacion, trabajo del trabajador y UNBAKE ----
+    // Primera pulsacion: pide confirmacion ("BAKE A06? JOG=OK"). Con la confirmacion ya pedida para el mismo
+    // campo (tablet: segundo ENTER; el jog del MK2 la resuelve en confirmIntercept) lanza el BAKE.
+    void askBakeLocked(int slot, int quality) {
+        const int kind = quality < 0 ? 3 : 4;
+        if (ctl.confirm.kind == kind && ctl.confirm.slot == slot && ctl.confirm.arg == quality && clock() <= ctl.confirm.until) {
+            runConfirmLocked();
+            return;
+        }
+        if (baking.load()) {
+            say("BAKING...");
+            return;
+        }
+        if (!sampleAt(slot)) {
+            say("EMPTY PAD");
+            return;
+        }
+        ctl.confirm = ConfirmState();
+        ctl.confirm.kind = kind;
+        ctl.confirm.slot = slot;
+        ctl.confirm.arg = quality;
+        ctl.confirm.text = std::string(quality < 0 ? "BAKE" : bakeQualityName(quality)) + " " + slotLabel(slot) + "? JOG=OK";
+        ctl.confirm.until = clock() + kConfirmNs;
+        say(ctl.confirm.text);
+    }
+    void postBakeLocked(int slot, int quality) {
+        if (baking.exchange(true)) {
+            say("BAKING...");
+            return;
+        }
+        Job j;
+        j.kind = JobKind::Bake;
+        j.slot = slot;
+        j.quality = quality;
+        j.bakeMask = ctl.bakeMask;
+        j.bakeNorm = ctl.bakeNorm;
+        say("BAKING...");
+        startWorker();  // el BAKE no depende de que haya biblioteca
+        post(std::move(j));
+    }
+    // Render offline en el trabajador (nunca en el hilo de audio ni en el callback MIDI).
+    void jobBake(const Job& j) {
+        struct Done {  // baking = false pase lo que pase
+            std::atomic<bool>& b;
+            ~Done() { b.store(false); }
+        } done{baking};
+        const int slot = j.slot;
+        std::shared_ptr<const Sample> src;
+        PadParams pad;
+        MachineParams gm;
+        std::string name, srcPath;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            src = sampleAt(slot);
+            pad = padParams[static_cast<size_t>(slot)];
+            gm = ctl.mach;
+            name = nameAt(slot);
+            std::lock_guard<std::mutex> sl(smpMu);
+            srcPath = srcs[static_cast<size_t>(slot)];
+        }
+        if (!src) {
+            say("EMPTY PAD");
+            return;
+        }
+        const PadParams padBefore = pad;
+        BakeOptions o;
+        o.tune = (j.bakeMask & kBkTune) != 0;
+        o.mach = (j.bakeMask & kBkMach) != 0;
+        o.filt = (j.bakeMask & kBkFilt) != 0;
+        o.trim = (j.bakeMask & kBkTrim) != 0;
+        o.env = (j.bakeMask & kBkEnv) != 0;
+        o.normalize = j.bakeNorm;
+        if (j.quality >= 0) {  // calidad rapida: SOLO la maquina de la calidad (ademas de TUNE/FILT/TRIM si estan marcados)
+            pad.machine = bakeQualityMachine(j.quality, gm);
+            o.mach = true;
+            o.env = false;
+        }
+        std::string err;
+        bool cut = false;
+        std::shared_ptr<Sample> out = bakeRender(src, pad, gm, rate.load(), o, err, &cut);
+        if (!out) {
+            say("BAKE FAILED: " + err);
+            return;
+        }
+        out->name = bakeNextName(name);
+        const size_t oldFrames = src->frames(), newFrames = out->frames();
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (sampleAt(slot) != src) {  // mientras tanto se cargo otra cosa en el pad
+                say("BAKE CANCELLED");
+                return;
+            }
+            PadParams np = padParams[static_cast<size_t>(slot)];
+            bakeResetParams(np, o, oldFrames, newFrames);
+            std::shared_ptr<const Sample> fresh = out;
+            if (!engine.sampler().setSample(slot, fresh)) {
+                failLocked("COLA LLENA");
+                return;
+            }
+            padParams[static_cast<size_t>(slot)] = np;
+            engine.sampler().setPadParams(slot, np);
+            storeSample(slot, fresh, out->name, hueAt(slot));
+            {
+                std::lock_guard<std::mutex> sl(smpMu);
+                BakeUndo& u = bakeUndo[static_cast<size_t>(slot)];
+                u.valid = true;
+                u.sample = src;
+                u.name = name;
+                u.src = srcPath;
+                u.params = padBefore;
+            }
+            bakeCut = cut;
+            say(cut ? std::string("BAKE: CORTADO A 5 MIN") : "BAKED " + slotLabel(slot));
+        }
+        engine.sampler().collectGarbage();
+    }
+
+    // UNBAKE: restaura el sample y los PadParams de antes del ultimo BAKE (ctlMu tomado).
+    void doUnbakeLocked(int slot) {
+        BakeUndo u;
+        {
+            std::lock_guard<std::mutex> lk(smpMu);
+            if (slot < 0 || slot >= kSlots || !bakeUndo[static_cast<size_t>(slot)].valid) u.valid = false;
+            else u = bakeUndo[static_cast<size_t>(slot)];
+        }
+        if (!u.valid) {
+            say("NOTHING TO UNBAKE");
+            return;
+        }
+        if (baking.load()) {
+            say("BAKING...");
+            return;
+        }
+        if (!engine.sampler().setSample(slot, u.sample)) {
+            failLocked("COLA LLENA");
+            return;
+        }
+        padParams[static_cast<size_t>(slot)] = u.params;
+        engine.sampler().setPadParams(slot, u.params);
+        storeSample(slot, u.sample, u.name, hueAt(slot));  // limpia el respaldo (un solo nivel)
+        setSrc(slot, u.src);
+        say("UNBAKED");
+        engine.sampler().collectGarbage();
     }
     // true = el evento se consume (es el "OK" del jog).
     bool confirmIntercept(const Event& e) {
@@ -3260,6 +3524,10 @@ struct Groovebox::Impl {
             }
             ctl.mach = m;
             applyMachine();
+        }
+        {  // el respaldo del BAKE no sobrevive a cargar otro proyecto
+            std::lock_guard<std::mutex> lk(smpMu);
+            for (BakeUndo& u : bakeUndo) u = BakeUndo();
         }
         std::array<const ProjectSlot*, kSlots> by{};
         for (const ProjectSlot& s : d.slots) by[static_cast<size_t>(s.slot)] = &s;
@@ -3511,6 +3779,9 @@ struct Groovebox::Impl {
     std::array<Rgb, kSlots> hues;
     std::array<std::shared_ptr<const Sample>, kSlots> samples;
     std::array<std::string, kSlots> names;
+    std::array<BakeUndo, kSlots> bakeUndo;  // smpMu
+    std::atomic<bool> baking{false};
+    std::atomic<bool> bakeCut{false};  // el ultimo BAKE se corto por el limite de 5 min
     UiRt rt;
     std::thread uiThread;
     std::atomic<bool> uiRun{false};

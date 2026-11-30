@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "mk2/engine/bake.hpp"
 #include "mk2/engine/kit_loader.hpp"
 #include "mk2/engine/sample.hpp"
 #include "mk2/engine/sampler.hpp"
@@ -33,15 +34,17 @@ using namespace mk2;
 static std::atomic<bool> g_countAllocs{false};
 static std::atomic<long> g_allocCount{0};
 static std::atomic<long> g_freeCount{0};
+// Un hilo con esto activo no cuenta (el trabajador del BAKE: sus reservas no son las del hilo de audio).
+static thread_local bool t_skipCount = false;
 
 void* operator new(std::size_t n) {
-    if (g_countAllocs.load(std::memory_order_relaxed)) g_allocCount.fetch_add(1);
+    if (g_countAllocs.load(std::memory_order_relaxed) && !t_skipCount) g_allocCount.fetch_add(1);
     void* p = std::malloc(n ? n : 1);
     if (!p) throw std::bad_alloc();
     return p;
 }
 void operator delete(void* p) noexcept {
-    if (p && g_countAllocs.load(std::memory_order_relaxed)) g_freeCount.fetch_add(1);
+    if (p && g_countAllocs.load(std::memory_order_relaxed) && !t_skipCount) g_freeCount.fetch_add(1);
     std::free(p);
 }
 void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
@@ -2132,6 +2135,315 @@ TEST(perf_32_voices_machine_12_26_with_pad_filter) {
     const double d = perfMachine(customMach(30000.0f, 10, MachineInterp::Herm, true, 6000.0f, 60.0f, true), false,
                                  "maquina CUSTOM completa (AA, HERM, dither)");
     CHECK(d < 0.25);
+}
+
+// ---------------------------------------------------------------------------
+// BAKE (M1.3): render offline de un pad
+// ---------------------------------------------------------------------------
+namespace {
+
+// Un golpe en vivo (slot 0, vel 127) con el Sampler normal; devuelve L y R.
+Out liveHit(const std::shared_ptr<Sample>& s, const PadParams& p, const MachineParams* gm, int frames) {
+    Rig g;
+    g.sm.setSample(0, s);
+    g.sm.setPadParams(0, p);
+    if (gm) g.sm.setMachine(*gm);
+    g.sm.noteOn(0, 127);
+    return g.run(frames);
+}
+
+// Pico del error entre el sample horneado y el golpe en vivo (L, compensando el -3 dB del pan central en mono).
+double bakeVsLive(const std::shared_ptr<Sample>& s, const PadParams& p, const MachineParams& gm, const BakeOptions& o,
+                  size_t* bakedFrames = nullptr) {
+    std::string err;
+    auto b = bakeRender(s, p, gm, kSr, o, err);
+    CHECK(b != nullptr);
+    if (!b) return 1e9;
+    const size_t n = b->frames();
+    if (bakedFrames) *bakedFrames = n;
+    const Out live = liveHit(s, p, &gm, static_cast<int>(n) + 512);
+    const double k = s->channels == 1 ? 1.0 / 0.70710678118654752 : 1.0;
+    double worst = 0.0;
+    const int ch = b->channels;
+    for (size_t i = 0; i < n; ++i) {
+        worst = std::max(worst, std::fabs(b->data[i * static_cast<size_t>(ch)] - live.l[i] * k));
+        if (ch == 2) worst = std::max(worst, std::fabs(b->data[i * 2 + 1] - live.r[i] * k));
+    }
+    // Tras el ultimo frame horneado la voz del motor ya no suena
+    for (size_t i = n; i < n + 512; ++i) CHECK(live.l[i] == 0.0f && live.r[i] == 0.0f);
+    return worst;
+}
+
+double dbOf(double v) { return 20.0 * std::log10(std::max(v, 1e-12)); }
+
+}  // namespace
+
+TEST(bake_clean_with_nothing_to_change_is_identical_and_same_level_mono_and_stereo) {
+    for (int ch : {1, 2}) {
+        auto s = makeNoise(kSr / 2, 0.5f, 3u, ch);
+        PadParams p;
+        BakeOptions o;
+        std::string err;
+        auto b = bakeRender(s, p, MachineParams(), kSr, o, err);
+        CHECK(b != nullptr);
+        if (!b) continue;
+        CHECK_EQ(b->frames(), s->frames());
+        CHECK_EQ(b->channels, ch);
+        CHECK_EQ(b->sampleRate, kSr);
+        double worst = 0.0, e1 = 0.0, e2 = 0.0;
+        for (size_t i = 0; i < s->data.size(); ++i) {
+            worst = std::max(worst, static_cast<double>(std::fabs(b->data[i] - s->data[i])));
+            e1 += static_cast<double>(s->data[i]) * s->data[i];
+            e2 += static_cast<double>(b->data[i]) * b->data[i];
+        }
+        CHECK(dbOf(worst) < -90.0);
+        CHECK(std::fabs(dbOf(std::sqrt(e2 / e1))) < 0.001);  // mismo nivel
+        // La ganancia, el pan, la velocidad y el ADSR del pad no se hornean (se reinician al hornear solo lo marcado)
+        PadParams q;
+        q.gainDb = -12.0f;
+        q.pan = 0.7f;
+        q.velSens = 1.0f;
+        auto b2 = bakeRender(s, q, MachineParams(), kSr, o, err);
+        CHECK(b2 && b2->data == b->data);
+    }
+}
+
+TEST(bake_tune_plus_12_halves_the_duration_and_resets_the_params) {
+    auto s = makeNoise(kSr, 0.3f, 4u, 1);
+    PadParams p;
+    p.tuneSemis = 12.0f;
+    p.sampleStart = 1000;
+    p.sampleEnd = 9000;
+    p.machine = 2;
+    p.filterType = FilterType::LP;
+    p.attackMs = 5.0f;
+    BakeOptions o;
+    o.trim = false;
+    o.mach = false;
+    std::string err;
+    auto b = bakeRender(s, p, MachineParams(), kSr, o, err);
+    CHECK(b != nullptr);
+    if (!b) return;
+    CHECK_EQ(b->frames(), s->frames() / 2);
+    PadParams r = p;
+    bakeResetParams(r, o, s->frames(), b->frames());
+    CHECK(r.tuneSemis == 0.0f);
+    CHECK_EQ(r.machine, 2);                      // no marcado: se conserva
+    CHECK(r.filterType == FilterType::LP);        // no marcado
+    CHECK_EQ(r.sampleStart, 500u);                // el trim sin hornear se reescala a la nueva duracion
+    CHECK_EQ(r.sampleEnd, 4500u);
+    CHECK(r.attackMs == 5.0f);
+    // Con todo marcado, todo vuelve a neutro
+    BakeOptions all;
+    all.filt = all.env = true;
+    PadParams r2 = p;
+    r2.sustain = 0.4f;
+    r2.releaseMs = 700.0f;
+    bakeResetParams(r2, all, s->frames(), b->frames());
+    CHECK(r2.tuneSemis == 0.0f && r2.machine == kMachineClean && r2.filterType == FilterType::Off);
+    CHECK(r2.sampleStart == 0u && r2.sampleEnd == 0u);
+    CHECK(r2.attackMs == 0.0f && r2.decayMs == 0.0f && r2.sustain == 1.0f && r2.releaseMs == 30.0f);
+    // Otra frecuencia de origen: sale a la del motor
+    auto s44 = makeNoise(44100, 0.3f, 5u, 2);
+    s44->sampleRate = 44100;
+    auto c = bakeRender(s44, PadParams(), MachineParams(), kSr, BakeOptions(), err);
+    CHECK(c && c->sampleRate == kSr && c->channels == 2);
+    if (c) CHECK(std::llabs(static_cast<long long>(c->frames()) - 48000) <= 1);
+}
+
+TEST(bake_matches_the_live_engine_sample_by_sample) {
+    const MachineParams clean;
+    BakeOptions o;
+    o.filt = true;
+    o.env = true;
+    for (int ch : {1, 2}) {
+        auto s = makeNoise(kSr / 4, 0.3f, 11u, ch);
+        // 12/26 simple
+        PadParams p;
+        p.machine = 1;
+        CHECK(bakeVsLive(s, p, clean, o) < 2e-6);
+        // 12/26 con tune, filtro con envolvente y ADSR
+        PadParams q;
+        q.machine = 1;
+        q.tuneSemis = 4.3f;
+        q.filterType = FilterType::LP;
+        q.cutoffHz = 3000.0f;
+        q.reso = 0.4f;
+        q.filterEnvAmt = 1.5f;
+        q.attackMs = 12.0f;
+        q.decayMs = 60.0f;
+        q.sustain = 0.6f;
+        q.sampleStart = 500;
+        q.sampleEnd = 9000;
+        CHECK(bakeVsLive(s, q, clean, o) < 2e-6);
+        // maquina global (12/40) heredada por el pad, y CUSTOM (11025 Hz / 12 bits / LIN / AA)
+        PadParams g;
+        const MachineParams g1240 = machinePreset(2).p;
+        CHECK(bakeVsLive(s, g, g1240, o) < 2e-6);
+        MachineParams gm;
+        PadParams cu;
+        cu.machine = bakeQualityMachine(2, gm);
+        CHECK_EQ(cu.machine, kMachineCustom);
+        CHECK(bakeVsLive(s, cu, gm, o) < 2e-6);
+    }
+    // Pad NoteOn con ENV: el release cabe al final del sample (termina cerca de 0)
+    auto s = makeNoise(kSr, 0.3f, 12u, 1);
+    PadParams n;
+    n.mode = PadParams::NoteOn;
+    n.releaseMs = 100.0f;
+    std::string err;
+    auto b = bakeRender(s, n, clean, kSr, o, err);
+    CHECK(b != nullptr);
+    if (b) {
+        CHECK(std::llabs(static_cast<long long>(b->frames()) - static_cast<long long>(s->frames())) <= 2);
+        CHECK(std::fabs(b->data.back()) < 1e-3f);
+        CHECK(std::fabs(b->data[b->data.size() - 2400]) < std::fabs(s->data[s->data.size() - 2400]));  // a mitad del release
+    }
+}
+
+TEST(bake_env_off_ignores_the_adsr_and_normalize_and_trim_work) {
+    auto s = makeNoise(kSr / 2, 0.2f, 13u, 1);
+    PadParams p;
+    p.attackMs = 200.0f;
+    p.sustain = 0.2f;
+    p.decayMs = 100.0f;
+    p.gainDb = -20.0f;
+    BakeOptions o;
+    std::string err;
+    auto off = bakeRender(s, p, MachineParams(), kSr, o, err);
+    CHECK(off != nullptr);
+    if (off) {
+        double worst = 0.0;
+        for (size_t i = 0; i < s->data.size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(off->data[i] - s->data[i])));
+        CHECK(dbOf(worst) < -90.0);
+    }
+    o.env = true;
+    auto on = bakeRender(s, p, MachineParams(), kSr, o, err);
+    CHECK(on != nullptr);
+    if (on) CHECK(std::fabs(on->data[10]) < std::fabs(s->data[10]) * 0.2f + 1e-4f);  // el ataque de 200 ms apenas ha empezado
+    // normalizar: pico a -1 dBFS
+    o = BakeOptions();
+    o.normalize = true;
+    auto nm = bakeRender(s, p, MachineParams(), kSr, o, err);
+    CHECK(nm != nullptr);
+    if (nm) {
+        float pk = 0.0f;
+        for (float v : nm->data) pk = std::max(pk, std::fabs(v));
+        CHECK_NEAR(dbOf(pk), -1.0, 0.01);
+    }
+    // trim: solo el tramo marcado
+    PadParams t;
+    t.sampleStart = 1000;
+    t.sampleEnd = 5000;
+    o = BakeOptions();
+    auto tr = bakeRender(s, t, MachineParams(), kSr, o, err);
+    CHECK(tr != nullptr);
+    if (tr) {
+        CHECK_EQ(tr->frames(), static_cast<size_t>(4000));
+        CHECK_NEAR(tr->data[0], s->data[1000], 1e-6);
+    }
+    // inicio >= fin o sample vacio: error, no crash
+    t.sampleStart = 7000;
+    t.sampleEnd = 6000;
+    CHECK(bakeRender(s, t, MachineParams(), kSr, o, err) == nullptr && !err.empty());
+    CHECK(bakeRender(nullptr, t, MachineParams(), kSr, o, err) == nullptr);
+    // nombres
+    CHECK(bakeNextName("kick") == "kick~1");
+    CHECK(bakeNextName("kick~1") == "kick~2");
+    CHECK(bakeNextName("kick~9") == "kick~10");
+    CHECK(bakeNextName("a~b") == "a~b~1");
+}
+
+TEST(bake_over_5_minutes_is_cut_and_reported) {
+    auto big = makeConst(static_cast<size_t>(kSr) * 301, 0.2f);
+    std::string err;
+    bool cut = false;
+    auto b = bakeRender(big, PadParams(), MachineParams(), kSr, BakeOptions(), err, &cut);
+    CHECK(b != nullptr && cut);
+    if (b) CHECK_EQ(b->frames(), static_cast<size_t>(kSr) * 300);
+    auto ok = makeConst(kSr, 0.2f);
+    CHECK(bakeRender(ok, PadParams(), MachineParams(), kSr, BakeOptions(), err, &cut) != nullptr && !cut);
+}
+
+TEST(bake_quality_presets_and_chaining_degrade_more) {
+    MachineParams g;
+    CHECK_EQ(bakeQualityMachine(0, g), 4);
+    CHECK_EQ(bakeQualityMachine(1, g), 5);
+    CHECK_EQ(bakeQualityMachine(3, g), 6);
+    CHECK(g.preset == kMachineClean);  // solo LONG toca los campos globales
+    CHECK_EQ(bakeQualityMachine(2, g), kMachineCustom);
+    CHECK(g.rate == 11025.0f && g.bits == 12 && g.interp == MachineInterp::Lin && g.aa && g.outLpHz == 4800.0f);
+    auto s = makeSine(kSr / 2, 1500.0, 0.25f);  // contenido tonal (el ruido blanco se decorrela y no sirve para medir el error)
+    {
+        auto s2 = makeSine(kSr / 2, 3500.0, 0.25f);
+        for (size_t i = 0; i < s->data.size(); ++i) s->data[i] += s2->data[i];
+    }
+    BakeOptions o;
+    o.tune = o.trim = false;
+    o.mach = true;
+    std::string err;
+    MachineParams gm;
+    PadParams p;
+    p.machine = bakeQualityMachine(3, gm);  // LO-FI = lofi8
+    auto one = bakeRender(s, p, gm, kSr, o, err);
+    CHECK(one != nullptr);
+    if (!one) return;
+    // = lofi8 aplicado en vivo
+    CHECK(bakeVsLive(s, p, gm, o) < 2e-6);
+    auto two = bakeRender(one, p, gm, kSr, o, err);
+    CHECK(two != nullptr);
+    if (!two) return;
+    auto errEnergy = [&](const std::shared_ptr<Sample>& x) {
+        double e = 0.0;
+        for (size_t i = 0; i < s->data.size() && i < x->data.size(); ++i) {
+            const double d = static_cast<double>(x->data[i]) - s->data[i];
+            e += d * d;
+        }
+        return e;
+    };
+    CHECK(errEnergy(one) > 0.0);
+    CHECK(errEnergy(two) > errEnergy(one) * 1.01);
+}
+
+TEST(bake_offline_render_does_not_allocate_in_the_audio_thread_before_during_and_after) {
+    Rig g;
+    for (int i = 0; i < 4; ++i) g.sm.setSample(i, makeNoise(kSr, 0.1f, static_cast<uint32_t>(i + 1), 1 + i % 2));
+    std::vector<float> buf(kBlock * 2);
+    g.sm.render(buf.data(), kBlock);
+    auto big = makeNoise(20 * kSr, 0.3f, 99u, 2);
+    std::atomic<bool> finished{false};
+    std::atomic<bool> okBake{false};
+    std::atomic<bool> go{false};
+    std::thread worker([&] {
+        t_skipCount = true;  // el trabajador del BAKE reserva memoria; el hilo de audio no
+        while (!go.load()) std::this_thread::yield();
+        BakeOptions o;
+        o.filt = o.env = true;
+        std::string err;
+        PadParams p;
+        p.machine = 2;
+        p.tuneSemis = -5.0f;
+        auto b = bakeRender(big, p, machinePreset(1).p, kSr, o, err);
+        okBake = b && b->frames() > 0;
+        finished = true;
+    });
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    go = true;
+    long blocks = 0;
+    while (!finished.load() || blocks < 50) {  // durante el BAKE y despues
+        g.sm.noteOn(static_cast<int>(blocks % 4), 100);
+        g.sm.render(buf.data(), kBlock);
+        ++blocks;
+    }
+    g_countAllocs = false;
+    worker.join();
+    CHECK(okBake.load());
+    CHECK(blocks >= 50);
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    g.sm.collectGarbage();
 }
 
 // ---------------------------------------------------------------------------
