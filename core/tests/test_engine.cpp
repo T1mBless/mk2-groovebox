@@ -1186,6 +1186,69 @@ TEST(sampler_slot_pitch_bend_affects_active_and_new_voices_smoothly) {
     CHECK(!Sampler().setSlotPitchBend(kSlots, 1.0f));
 }
 
+TEST(sampler_hit_tune_plus_minus_48_and_extreme_read_step_are_stable) {
+    // +48 st = x16 (2^4): 4800 frames duran 300; -48 st = /16: duran 76800
+    {
+        Rig g;
+        g.sm.setSample(0, makeConst(4800, 0.5f));
+        HitMods m;
+        m.tune = 48;
+        g.sm.noteOn(0, 127, m);
+        CHECK_NEAR(static_cast<double>(countSounding(g.run(6000).l)), 300.0, 4.0);
+    }
+    {
+        Rig g;
+        g.sm.setSample(0, makeConst(4800, 0.5f));
+        HitMods m;
+        m.tune = -48;
+        g.sm.noteOn(0, 127, m);
+        CHECK_NEAR(static_cast<double>(countSounding(g.run(80000).l)), 76800.0, 40.0);
+    }
+    // Mas alla de +-48 se recorta
+    {
+        Rig g;
+        g.sm.setSample(0, makeConst(4800, 0.5f));
+        HitMods m;
+        m.tune = 100;
+        g.sm.noteOn(0, 127, m);
+        CHECK_NEAR(static_cast<double>(countSounding(g.run(6000).l)), 300.0, 4.0);
+    }
+    // Caso extremo: tune del pad +24, golpe +48 y bend +24 = 2^8 muestras por frame de salida, estereo y
+    // con filtro. Debe seguir finito, acotado, sin lecturas fuera del sample y sin reservas.
+    Rig g;
+    g.sm.setSample(0, makeNoise(kSr, 0.9f, 7, 2));
+    g.sm.setSample(1, makeNoise(kSr / 100, 0.9f, 9, 1));  // sample muy corto: el paso salta mas que su longitud
+    PadParams p;
+    p.tuneSemis = 24.0f;
+    p.filterType = FilterType::LP;
+    p.cutoffHz = 3000.0f;
+    g.sm.setPadParams(0, p);
+    g.sm.setSlotPitchBend(0, 24.0f);
+    std::vector<float> buf(kBlock * 2);
+    g.sm.render(buf.data(), kBlock);
+    HitMods m;
+    m.tune = 48;
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    bool finite = true;
+    float peak = 0.0f;
+    for (int b = 0; b < 60; ++b) {
+        g.sm.noteOn(b % 2, 127, m);
+        g.sm.render(buf.data(), kBlock);
+        for (float x : buf) {
+            if (!std::isfinite(x)) finite = false;
+            peak = std::max(peak, std::fabs(x));
+        }
+    }
+    g_countAllocs = false;
+    CHECK(finite);
+    CHECK(peak <= 1.0f);
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    g.sm.collectGarbage();
+}
+
 TEST(sampler_filter_mods_and_bend_do_not_allocate) {
     Rig g;
     for (int i = 0; i < 8; ++i) g.sm.setSample(i, makeNoise(kSr, 0.1f, static_cast<uint32_t>(i + 1), 1 + i % 2));

@@ -255,6 +255,15 @@ class Mk2Ui(
         cmd { setLevels16Type(next) }
     }
 
+    /** Escala de 16 LEVELS TUNE por id (ver [SCALES]); la tónica y la octava se editan con los campos de MAIN. */
+    fun setScale(id: String) = cmd { setScale(id) }
+
+    fun setRoot(root: Int) = cmd { setRoot(root) }
+
+    fun setOct(oct: Int) = cmd { setOct(oct) }
+
+    fun setLevels16Type(type: String) = cmd { setLevels16Type(type) }
+
     var eraseHeld by mutableStateOf(false)
         private set
 
@@ -400,6 +409,14 @@ class Mk2Ui(
         const val PREF_LOG = "log_touches"
         val WINDOWS = listOf(0, 5, 10, 15)
         val LEVELS16_TYPES = listOf("vel", "tune", "filter", "decay")
+        /** Escalas de 16 LEVELS TUNE: id del núcleo (statusJson().scale) y nombre en el menú. Mismo orden que el núcleo. */
+        val SCALES = listOf(
+            "chromatic" to "CHROMATIC", "major" to "MAJOR", "minor" to "MINOR", "harmonic_minor" to "HARM MIN",
+            "melodic_minor" to "MEL MIN", "dorian" to "DORIAN", "phrygian" to "PHRYGIAN", "lydian" to "LYDIAN",
+            "mixolydian" to "MIXOLYD", "locrian" to "LOCRIAN", "penta_major" to "PENTA MAJ", "penta_minor" to "PENTA MIN",
+            "blues" to "BLUES", "hirajoshi" to "HIRAJOSHI", "whole_tone" to "WHOLE TONE",
+        )
+        val ROOT_NAMES = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
         const val POLL_MS = 33L
         const val FLASH_MS = 120L
         const val WAVE_BUCKETS = 128

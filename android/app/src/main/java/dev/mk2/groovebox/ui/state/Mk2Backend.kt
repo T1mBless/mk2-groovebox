@@ -26,6 +26,9 @@ interface Mk2Backend {
     fun clearSequence()
     fun toggleLevels16()
     fun setLevels16Type(type: String)
+    fun setScale(id: String)
+    fun setRoot(root: Int)
+    fun setOct(oct: Int)
     fun setErase(held: Boolean)
     fun setBank(bank: Int)
     fun setBpm(bpm: Double)
@@ -64,6 +67,9 @@ object NativeBackend : Mk2Backend {
     override fun clearSequence() = NativeBridge.clearSequence()
     override fun toggleLevels16() = NativeBridge.toggleLevels16()
     override fun setLevels16Type(type: String) = NativeBridge.setLevels16Type(type)
+    override fun setScale(id: String) = NativeBridge.setScale(id)
+    override fun setRoot(root: Int) = NativeBridge.setRoot(root)
+    override fun setOct(oct: Int) = NativeBridge.setOct(oct)
     override fun setErase(held: Boolean) = NativeBridge.setErase(held)
     override fun setBpm(bpm: Double) = NativeBridge.setBpm(bpm)
     override fun setMode(mode: String) = NativeBridge.setMode(mode)
@@ -101,6 +107,9 @@ object FakeBackend : Mk2Backend {
     override fun clearSequence() {}
     override fun toggleLevels16() {}
     override fun setLevels16Type(type: String) {}
+    override fun setScale(id: String) {}
+    override fun setRoot(root: Int) {}
+    override fun setOct(oct: Int) {}
     override fun setErase(held: Boolean) {}
     override fun setBpm(bpm: Double) {}
     override fun setMode(mode: String) {}

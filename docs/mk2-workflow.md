@@ -31,7 +31,7 @@ Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2
 | **COPY** (mantener) + pad A + pad B | Copiar el pad A (sample y parámetros) al B. En SEQ, copiar un compás |
 | **ERASE** (mantener) + pad | Borrar ese pad de la secuencia mientras suena. En parado, borra todos sus eventos |
 | **PAD MUTE** | Modo mute: los pads se silencian o activan y el LED lo refleja |
-| **16 LEVELS** | El último pad se reparte en los 16 con velocity creciente. Con SHIFT, por afinación (tipo teclado) |
+| **16 LEVELS** | El último pad se reparte en los 16 pads. SHIFT+16 LEVELS recorre los tipos VEL / TUNE / FILTER / DECAY. En TUNE, los pads siguen una **escala** (15: cromática, mayor, menores, modos, pentatónicas, blues, hirajoshi, tonos enteros) con **root** y **octava** (campos `scale`, `root` y `oct` de MAIN); la tónica se ilumina en blanco |
 | **FULL LEVEL** | Velocity 127 (ya funciona) |
 | **NOTE REPEAT** (+ strip = rejilla) | Ya funciona |
 | **QUANTIZE** | Página TC: rejilla, swing e intensidad. **TC ON/OFF** lo activa o desactiva |

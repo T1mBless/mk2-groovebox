@@ -66,11 +66,14 @@ struct PadParams {
 };
 
 // Modificadores por golpe (se graban con el evento de la secuencia).
-//   tune:   semitonos -24..+24 sobre el tune del pad (0 = sin cambio)
+//   tune:   semitonos -48..+48 (kMaxHitTune) sobre el tune del pad (0 = sin cambio). Con el tune del pad
+//           (+-24) y el bend (+-24) el paso de lectura llega a 2^8; Hermite lee con indices acotados.
 //   cutoff: 0 = el del pad; 1..255 = corte absoluto en escala log de 40 Hz a 18 kHz. Si el pad tiene
 //           el filtro en Off, el golpe se filtra como LP.
 //   length: 0 = completo; 1..255 = fraccion (length/255) de la duracion del sample, tras la cual hay
 //           un release de 10 ms
+constexpr int kMaxHitTune = 48;  // limite del tune por golpe (HitMods y SeqEvent), en semitonos
+
 struct HitMods {
     int8_t tune = 0;
     uint8_t cutoff = 0;

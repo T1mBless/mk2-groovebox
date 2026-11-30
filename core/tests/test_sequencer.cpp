@@ -1157,15 +1157,23 @@ TEST(hit_mods_are_recorded_replayed_clamped_and_kept_by_note_repeat) {
         }
     }
     CHECK(seen >= 1);
-    // Los modificadores de tune se limitan a +-24
+    // Los modificadores de tune se limitan a +-48 (kMaxHitTune)
     r.eng.stop();
     r.modHits.clear();
     HitMods big;
     big.tune = 99;
     r.eng.padDown(1, 100, big, r.at(r.frame));
+    big.tune = -99;
+    r.eng.padDown(1, 100, big, r.at(r.frame));
+    big.tune = -40;
+    r.eng.padDown(1, 100, big, r.at(r.frame));
     r.run(256);
-    CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
-    if (!r.modHits.empty()) CHECK_EQ(r.modHits[0].m.tune, 24);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(3));
+    if (r.modHits.size() == 3) {
+        CHECK_EQ(r.modHits[0].m.tune, 48);
+        CHECK_EQ(r.modHits[1].m.tune, -48);
+        CHECK_EQ(r.modHits[2].m.tune, -40);
+    }
 }
 
 TEST(note_repeat_uses_the_mods_of_the_hit_that_started_it) {

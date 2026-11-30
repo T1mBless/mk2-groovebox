@@ -331,7 +331,7 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padUp(JNIEnv*, jobjec
     if (g.gb) g.gb->hostPadUp(slot);
 }
 
-// Golpe con modificadores explicitos (tune -24..24, cutoff 0..255, length 0..255); el nucleo los recorta.
+// Golpe con modificadores explicitos (tune -48..48, cutoff 0..255, length 0..255); el nucleo los recorta.
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padDownMod(JNIEnv*, jobject, jint slot, jint velocity,
                                                                       jint tune, jint cutoff, jint length) {
     std::lock_guard<std::mutex> lk(g.mu);
@@ -347,6 +347,23 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setLevels16Type(JNIEn
     const std::string id = toStd(env, type);
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb && !g.gb->hostSetLevels16Type(id)) logW("setLevels16Type: tipo desconocido \"" + id + "\"");
+}
+
+// Escala de 16 LEVELS TUNE por id (statusJson().scale); raiz y octava se editan con los campos de MAIN.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setScale(JNIEnv* env, jobject, jstring id) {
+    const std::string s = toStd(env, id);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->hostSetScale(s)) logW("setScale: escala desconocida \"" + s + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setRoot(JNIEnv*, jobject, jint root) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetRoot(root);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setOct(JNIEnv*, jobject, jint oct) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->hostSetOct(oct);
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_playFromStart(JNIEnv*, jobject) {
@@ -585,6 +602,12 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += ",\"stripMode\":" + jsonStr(mk2::app::stripModeId(s.stripMode));
     j += std::string(",\"levels16\":") + jsonBool(s.levels16);
     j += ",\"levels16Type\":" + jsonStr(mk2::app::levels16TypeId(s.levels16Type));
+    j += ",\"scale\":" + jsonStr(mk2::app::scaleId(s.scale));
+    j += ",\"root\":" + std::to_string(s.root);
+    j += ",\"oct\":" + std::to_string(s.oct);
+    j += ",\"levels16Labels\":[";
+    for (size_t i = 0; i < s.levels16Labels.size(); ++i) j += (i ? "," : "") + jsonStr(s.levels16Labels[i]);
+    j += "]";
     j += ",\"lcdPalette\":" + std::to_string(s.lcdPalette);
 
     j += ",\"audio\":{";

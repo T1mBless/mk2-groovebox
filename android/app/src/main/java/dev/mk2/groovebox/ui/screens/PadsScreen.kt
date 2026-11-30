@@ -33,6 +33,7 @@ import dev.mk2.groovebox.ui.components.FKeyRow
 import dev.mk2.groovebox.ui.components.HardKey
 import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.Led
+import dev.mk2.groovebox.ui.components.Levels16Menu
 import dev.mk2.groovebox.ui.components.LcdProgress
 import dev.mk2.groovebox.ui.components.LcdSoftRow
 import dev.mk2.groovebox.ui.components.LcdText
@@ -59,10 +60,11 @@ import kotlin.math.roundToInt
 /** Pantalla PADS: LCD + teclas F + transporte a la izquierda; bancos y cuadrícula de pads a la derecha. */
 @Composable
 fun PadsScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
+    var levelsMenu by remember { mutableStateOf(false) }
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(Modifier.width(720.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            LcdMain(ui)
-            PadsFKeys(ui)
+            LcdMain(ui, levelsMenu, onLevelsMenuClose = { levelsMenu = false })
+            PadsFKeys(ui, onLevelsMenu = { levelsMenu = true })
             Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.SpaceEvenly) {
                 QuickKeys(ui)
                 TransportRow(ui)
@@ -80,7 +82,7 @@ fun PadsScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun LcdMain(ui: Mk2Ui) {
+private fun LcdMain(ui: Mk2Ui, levelsMenu: Boolean, onLevelsMenuClose: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Lcd(ui.lcdTheme.palette, Modifier.fillMaxWidth().height(398.dp), onLongPress = { menu = true }) {
         MainTitle(ui)
@@ -93,6 +95,7 @@ private fun LcdMain(ui: Mk2Ui) {
         MainNotice(ui, Modifier.padding(start = 14.dp, top = 318.dp))
         MainSoftRow(ui, Modifier.align(Alignment.BottomStart))
         if (menu) PaletteMenu(ui, onClose = { menu = false })
+        if (levelsMenu) Levels16Menu(ui, onClose = onLevelsMenuClose)
     }
 }
 
@@ -117,9 +120,21 @@ private fun MainFields(ui: Mk2Ui, modifier: Modifier) {
         FieldRow({ LcdText("Seq: 01 Sin título") }, { TempoField(ui, page, s) })
         FieldRow(
             {
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    LcdText("Pgm: ${'A' + s.bank} kit")
-                    MainField(ui, page, "l16", "16L:", page?.field("l16")?.value ?: if (s.levels16) s.levels16Type.uppercase() else "OFF")
+                // Con 16L TUNE activo (o el foco en scale/root/oct) la fila muestra "16L: TUNE DORI D +1" (la escala,
+                // la tónica y la octava son campos de MAIN: tocar para enfocar, arrastrar para cambiar).
+                val focusId = page?.fields?.getOrNull(page.focus)?.id
+                val scaleFocus = focusId == "scale" || focusId == "root" || focusId == "oct"
+                val l16Value = page?.field("l16")?.value ?: if (s.levels16) s.levels16Type.uppercase() else "OFF"
+                val showScale = page != null && page.indexOf("scale") >= 0 &&
+                    ((s.levels16 && s.levels16Type == "tune") || scaleFocus)
+                Row(horizontalArrangement = Arrangement.spacedBy(if (showScale) 8.dp else 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!showScale) LcdText("Pgm: ${'A' + s.bank} kit")
+                    MainField(ui, page, "l16", "16L:", l16Value)
+                    if (showScale) {
+                        MainField(ui, page, "scale", "", page.field("scale")?.value ?: "")
+                        MainField(ui, page, "root", "", page.field("root")?.value ?: "")
+                        MainField(ui, page, "oct", "", page.field("oct")?.value ?: "")
+                    }
                 }
             },
             { MainField(ui, page, "loop", "Loop:", "${s.loopBars} bars") },
@@ -164,8 +179,10 @@ private fun MainField(ui: Mk2Ui, page: PageState?, id: String, label: String, va
     val focused = idx >= 0 && page?.focus == idx
     val mod = if (idx >= 0) Modifier.fillMaxHeight().pageField(ui, idx, page?.fields?.get(idx)?.editable ?: true) else Modifier
     Row(mod, verticalAlignment = Alignment.CenterVertically) {
-        LcdText(label)
-        Spacer(Modifier.width(6.dp))
+        if (label.isNotEmpty()) {
+            LcdText(label)
+            Spacer(Modifier.width(6.dp))
+        }
         LcdText(value, inverse = focused)
     }
 }
@@ -228,14 +245,14 @@ private fun MainSoftRow(ui: Mk2Ui, modifier: Modifier) {
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun PadsFKeys(ui: Mk2Ui) {
+private fun PadsFKeys(ui: Mk2Ui, onLevelsMenu: () -> Unit) {
     val s = ui.core
     FKeyRow(
         listOf(
             FKey("F1", onPress = { ui.cmd { setBank((ui.core.bank - 1).coerceAtLeast(0)) } }),
             FKey("F2", onPress = { ui.cmd { setBank((ui.core.bank + 1).coerceAtMost(7)) } }),
             FKey("F3", active = s.fullLevel, onPress = { ui.cmd { toggleFullLevel() } }),
-            FKey("F4", active = s.levels16, onPress = { ui.toggleLevels16() }, onLongPress = { ui.cycleLevels16Type() }),
+            FKey("F4", active = s.levels16, onPress = { ui.toggleLevels16() }, onLongPress = onLevelsMenu),
             FKey("F5", active = s.repeat, onPress = {
                 val c = ui.core
                 val grid = if (c.quantizeGrid in 0..7) c.quantizeGrid else 4
@@ -303,9 +320,13 @@ private fun BankRow(ui: Mk2Ui) {
 
 internal val PadRows = listOf(listOf(13, 14, 15, 16), listOf(9, 10, 11, 12), listOf(5, 6, 7, 8), listOf(1, 2, 3, 4))
 
-/** Sub-etiqueta del pad [k] (0..15) en 16 LEVELS según el tipo ("vel", "tune", "filter", "decay"). */
-internal fun level16Label(type: String, k: Int): String = when (type) {
-    "tune" -> "+$k st"
+/**
+ * Sub-etiqueta del pad [k] (0..15) en 16 LEVELS según el tipo ("vel", "tune", "filter", "decay"). En TUNE usa
+ * [labels] (statusJson().levels16Labels, ya calculadas por el núcleo: "D3", "E3"...); sin ellas (nativo antiguo)
+ * cae a "+k st".
+ */
+internal fun level16Label(type: String, k: Int, labels: List<String> = emptyList()): String = when (type) {
+    "tune" -> labels.getOrNull(k)?.takeIf { it.isNotEmpty() } ?: "+$k st"
     "filter" -> {
         val hz = 80.0 * Math.pow(2.0, k * 0.5)
         if (hz < 1000.0) "${hz.roundToInt()}" else String.format(Locale.US, "%.1fk", hz / 1000.0)
@@ -347,7 +368,7 @@ private fun PadGrid(ui: Mk2Ui, modifier: Modifier) {
                         peakWindowMs = { ui.peakWindowMs },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         muted = ui.core.isMuted(idx),
-                        subText = if (ui.core.levels16) level16Label(ui.core.levels16Type, idx) else null,
+                        subText = if (ui.core.levels16) level16Label(ui.core.levels16Type, idx, ui.core.levels16Labels) else null,
                         levelFrac = if (ui.core.levels16) (idx + 1) / 16f else null,
                     )
                 }
@@ -372,6 +393,7 @@ internal fun previewUi(theme: LcdTheme = LcdTheme.VERDE): Mk2Ui = Mk2Ui(FakeBack
                 PageField("tempo", "Tempo", "092.0"), PageField("loop", "Loop", "4"), PageField("tc", "Tc", "1/16"),
                 PageField("swing", "Swing", "56"), PageField("click", "Click", "REC"), PageField("vol", "Vol", "100"),
                 PageField("pad", "Pad", "A06"), PageField("l16", "16L", "OFF"),
+                PageField("scale", "Scale", "CHR"), PageField("root", "Root", "C"), PageField("oct", "Oct", "+0"),
             ),
         ),
     )

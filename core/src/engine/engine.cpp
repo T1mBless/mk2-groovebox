@@ -118,7 +118,7 @@ void Engine::padDown(int slot, uint8_t vel, const HitMods& mods, int64_t hostTim
     c.i = slot;
     c.vel = vel == 0 ? 1 : (vel > 127 ? 127 : vel);
     c.mods = mods;
-    c.mods.tune = static_cast<int8_t>(mods.tune < -24 ? -24 : (mods.tune > 24 ? 24 : mods.tune));
+    c.mods.tune = static_cast<int8_t>(mods.tune < -kMaxHitTune ? -kMaxHitTune : (mods.tune > kMaxHitTune ? kMaxHitTune : mods.tune));
     c.t = hostTimeNs;
     push(c);
 }

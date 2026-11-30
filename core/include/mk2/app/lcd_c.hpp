@@ -193,17 +193,31 @@ inline void drawMain(Ctx& c, const Model& m) {
     // Pad
     {
         // Con 16 LEVELS activo (o con el foco en l16) la fila muestra "16L <tipo>" en lugar del nombre.
+        // Con la escala (16L TUNE activo, o el foco en scale/root/oct) la fila es "16L TUNE MIN D [+1]" sin el
+        // slot, y el campo con foco va en video inverso.
+        const bool fs = focused(m, "scale"), fr = focused(m, "root"), fo = focused(m, "oct");
         const bool f = focused(m, "pad") || focused(m, "l16");
-        const bool lv = m.levels16 || focused(m, "l16");
-        const std::string tag = lv ? "16L " + val(m, "l16") : std::string();
-        const std::string left =
-            m.slotLabel + " " + (lv ? tag : mk2playui::fitText(m.padName.empty() ? std::string("-") : m.padName, 1, 96));
+        const bool lv = m.levels16 || f || fs || fr || fo;
+        const bool tuneScale = (m.levels16 && val(m, "l16") == "TUNE") || fs || fr || fo;
         char v[16];
         std::snprintf(v, sizeof v, "v%03d", std::min(std::max(m.vel, 0), 127));
-        if (f) c.fb.fillRect(0, 29, 160, 9, c.ink);
-        const Rgb col = f ? c.bg : c.ink;
-        c.fb.drawText(2, 30, left, col, 1);
-        c.fb.drawText(158 - Framebuffer::textWidth(v, 1), 30, v, col, 1);
+        if (tuneScale) {
+            int x = 2;
+            x += seg(c, x, 30, "16L " + val(m, "l16"), f);
+            x += seg(c, x, 30, val(m, "scale"), fs);
+            x += seg(c, x, 30, val(m, "root"), fr);
+            if (val(m, "oct") != "+0" || fo) seg(c, x, 30, val(m, "oct"), fo);
+            c.fb.drawText(158 - Framebuffer::textWidth(v, 1), 30, v, c.ink, 1);
+        } else {
+            // Con 16 LEVELS activo (o con el foco en l16) la fila muestra "16L <tipo>" en lugar del nombre.
+            const std::string tag = lv ? "16L " + val(m, "l16") : std::string();
+            const std::string left =
+                m.slotLabel + " " + (lv ? tag : mk2playui::fitText(m.padName.empty() ? std::string("-") : m.padName, 1, 96));
+            if (f) c.fb.fillRect(0, 29, 160, 9, c.ink);
+            const Rgb col = f ? c.bg : c.ink;
+            c.fb.drawText(2, 30, left, col, 1);
+            c.fb.drawText(158 - Framebuffer::textWidth(v, 1), 30, v, col, 1);
+        }
     }
     // Q / SW / CK / RPT / CLIP
     {

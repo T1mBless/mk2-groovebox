@@ -43,6 +43,14 @@ data class UiStatus(
     val levels16: Boolean = false,
     /** "vel", "tune", "filter" o "decay" (tipo de 16 LEVELS). */
     val levels16Type: String = "vel",
+    /** Id de la escala de 16 LEVELS TUNE ("chromatic", "dorian"...; ver SCALES en Mk2Ui). */
+    val scale: String = "chromatic",
+    /** Tónica 0..11 = C..B. */
+    val root: Int = 0,
+    /** Octava -2..+2. */
+    val oct: Int = 0,
+    /** Etiquetas de los 16 pads ("D3", "E3"...) con 16 LEVELS en TUNE; vacío si no aplica. */
+    val levels16Labels: List<String> = emptyList(),
     /** Niveles de undo disponibles, o -1 si el núcleo no lo informa. */
     val undoDepth: Int = -1,
     val redoDepth: Int = 0,
@@ -103,6 +111,9 @@ private fun parsePage(p: JSONObject?): PageState? {
 
 private fun parseBooleans(a: org.json.JSONArray?): List<Boolean> =
     if (a == null) emptyList() else List(a.length()) { a.optBoolean(it) }
+
+private fun parseStrings(a: org.json.JSONArray?): List<String> =
+    if (a == null) emptyList() else List(a.length()) { a.optString(it) }
 
 /** Datos que solo usa la cabecera (cambian por separado: CPU y latencia no recomponen el LCD). */
 data class AudioInfo(
@@ -166,6 +177,10 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             stripMode = o.optString("stripMode"),
             levels16 = o.optBoolean("levels16"),
             levels16Type = o.optString("levels16Type", "vel").lowercase().ifEmpty { "vel" },
+            scale = o.optString("scale", "chromatic").lowercase().ifEmpty { "chromatic" },
+            root = o.optInt("root", 0).coerceIn(0, 11),
+            oct = o.optInt("oct", 0).coerceIn(-2, 2),
+            levels16Labels = parseStrings(o.optJSONArray("levels16Labels")),
             undoDepth = if (o.has("undoDepth")) o.optInt("undoDepth", 0).coerceAtLeast(0) else -1,
             redoDepth = o.optInt("redoDepth", 0).coerceAtLeast(0),
             redoAvailable = o.optBoolean("redoAvailable"),

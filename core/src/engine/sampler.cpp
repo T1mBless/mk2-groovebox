@@ -237,7 +237,7 @@ void Sampler::startVoice(int slot, uint8_t vel, const HitMods& mods) {
     v.age = ++voiceCounter_;
     v.pos = static_cast<double>(start);
     v.endPos = static_cast<double>(end);
-    const int modTune = mods.tune < -24 ? -24 : (mods.tune > 24 ? 24 : static_cast<int>(mods.tune));
+    const int modTune = mods.tune < -kMaxHitTune ? -kMaxHitTune : (mods.tune > kMaxHitTune ? kMaxHitTune : static_cast<int>(mods.tune));
     v.stepBase = (static_cast<double>(smp->sampleRate) / static_cast<double>(sampleRate_)) *
                  std::pow(2.0, (static_cast<double>(p.tuneSemis) + static_cast<double>(modTune)) / 12.0);
     v.bend = slotBend_[slot];

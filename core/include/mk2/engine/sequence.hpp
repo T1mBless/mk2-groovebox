@@ -31,7 +31,7 @@ struct SeqEvent {
     uint32_t pass = 0;      // pasada de grabación (evita redisparar en la misma pasada)
     uint16_t slot = 0;      // slot del Sampler (0..127)
     uint8_t vel = 100;      // 1..127
-    int8_t tune = 0;        // modificador por golpe: semitonos -24..+24 (0 = sin cambio)
+    int8_t tune = 0;        // modificador por golpe: semitonos -48..+48 (0 = sin cambio)
     uint8_t cutoff = 0;     // 0 = el del pad; 1..255 = corte absoluto, log de 40 Hz a 18 kHz
     uint8_t length = 0;     // 0 = completo; 1..255 = fracción de la duración del sample (+ release 10 ms)
 };

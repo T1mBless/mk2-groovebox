@@ -106,6 +106,65 @@ bool levels16TypeFromId(const std::string& id, Levels16Type& out) {
 }
 
 namespace {
+struct ScaleDef {
+    const char* id;
+    const char* name;
+    const char* abbr;
+    int n;
+    int iv[12];
+};
+const ScaleDef kScales[kScaleCount] = {
+    {"chromatic", "CHROMATIC", "CHR", 12, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}},
+    {"major", "MAJOR", "MAJ", 7, {0, 2, 4, 5, 7, 9, 11}},
+    {"minor", "MINOR", "MIN", 7, {0, 2, 3, 5, 7, 8, 10}},
+    {"harmonic_minor", "HARM MIN", "HARM", 7, {0, 2, 3, 5, 7, 8, 11}},
+    {"melodic_minor", "MEL MIN", "MELM", 7, {0, 2, 3, 5, 7, 9, 11}},
+    {"dorian", "DORIAN", "DORI", 7, {0, 2, 3, 5, 7, 9, 10}},
+    {"phrygian", "PHRYGIAN", "PHRY", 7, {0, 1, 3, 5, 7, 8, 10}},
+    {"lydian", "LYDIAN", "LYDI", 7, {0, 2, 4, 6, 7, 9, 11}},
+    {"mixolydian", "MIXOLYD", "MIXO", 7, {0, 2, 4, 5, 7, 9, 10}},
+    {"locrian", "LOCRIAN", "LOCR", 7, {0, 1, 3, 5, 6, 8, 10}},
+    {"penta_major", "PENTA MAJ", "PMAJ", 5, {0, 2, 4, 7, 9}},
+    {"penta_minor", "PENTA MIN", "PMIN", 5, {0, 3, 5, 7, 10}},
+    {"blues", "BLUES", "BLUE", 6, {0, 3, 5, 6, 7, 10}},
+    {"hirajoshi", "HIRAJOSHI", "HIRA", 5, {0, 2, 3, 7, 8}},
+    {"whole_tone", "WHOLE TONE", "WHOL", 6, {0, 2, 4, 6, 8, 10}},
+};
+const ScaleDef& scaleDef(int s) { return kScales[std::min(std::max(s, 0), kScaleCount - 1)]; }
+}  // namespace
+
+const char* scaleId(int scale) { return scaleDef(scale).id; }
+const char* scaleName(int scale) { return scaleDef(scale).name; }
+const char* scaleAbbr(int scale) { return scaleDef(scale).abbr; }
+bool scaleFromId(const std::string& id, int& out) {
+    for (int i = 0; i < kScaleCount; ++i)
+        if (id == kScales[i].id) {
+            out = i;
+            return true;
+        }
+    return false;
+}
+int scaleLength(int scale) { return scaleDef(scale).n; }
+int scaleOffset(int scale, int degree) {
+    const ScaleDef& d = scaleDef(scale);
+    const int g = std::max(degree, 0);
+    return 12 * (g / d.n) + d.iv[g % d.n];
+}
+int scaleTune(int scale, int root, int oct, int k) {
+    const int t = std::min(std::max(root, 0), 11) + 12 * std::min(std::max(oct, -2), 2) + scaleOffset(scale, k);
+    return std::min(std::max(t, -kMaxHitTune), kMaxHitTune);
+}
+const char* rootName(int root) {
+    static const char* const n[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    return n[std::min(std::max(root, 0), 11)];
+}
+std::string noteLabel(int tune) {
+    const int pc = ((tune % 12) + 12) % 12;
+    const int octave = 3 + (tune - pc) / 12;
+    return std::string(rootName(pc)) + std::to_string(octave);
+}
+
+namespace {
 
 constexpr std::int64_t kMs = 1000000LL;
 constexpr std::int64_t kSec = 1000000000LL;
@@ -257,6 +316,7 @@ struct Ctl {
     bool levels16 = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int levelsSlot = 0;
+    int scale = 0, root = 0, oct = 0;  // escala de 16 LEVELS TUNE (indice, C..B = 0..11, -2..+2)
     // Strip: PITCH relativo al primer contacto y mensaje de corte
     bool stripTouch = false, pitchRefValid = false;
     double pitchRef = 0.0;
@@ -308,6 +368,7 @@ struct PageSnap {
     StripMode strip = StripMode::Tune;
     bool levels16 = false, tuneHeld = false, copyHeld = false;
     Levels16Type lv16 = Levels16Type::Vel;
+    int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
     std::array<bool, kSlots> muted{}, noteOn{};
     PadParams selParams;
 };
@@ -454,7 +515,9 @@ struct Groovebox::Impl {
         h.vel = std::min(std::max(hitVel, 1), 127);
         switch (ctl.lv16) {
             case Levels16Type::Vel: h.vel = (k + 1) * 8 - 1; break;
-            case Levels16Type::Tune: h.mods.tune = static_cast<std::int8_t>(k); break;  // pad 1 = tono original
+            case Levels16Type::Tune:  // grado k de la escala (CHROM, C, oct 0: +k st, pad 1 = tono original)
+                h.mods.tune = static_cast<std::int8_t>(scaleTune(ctl.scale, ctl.root, ctl.oct, k));
+                break;
             case Levels16Type::Filter:  // 80 Hz .. ~14,5 kHz en pasos de media octava
                 h.mods.cutoff = cutoffToByte(static_cast<float>(80.0 * std::pow(2.0, k * 0.5)));
                 break;
@@ -503,7 +566,7 @@ struct Groovebox::Impl {
         int v = std::min(std::max(vel, 1), 127);
         if (fullLevel.load() && !ctl.levels16) v = 127;
         HitMods mods;
-        mods.tune = static_cast<std::int8_t>(std::min(std::max(tune, -24), 24));
+        mods.tune = static_cast<std::int8_t>(std::min(std::max(tune, -kMaxHitTune), kMaxHitTune));
         mods.cutoff = static_cast<std::uint8_t>(std::min(std::max(cutoff, 0), 255));
         mods.length = static_cast<std::uint8_t>(std::min(std::max(length, 0), 255));
         if (!ctl.levels16) ctl.selectedSlot = slot;
@@ -685,6 +748,31 @@ struct Groovebox::Impl {
         ctl.lv16 = t;
         say(std::string("16L: ") + (t == Levels16Type::Filter ? "FILTER" : lv16Abbr(t)));
     }
+    // Los tres reciben el valor ya normalizado a su rango y solo hablan si cambia (el strip los repite).
+    void setScaleIdx(int i) {  // ctlMu; circular
+        i = ((i % kScaleCount) + kScaleCount) % kScaleCount;
+        if (i == ctl.scale) return;
+        ctl.scale = i;
+        say(std::string("SCALE: ") + scaleName(ctl.scale));
+    }
+    void setRoot(int r) {  // ctlMu; circular C..B
+        r = ((r % 12) + 12) % 12;
+        if (r == ctl.root) return;
+        ctl.root = r;
+        say(std::string("ROOT: ") + rootName(ctl.root));
+    }
+    void setOct(int o) {  // ctlMu
+        o = std::min(std::max(o, -2), 2);
+        if (o == ctl.oct) return;
+        ctl.oct = o;
+        char b[16];
+        std::snprintf(b, sizeof b, "OCT: %+d", ctl.oct);
+        say(b);
+    }
+
+    std::string noteNameLocked(int k) const {  // ctlMu; k = pad 0..15
+        return noteLabel(scaleTune(ctl.scale, ctl.root, ctl.oct, std::min(std::max(k, 0), 15)));
+    }
 
     // ---- Pitch bend del strip (ctlMu) ----
     void releaseBend() {
@@ -828,6 +916,27 @@ struct Groovebox::Impl {
             };
             x.setDefault = [this] { ctl.lv16 = Levels16Type::Vel; };
             x.norm = [this](double v) { ctl.lv16 = static_cast<Levels16Type>(std::min(3, static_cast<int>(v * 4))); };
+            f.push_back(std::move(x));
+        }
+        {  // escala de 16 LEVELS TUNE (el jog da la vuelta)
+            Field x = mk("scale", "Scale", scaleAbbr(ctl.scale));
+            x.adjust = [this](int d, bool) { setScaleIdx(ctl.scale + d); };
+            x.setDefault = [this] { setScaleIdx(0); };
+            x.norm = [this](double v) { setScaleIdx(std::min(kScaleCount - 1, static_cast<int>(v * kScaleCount))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("root", "Root", rootName(ctl.root));
+            x.adjust = [this](int d, bool) { setRoot(ctl.root + d); };
+            x.setDefault = [this] { setRoot(0); };
+            x.norm = [this](double v) { setRoot(std::min(11, static_cast<int>(v * 12))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("oct", "Oct", fmt("%+.0f", ctl.oct));
+            x.adjust = [this](int d, bool) { setOct(ctl.oct + d); };
+            x.setDefault = [this] { setOct(0); };
+            x.norm = [this](double v) { setOct(std::min(2, static_cast<int>(v * 5)) - 2); };
             f.push_back(std::move(x));
         }
     }
@@ -1693,6 +1802,7 @@ struct Groovebox::Impl {
         ps.strip = ctl.strip;
         ps.levels16 = ctl.levels16;
         ps.lv16 = ctl.lv16;
+        ps.scaleLen = scaleLength(ctl.scale);
         ps.tuneHeld = ctl.tuneHeld;
         ps.copyHeld = ctl.copyHeld;
         ps.muted = ctl.muted;
@@ -1718,6 +1828,8 @@ struct Groovebox::Impl {
                 case Levels16Type::Filter: base = mkRgb(0, 100, 127); break;
                 case Levels16Type::Decay: base = mkRgb(127, 70, 0); break;
             }
+            // TUNE: los grados que caen sobre la tonica (0, n, 2n...) en blanco; el resto, arcoiris atenuado
+            if (ps.lv16 == Levels16Type::Tune && p % ps.scaleLen == 0) return v.flash ? mkRgb(127, 127, 127) : mkRgb(110, 110, 110);
             if (v.flash) return base;
             if (ps.lv16 == Levels16Type::Tune) return scaled(base, 0.45f);
             return scaled(base, ramp);
@@ -2062,6 +2174,11 @@ struct Groovebox::Impl {
             s.stripMode = ctl.strip;
             s.levels16 = ctl.levels16;
             s.levels16Type = ctl.lv16;
+            s.scale = ctl.scale;
+            s.root = ctl.root;
+            s.oct = ctl.oct;
+            if (ctl.levels16 && ctl.lv16 == Levels16Type::Tune)
+                for (int k = 0; k < 16; ++k) s.levels16Labels.push_back(noteNameLocked(k));
             s.lcdPalette = ctl.palette;
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
         }
@@ -2216,6 +2333,25 @@ bool Groovebox::hostSetLevels16Type(const std::string& id) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->setLevels16Type(t);
     return true;
+}
+bool Groovebox::hostSetScale(const std::string& id) {
+    int s;
+    if (!scaleFromId(id, s)) return false;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setScaleIdx(s);
+    return true;
+}
+void Groovebox::hostSetRoot(int root) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setRoot(root);
+}
+void Groovebox::hostSetOct(int oct) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setOct(oct);
+}
+std::string Groovebox::noteName(int k) const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    return p_->noteNameLocked(k);
 }
 void Groovebox::hostPlayFromStart() {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

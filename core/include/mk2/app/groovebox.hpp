@@ -50,6 +50,24 @@ enum class Levels16Type { Vel, Tune, Filter, Decay };
 const char* levels16TypeId(Levels16Type t);  // "vel", "tune", "filter", "decay"
 bool levels16TypeFromId(const std::string& id, Levels16Type& out);
 
+// --- Escalas de 16 LEVELS TUNE ---
+// El sample se considera afinado en la raiz C de la octava 0 (tune 0). El pad k (0..15) toca el grado k de
+// la escala en orden ascendente, pasando de octava al agotarse los grados:
+//   tune = root + 12 * oct + 12 * (k / n) + intervalo[k % n]      (n = notas de la escala), recortado a +-48.
+constexpr int kScaleCount = 15;
+const char* scaleId(int scale);    // "chromatic", "major", "minor", "harmonic_minor", "melodic_minor", "dorian",
+                                   // "phrygian", "lydian", "mixolydian", "locrian", "penta_major", "penta_minor",
+                                   // "blues", "hirajoshi", "whole_tone"
+const char* scaleName(int scale);  // "CHROMATIC", "MAJOR", "HARM MIN"... (mensajes)
+const char* scaleAbbr(int scale);  // 3-4 caracteres: "CHR", "MAJ", "MIN", "HARM"... (campo de MAIN y LCD)
+bool scaleFromId(const std::string& id, int& out);
+int scaleLength(int scale);                  // notas por octava (grados antes de subir de octava)
+int scaleOffset(int scale, int degree);      // semitonos sobre la raiz del grado `degree` >= 0
+// Tune del pad k de 16 LEVELS TUNE (ya recortado a +-48). root 0..11 (C..B), oct -2..2.
+int scaleTune(int scale, int root, int oct, int k);
+const char* rootName(int root);              // "C", "C#", ... "B"
+std::string noteLabel(int tune);             // "D3", "C#4": tune 0 = C3 (octava base 3)
+
 struct PageField {
     std::string id, label, value;
     bool editable = false;
@@ -118,7 +136,12 @@ struct GrooveboxStatus {
     StripMode stripMode = StripMode::Tune;
     bool levels16 = false;
     Levels16Type levels16Type = Levels16Type::Vel;
-    int lcdPalette = 0;                   // 0 verde, 1 ambar, 2 azul
+    int scale = 0;                        // 0..kScaleCount-1 (scaleId), 0 = cromatica
+    int root = 0;                         // 0..11 (C..B)
+    int oct = 0;                          // -2..+2
+    // Etiquetas de los 16 pads ("D3", "E3"...) solo con levels16 y tipo TUNE; si no, vacio.
+    std::vector<std::string> levels16Labels;
+    int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
 };
 
@@ -185,12 +208,17 @@ public:
     // pad del MK2 (FULL LEVEL, grabacion, repeat, erase, ultimo pad/nombre/velocity en status()).
     void hostPadDown(int slot, int vel);
     void hostPadUp(int slot);
-    // Golpe con modificadores explicitos (tune -24..24 st, cutoff 0..255 = 0 el del pad / log 40 Hz..18 kHz,
+    // Golpe con modificadores explicitos (tune -48..48 st, cutoff 0..255 = 0 el del pad / log 40 Hz..18 kHz,
     // length 0..255 = fraccion del sample). Es para que la tablet aplique ella misma 16 LEVELS (slot =
     // el slot de 16 LEVELS); no reinterpreta el pad con 16 LEVELS. Se graba con los modificadores.
     void hostPadDownMod(int slot, int vel, int tune, int cutoff, int length);
     void hostToggleLevels16();                   // como el boton 16 LEVELS
     bool hostSetLevels16Type(const std::string& id);  // "vel", "tune", "filter", "decay"
+    bool hostSetScale(const std::string& id);         // scaleId(); mensaje "SCALE: DORIAN"
+    void hostSetRoot(int root);                       // 0..11 (C..B, se normaliza); mensaje "ROOT: D"
+    void hostSetOct(int oct);                         // -2..+2 (se recorta); mensaje "OCT: +1"
+    // Nombre de la nota del pad k (0..15) de 16 LEVELS TUNE con la escala/raiz/octava actuales ("D3").
+    std::string noteName(int k) const;
     void hostPlayFromStart();
     void hostToggleFullLevel();
     // Latch desde la UI; el NOTE REPEAT mantenido del MK2 sigue activandolo (activo si cualquiera lo pide).

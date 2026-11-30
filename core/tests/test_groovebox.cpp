@@ -820,10 +820,10 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(pg.title, std::string("MAIN"));
     CHECK_EQ(pg.focus, 0);
     CHECK(!pg.modeMenu);
-    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16"};
-    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(8));
-    for (size_t i = 0; i < pg.fields.size() && i < 8; ++i) {
+    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16", "scale", "root", "oct"};
+    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL", "CHR", "C", "+0"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(11));
+    for (size_t i = 0; i < pg.fields.size() && i < 11; ++i) {
         CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
         CHECK_EQ(pg.fields[i].value, std::string(vals[i]));
         CHECK(pg.fields[i].editable);
@@ -941,7 +941,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_LEFT);
     CHECK_EQ(focusId(r), std::string("tempo"));
     r.press(Button::NUDGE_LEFT);  // da la vuelta
-    CHECK_EQ(focusId(r), std::string("l16"));
+    CHECK_EQ(focusId(r), std::string("oct"));
     // El foco se recuerda por pagina y salta los campos no editables
     r.press(Button::PROGRAM_SELECT);
     CHECK_EQ(focusId(r), std::string("tune"));
@@ -950,7 +950,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_RIGHT);
     CHECK_EQ(focusId(r), std::string("tune"));
     r.press(Button::MAIN);
-    CHECK_EQ(focusId(r), std::string("l16"));
+    CHECK_EQ(focusId(r), std::string("oct"));
 }
 
 TEST(sample_start_end_open_program_with_focus_and_jog_moves_them) {
@@ -1678,14 +1678,14 @@ TEST(levels16_from_the_tablet_applies_the_type_in_the_core_and_pad_down_mod_is_e
     // padDownMod: modificadores explicitos (la tablet los calcula); se recortan al rango valido
     r.gb.hostToggleLevels16();  // fuera de 16 LEVELS
     r.modHits.clear();
-    r.gb.hostPadDownMod(7, 90, -30, 300, 40);
+    r.gb.hostPadDownMod(7, 90, -60, 300, 40);
     r.gb.hostPadUp(7);
     r.render(2);
     CHECK_EQ(r.lastNoteOnSlot(), 7);
     CHECK_EQ(r.lastNoteOnVel(), 90);
     CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
     if (!r.modHits.empty()) {
-        CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), -24);
+        CHECK_EQ(static_cast<int>(r.modHits.back().m.tune), -48);
         CHECK_EQ(static_cast<int>(r.modHits.back().m.cutoff), 255);
         CHECK_EQ(static_cast<int>(r.modHits.back().m.length), 40);
     }
@@ -1694,6 +1694,276 @@ TEST(levels16_from_the_tablet_applies_the_type_in_the_core_and_pad_down_mod_is_e
     r.gb.hostPadDownMod(999, 90, 0, 0, 0);
     r.render(2);
     CHECK_EQ(r.modHits.size(), static_cast<size_t>(1));
+    // +-48 es valido (ya no se recorta a +-24) y 49 se recorta
+    r.modHits.clear();
+    r.gb.hostPadDownMod(7, 90, -30, 0, 0);
+    r.gb.hostPadDownMod(7, 90, 48, 0, 0);
+    r.gb.hostPadDownMod(7, 90, 49, 0, 0);
+    r.render(2);
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(3));
+    if (r.modHits.size() == 3) {
+        CHECK_EQ(static_cast<int>(r.modHits[0].m.tune), -30);
+        CHECK_EQ(static_cast<int>(r.modHits[1].m.tune), 48);
+        CHECK_EQ(static_cast<int>(r.modHits[2].m.tune), 48);
+    }
+}
+
+namespace {
+
+// 16 LEVELS TUNE sobre el slot 3 con la escala/raiz/octava dadas; devuelve el tune de cada pad k = 0..15
+// segun lo que llega al Sampler (hostPadDown con el nucleo aplicando 16 LEVELS).
+std::vector<int> scaleTunes(const char* scaleId, int root, int oct) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.selectSlot(3);
+    r.gb.hostToggleLevels16();
+    CHECK(r.gb.hostSetLevels16Type("tune"));
+    CHECK(r.gb.hostSetScale(scaleId));
+    const int ri = fieldIdx(r, "root"), oi = fieldIdx(r, "oct");
+    r.gb.adjustField(ri, root, false);
+    r.gb.adjustField(oi, oct, false);
+    for (int k = 0; k < 16; ++k) {
+        r.gb.hostPadDown(k, 100);
+        r.gb.hostPadUp(k);
+    }
+    r.render(4);
+    std::vector<int> out;
+    for (const auto& h : r.modHits) {
+        CHECK_EQ(h.slot, 3);
+        out.push_back(static_cast<int>(h.m.tune));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(levels16_tune_scales_major_and_penta_minor_give_the_expected_tunes) {
+    const std::vector<int> chrom = scaleTunes("chromatic", 0, 0);  // compatibilidad: +k st
+    CHECK_EQ(chrom.size(), static_cast<size_t>(16));
+    for (size_t k = 0; k < chrom.size(); ++k) CHECK_EQ(chrom[k], static_cast<int>(k));
+    const int major[16] = {0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24, 26};
+    const std::vector<int> maj = scaleTunes("major", 0, 0);
+    CHECK_EQ(maj.size(), static_cast<size_t>(16));
+    for (size_t k = 0; k < maj.size() && k < 16; ++k) CHECK_EQ(maj[k], major[k]);
+    // PENTA MIN, root A (9), oct -1: -3 + {0,3,5,7,10} por octava
+    const int pm[16] = {-3, 0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28, 31, 33};
+    const std::vector<int> pen = scaleTunes("penta_minor", 9, -1);
+    CHECK_EQ(pen.size(), static_cast<size_t>(16));
+    for (size_t k = 0; k < pen.size() && k < 16; ++k) CHECK_EQ(pen[k], pm[k]);
+    // Funcion de nucleo equivalente
+    CHECK_EQ(app::scaleTune(1, 0, 0, 15), 26);
+    CHECK_EQ(app::scaleOffset(11, 7), 17);  // penta minor: 12 + 5
+    CHECK_EQ(app::scaleLength(0), 12);
+    CHECK_EQ(app::scaleLength(11), 5);
+}
+
+TEST(levels16_tune_limits_are_plus_minus_48) {
+    // CHROM, B (11), oct +2, pad 16: 11 + 24 + 15 = 50 -> 48
+    CHECK_EQ(app::scaleTune(0, 11, 2, 15), 48);
+    CHECK_EQ(app::scaleTune(0, 11, 2, 12), 47);
+    CHECK_EQ(app::scaleTune(10, 11, 2, 15), 48);  // penta major: 35 + 36 = 71 -> 48
+    CHECK_EQ(app::scaleTune(0, 0, -2, 0), -24);
+    const std::vector<int> t = scaleTunes("chromatic", 11, 2);
+    CHECK_EQ(t.size(), static_cast<size_t>(16));
+    if (t.size() == 16) {
+        CHECK_EQ(t[0], 35);
+        CHECK_EQ(t[12], 47);
+        CHECK_EQ(t[13], 48);
+        CHECK_EQ(t[15], 48);
+    }
+    for (int s = 0; s < app::kScaleCount; ++s)
+        for (int root : {0, 11})
+            for (int oct : {-2, 2})
+                for (int k = 0; k < 16; ++k) {
+                    const int v = app::scaleTune(s, root, oct, k);
+                    CHECK(v >= -48 && v <= 48);
+                }
+}
+
+TEST(levels16_tune_with_scale_records_and_plays_back_the_same_tunes) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.padHit(3, 100);  // selecciona el slot 3
+    r.render(2);
+    r.press(Button::LEVEL_16);
+    CHECK(r.gb.status().levels16);
+    while (r.gb.status().levels16Type != Levels16Type::Tune) shiftPress(r, Button::LEVEL_16);
+    CHECK(r.gb.hostSetScale("dorian"));
+    r.gb.adjustField(fieldIdx(r, "root"), 2, false);  // D
+    r.modHits.clear();
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    const int pads[3] = {0, 3, 9};
+    for (int k : pads) {
+        r.padHit(k, 100);
+        r.render(40);
+    }
+    // dorian 0,2,3,5,7,9,10 sobre D (2): k0 = 2, k3 = 7, k9 = 12 + 3 + 2 = 17
+    const int want[3] = {2, 7, 17};
+    CHECK_EQ(r.modHits.size(), static_cast<size_t>(3));
+    for (size_t i = 0; i < r.modHits.size() && i < 3; ++i) {
+        CHECK_EQ(r.modHits[i].slot, 3);
+        CHECK_EQ(static_cast<int>(r.modHits[i].m.tune), want[i]);
+    }
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 3u);
+    r.gb.stop();
+    r.render(2);
+    r.gb.stop();
+    r.render(2);
+    r.gb.toggleRecord();
+    r.modHits.clear();
+    r.gb.play();
+    r.render(1100);
+    std::vector<int> played;
+    for (const auto& h : r.modHits)
+        if (h.slot == 3) played.push_back(static_cast<int>(h.m.tune));
+    CHECK(played.size() >= 3);
+    for (size_t i = 0; i < played.size() && i < 3; ++i) CHECK_EQ(played[i], want[i]);
+}
+
+TEST(scale_root_oct_fields_edit_wrap_and_announce) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    const int si = fieldIdx(r, "scale"), ri = fieldIdx(r, "root"), oi = fieldIdx(r, "oct");
+    CHECK(si == 8 && ri == 9 && oi == 10);  // siguen a l16
+    CHECK_EQ(fieldValue(r, "scale"), std::string("CHR"));
+    // Recorre las 15 escalas y vuelve al principio
+    std::vector<std::string> seen;
+    for (int i = 0; i < app::kScaleCount; ++i) {
+        seen.push_back(fieldValue(r, "scale"));
+        r.gb.adjustField(si, 1, false);
+    }
+    CHECK_EQ(fieldValue(r, "scale"), std::string("CHR"));
+    CHECK_EQ(seen.size(), static_cast<size_t>(15));
+    for (size_t i = 0; i < seen.size(); ++i)
+        for (size_t j = i + 1; j < seen.size(); ++j) CHECK(seen[i] != seen[j]);  // abreviaturas distintas
+    r.gb.adjustField(si, -1, false);  // atras desde CHROM: la ultima
+    CHECK_EQ(fieldValue(r, "scale"), std::string(app::scaleAbbr(app::kScaleCount - 1)));
+    r.gb.fieldDefault(si);
+    CHECK_EQ(fieldValue(r, "scale"), std::string("CHR"));
+    for (int i = 0; i < app::kScaleCount; ++i) {  // ids unicos y ida y vuelta
+        int back = -1;
+        CHECK(app::scaleFromId(app::scaleId(i), back));
+        CHECK_EQ(back, i);
+        CHECK(std::string(app::scaleAbbr(i)).size() <= 5);
+    }
+    int dummy;
+    CHECK(!app::scaleFromId("nope", dummy));
+    CHECK(!r.gb.hostSetScale("nope"));
+    // Mensajes
+    CHECK(r.gb.hostSetScale("dorian"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SCALE: DORIAN"));
+    CHECK_EQ(r.gb.status().scale, 5);
+    CHECK_EQ(fieldValue(r, "scale"), std::string("DORI"));
+    r.gb.adjustField(ri, 2, false);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("ROOT: D"));
+    CHECK_EQ(r.gb.status().root, 2);
+    CHECK_EQ(fieldValue(r, "root"), std::string("D"));
+    r.gb.adjustField(oi, 1, false);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("OCT: +1"));
+    CHECK_EQ(r.gb.status().oct, 1);
+    CHECK_EQ(fieldValue(r, "oct"), std::string("+1"));
+    r.gb.adjustField(oi, 9, false);  // la octava no da la vuelta
+    CHECK_EQ(r.gb.status().oct, 2);
+    r.gb.adjustField(oi, -9, false);
+    CHECK_EQ(r.gb.status().oct, -2);
+    CHECK_EQ(fieldValue(r, "oct"), std::string("-2"));
+    r.gb.fieldDefault(oi);
+    CHECK_EQ(r.gb.status().oct, 0);
+    r.gb.adjustField(ri, -3, false);  // la raiz es circular: D (2) - 3 = -1 = B
+    CHECK_EQ(fieldValue(r, "root"), std::string("B"));
+    r.gb.hostSetRoot(14);  // anfitrion: se normaliza (14 = D)
+    r.gb.hostSetOct(7);    // y se recorta
+    CHECK_EQ(r.gb.status().root, 2);
+    CHECK_EQ(r.gb.status().oct, 2);
+    r.gb.hostSetOct(0);
+    // jog sobre el campo con foco
+    r.gb.focusField(si);
+    CHECK_EQ(focusId(r), std::string("scale"));
+    r.jog(1);
+    r.render(1);
+    CHECK_EQ(r.gb.status().scale, 6);  // dorian -> phrygian
+    CHECK_EQ(fieldValue(r, "scale"), std::string("PHRY"));
+}
+
+TEST(levels16_labels_follow_scale_root_and_oct_only_in_tune) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.gb.status().levels16Labels.empty());  // sin 16 LEVELS
+    r.gb.hostToggleLevels16();
+    CHECK(r.gb.status().levels16Labels.empty());  // tipo VEL
+    CHECK(r.gb.hostSetLevels16Type("tune"));
+    auto lb = r.gb.status().levels16Labels;
+    CHECK_EQ(lb.size(), static_cast<size_t>(16));
+    if (lb.size() == 16) {  // CHROM, C, oct 0: C3, C#3... (tune 0 = C, octava base 3)
+        CHECK_EQ(lb[0], std::string("C3"));
+        CHECK_EQ(lb[1], std::string("C#3"));
+        CHECK_EQ(lb[11], std::string("B3"));
+        CHECK_EQ(lb[12], std::string("C4"));
+    }
+    CHECK(r.gb.hostSetScale("minor"));
+    r.gb.adjustField(fieldIdx(r, "root"), 2, false);  // D minor natural
+    lb = r.gb.status().levels16Labels;
+    const char* want[16] = {"D3", "E3", "F3", "G3", "A3", "A#3", "C4", "D4", "E4", "F4", "G4", "A4", "A#4", "C5", "D5", "E5"};
+    CHECK_EQ(lb.size(), static_cast<size_t>(16));
+    for (size_t k = 0; k < lb.size() && k < 16; ++k) {
+        CHECK_EQ(lb[k], std::string(want[k]));
+        CHECK_EQ(r.gb.noteName(static_cast<int>(k)), std::string(want[k]));
+    }
+    r.gb.adjustField(fieldIdx(r, "oct"), -1, false);
+    lb = r.gb.status().levels16Labels;
+    if (lb.size() == 16) {
+        CHECK_EQ(lb[0], std::string("D2"));
+        CHECK_EQ(lb[6], std::string("C3"));
+    }
+    // Recortado a +-48: las etiquetas dicen el tune real
+    r.gb.adjustField(fieldIdx(r, "oct"), 9, false);
+    r.gb.adjustField(fieldIdx(r, "root"), 9, false);  // B
+    CHECK(r.gb.hostSetScale("chromatic"));
+    lb = r.gb.status().levels16Labels;
+    if (lb.size() == 16) CHECK_EQ(lb[15], app::noteLabel(48));  // C7
+    CHECK_EQ(app::noteLabel(-24), std::string("C1"));
+    CHECK_EQ(app::noteLabel(-1), std::string("B2"));
+    CHECK(r.gb.hostSetLevels16Type("filter"));
+    CHECK(r.gb.status().levels16Labels.empty());
+    CHECK(r.gb.hostSetLevels16Type("tune"));
+    r.gb.hostToggleLevels16();
+    CHECK(r.gb.status().levels16Labels.empty());
+}
+
+TEST(levels16_tune_leds_highlight_the_root_pads) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.press(Button::LEVEL_16);
+    while (r.gb.status().levels16Type != Levels16Type::Tune) shiftPress(r, Button::LEVEL_16);
+    CHECK(r.gb.hostSetScale("major"));  // 7 notas: raices en los pads 0, 7 y 14
+    r.advanceMs(200);
+    r.gb.pumpUi();
+    const Bytes* last = nullptr;
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+        if (it->size() == 72) {
+            last = &*it;
+            break;
+        }
+    CHECK(last != nullptr);
+    if (last) {
+        for (int p = 0; p < 16; ++p) {
+            const int base = 7 + p * 4;
+            CHECK_EQ(static_cast<int>((*last)[static_cast<size_t>(base)]), p);
+            const int rr = (*last)[static_cast<size_t>(base + 1)], gg = (*last)[static_cast<size_t>(base + 2)],
+                      bb = (*last)[static_cast<size_t>(base + 3)];
+            const bool white = rr == gg && gg == bb && rr >= 100;
+            CHECK_EQ(white, p % 7 == 0);
+            if (p % 7 != 0) CHECK(rr > 0 || gg > 0 || bb > 0);  // el resto sigue iluminado (arcoiris atenuado)
+        }
+    }
 }
 
 TEST(strip_filter_mode_sets_cutoff_of_selected_pad_and_turns_filter_on) {
@@ -1931,6 +2201,8 @@ TEST(lcd_frames_with_16l_and_filter_fields_stay_within_the_png_budget) {
     };
     const Case cases[] = {{"MAIN 16L", Mode::Main, true, "l16", "16L: FILTER"},
                           {"MAIN l16", Mode::Main, false, "l16", ""},
+                          {"MAIN scale", Mode::Main, false, "scale", "SCALE: DORIAN"},
+                          {"MAIN 16L oct", Mode::Main, true, "oct", "OCT: +1"},
                           {"PROG ftype", Mode::Program, false, "ftype", ""},
                           {"PROG fdecay", Mode::Program, false, "fdecay", "CUT 1.2k"}};
     for (int pal = 0; pal < 3; ++pal)

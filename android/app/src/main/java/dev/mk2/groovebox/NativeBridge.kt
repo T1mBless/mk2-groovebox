@@ -46,7 +46,7 @@ object NativeBridge {
     external fun padDown(slot: Int, velocity: Int)
     external fun padUp(slot: Int)
     /**
-     * Golpe con modificadores explicitos: [tune] semitonos -24..24, [cutoff] 0 = el del pad o 1..255 = corte
+     * Golpe con modificadores explicitos: [tune] semitonos -48..48, [cutoff] 0 = el del pad o 1..255 = corte
      * absoluto (log, 40 Hz a 18 kHz), [length] 0 = completo o 1..255 = fraccion de la duracion. Se graban con
      * el evento. Es para tocar los pads con 16 LEVELS aplicado desde la tablet (slot = el de 16 LEVELS); es
      * opcional: con 16 LEVELS activo, [padDown] normal ya aplica el tipo en el nucleo.
@@ -56,6 +56,16 @@ object NativeBridge {
     external fun toggleLevels16()
     /** "vel", "tune", "filter" o "decay" (statusJson().levels16Type). Cualquier otro valor se ignora. */
     external fun setLevels16Type(type: String)
+    /**
+     * Escala de 16 LEVELS TUNE por id: "chromatic", "major", "minor", "harmonic_minor", "melodic_minor", "dorian",
+     * "phrygian", "lydian", "mixolydian", "locrian", "penta_major", "penta_minor", "blues", "hirajoshi",
+     * "whole_tone" (statusJson().scale). Cualquier otro valor se ignora.
+     */
+    external fun setScale(id: String)
+    /** Tonica de la escala, 0..11 = C..B (statusJson().root). */
+    external fun setRoot(root: Int)
+    /** Octava de la escala, -2..+2 (statusJson().oct). */
+    external fun setOct(oct: Int)
     external fun playFromStart()
     external fun toggleFullLevel()
     /** Latch desde la UI; el NOTE REPEAT mantenido del MK2 tambien lo activa. */
