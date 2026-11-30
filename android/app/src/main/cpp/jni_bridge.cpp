@@ -504,6 +504,89 @@ JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_slotPeaks(JNIE
     return arr;
 }
 
+// ---- Edicion y troceo de samples (M3-A, pagina "sample"): seguras sin motor iniciado. Operan sobre el pad
+//      seleccionado (selectSlot); el analisis, apply y crop corren en el trabajador del nucleo. ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetStart(JNIEnv*, jobject, jint frame) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetStart(frame);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetEnd(JNIEnv*, jobject, jint frame) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetEnd(frame);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sliceAdd(JNIEnv*, jobject, jint frame) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sliceAdd(frame);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sliceRemove(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sliceRemove(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sliceMove(JNIEnv*, jobject, jint index, jint frame) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sliceMove(index, frame);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sliceClear(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sliceClear();
+}
+
+// mode: "equal" | "trans" | "bpm" | "manual"; sens 0..100.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleChop(JNIEnv* env, jobject, jstring mode, jint count,
+                                                                      jfloat sens, jint bars) {
+    const std::string m = toStd(env, mode);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->sampleChop(m, count, sens, bars)) logW("sampleChop: modo desconocido \"" + m + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSelectSlice(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSelectSlice(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetCursor(JNIEnv*, jobject, jint frame) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetCursor(frame);
+}
+
+// mode: "pads" | "new"; destSlot < 0 = el de statusJson().sampleEdit.dest. Sin confirmacion.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleApply(JNIEnv* env, jobject, jint destSlot, jstring mode) {
+    const std::string m = toStd(env, mode);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->sampleApply(destSlot, m)) logW("sampleApply: modo desconocido \"" + m + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleCrop(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleCrop();
+}
+
+// index >= 0 = ese slice, -1 = region completa, -2 = parar.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleAudition(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleAudition(index);
+}
+
+// Picos 0..1 por bloque de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo.
+JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_slotPeaksRange(JNIEnv* env, jobject, jint slot,
+                                                                                 jint fromFrame, jint toFrame,
+                                                                                 jint buckets) {
+    std::vector<float> pk;
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb) g.gb->slotPeaksRange(slot, fromFrame, toFrame, buckets, pk);
+    }
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(pk.size()));
+    if (!arr) return nullptr;
+    if (!pk.empty()) env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(pk.size()), pk.data());
+    return arr;
+}
+
 // 16 contadores de disparos del banco (ceros si no hay motor).
 JNIEXPORT jintArray JNICALL Java_dev_mk2_groovebox_NativeBridge_triggerCounts(JNIEnv* env, jobject, jint bank) {
     constexpr jsize kN = mk2::kPadsPerBank;
@@ -705,6 +788,37 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
         j += ",\"drive\":" + std::to_string(std::lround(m.drive));
         j += ",\"res\":" + std::to_string(m.res);
         j += std::string(",\"dither\":") + jsonBool(m.dither) + "}";
+    }
+
+    {
+        // Edicion de samples (pagina "sample"): sobre el pad seleccionado. Sin sample solo van slot y frames = 0.
+        const mk2::app::SampleEditStatus& e = s.sampleEdit;
+        j += ",\"sampleEdit\":{\"slot\":" + std::to_string(e.slot);
+        if (e.frames <= 0) {
+            j += ",\"frames\":0}";
+        } else {
+            j += ",\"name\":" + jsonStr(e.name);
+            j += ",\"frames\":" + std::to_string(e.frames);
+            j += ",\"rate\":" + std::to_string(e.rate);
+            j += ",\"channels\":" + std::to_string(e.channels);
+            j += ",\"start\":" + std::to_string(e.start);
+            j += ",\"end\":" + std::to_string(e.end);
+            j += ",\"slices\":[";
+            for (size_t i = 0; i < e.slices.size(); ++i) j += (i ? "," : "") + std::to_string(e.slices[i]);
+            j += "],\"sel\":" + std::to_string(e.sel);
+            j += ",\"cursor\":" + std::to_string(e.cursor);
+            j += ",\"chop\":" + jsonStr(e.chop);
+            j += ",\"count\":" + std::to_string(e.count);
+            j += ",\"sens\":" + std::to_string(e.sens);
+            j += ",\"bars\":" + std::to_string(e.bars);
+            j += ",\"bpm\":" + jsonNum(e.bpm);
+            j += ",\"zoom\":" + std::to_string(e.zoom);
+            j += ",\"dest\":" + std::to_string(e.dest);
+            j += ",\"amode\":" + jsonStr(e.amode);
+            j += std::string(",\"busy\":") + jsonBool(e.busy);
+            j += std::string(",\"cropUndo\":") + jsonBool(e.cropUndo);
+            j += std::string(",\"applyUndo\":") + jsonBool(e.applyUndo) + "}";
+        }
     }
 
     {

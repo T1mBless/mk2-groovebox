@@ -17,6 +17,7 @@
 namespace mk2::app::lcdc {
 
 constexpr int kWaveBuckets = 52;  // x 3 px = 156
+constexpr int kSeCols = 156;      // columnas de la onda de la pagina SAMPLE (1 px cada una)
 constexpr int kMsgY = 71;
 
 struct Palette {
@@ -63,6 +64,14 @@ struct Model {
     std::vector<std::string> bLines;
     int bSel = -1;           // fila 0..4 seleccionada (-1 = ninguna)
     std::string bFooter;     // "2.53s 44k ST >A06", "PROJ" o "DIR"
+    // Pagina SAMPLE (onda de la vista con zoom): columnas 0..kSeCols-1; -1 = fuera de la vista
+    bool seValid = false;                  // hay sample en el pad
+    std::vector<std::uint8_t> seWave;      // 0..255 por columna
+    int seStartPx = -1, seEndPx = -1, seCursorPx = -1;
+    bool seStartLeft = false, seEndRight = false;  // start/end quedan fuera de la vista (por la izquierda / derecha)
+    std::vector<int> seMarkPx, seMarkNo;   // cortes visibles: columna y numero de slice (1-based)
+    int seSelA = -1, seSelB = -1;          // columnas [A, B) del slice seleccionado (inverso)
+    std::string seCursorTxt;               // posicion del cursor en segundos ("1.250")
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -77,7 +86,10 @@ struct Model {
                slotLabel == o.slotLabel && padName == o.padName && vel == o.vel && levels16 == o.levels16 && wave == o.wave &&
                cursorPx == o.cursorPx && mutes == o.mutes && names == o.names && message == o.message &&
                bNoLib == o.bNoLib && bLoading == o.bLoading && bFolder == o.bFolder && bLines == o.bLines &&
-               bSel == o.bSel && bFooter == o.bFooter;
+               bSel == o.bSel && bFooter == o.bFooter && seValid == o.seValid && seWave == o.seWave &&
+               seStartPx == o.seStartPx && seEndPx == o.seEndPx && seCursorPx == o.seCursorPx &&
+               seStartLeft == o.seStartLeft && seEndRight == o.seEndRight && seMarkPx == o.seMarkPx &&
+               seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -344,6 +356,93 @@ inline void drawBrowse(Ctx& c, const Model& m) {
     c.fb.drawText(2, 64, mk2playui::fitText(foot, 1, 154), c.ink, 1);
 }
 
+// Pagina SAMPLE (maqueta "Editar sample"): onda de la vista con start/end, cortes numerados, el slice seleccionado en
+// inverso y el cursor; debajo tres filas de campos (el que tiene el foco, en inverso).
+inline void drawSample(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    if (focused(m, "pad"))  // foco en el campo Pad: caja alrededor del titulo
+        c.fb.drawRect(0, 0, Framebuffer::textWidth(mk2playui::fitText(m.titleLeft, 1, 100), 1) + 4, 11, c.bg);
+    constexpr int x0 = 2, yTop = 12, hgt = 30, mid = 27;
+    if (!m.seValid) {
+        const char* t = "SIN SAMPLE";
+        c.fb.drawText((160 - Framebuffer::textWidth(t, 1)) / 2, 24, t, c.ink, 1);
+        c.fb.drawText((160 - Framebuffer::textWidth("BROWSE>PAD", 1)) / 2, 34, "BROWSE>PAD", c.ink, 1);
+    } else {
+        const bool sel = m.seSelA >= 0 && m.seSelB > m.seSelA;
+        if (sel) c.fb.fillRect(x0 + m.seSelA, yTop, m.seSelB - m.seSelA, hgt, c.ink);
+        for (size_t i = 0; i < m.seWave.size() && i < static_cast<size_t>(kSeCols); ++i) {
+            const int h = std::max(1, (static_cast<int>(m.seWave[i]) * (hgt - 2) + 127) / 255);
+            const bool inSel = sel && static_cast<int>(i) >= m.seSelA && static_cast<int>(i) < m.seSelB;
+            c.fb.fillRect(x0 + static_cast<int>(i), mid - h / 2, 1, h, inSel ? c.bg : c.ink);
+        }
+        // start / end (corchetes)
+        auto bracket = [&](int px, bool left) {
+            c.fb.fillRect(x0 + px - (left ? 0 : 1), yTop, 2, hgt, c.ink);
+            const int sx = left ? x0 + px + 2 : x0 + px - 4;
+            c.fb.hline(sx, yTop, 3, c.ink);
+            c.fb.hline(sx, yTop + hgt - 1, 3, c.ink);
+        };
+        if (m.seStartPx >= 0) bracket(m.seStartPx, true);
+        else if (m.seStartLeft) c.fb.fillRect(x0, yTop, 1, hgt, c.ink);
+        if (m.seEndPx >= 0) bracket(std::min(m.seEndPx, kSeCols - 1), false);
+        else if (m.seEndRight) c.fb.fillRect(x0 + kSeCols - 1, yTop, 1, hgt, c.ink);
+        // cortes: linea vertical y numero (en una caja del fondo; el del slice seleccionado, en inverso sobre su relleno)
+        for (size_t i = 0; i < m.seMarkPx.size(); ++i) {
+            const int px = m.seMarkPx[i];
+            if (px < 0 || px >= kSeCols) continue;
+            if (!(sel && px == m.seSelA)) c.fb.vline(x0 + px, yTop, hgt, c.ink);
+        }
+        for (size_t i = 0; i < m.seMarkPx.size(); ++i) {
+            const int px = m.seMarkPx[i];
+            if (px < 0 || px >= kSeCols) continue;
+            const std::string t = std::to_string(m.seMarkNo[i]);
+            const int tw = Framebuffer::textWidth(t, 1);
+            const int nextPx = i + 1 < m.seMarkPx.size() ? m.seMarkPx[i + 1] : kSeCols + 100;
+            if (nextPx - px < tw + 3) continue;  // no cabe sin pisar al siguiente
+            const bool isSel = sel && px == m.seSelA;
+            if (isSel) {
+                c.fb.drawText(x0 + px + 2, yTop + 1, t, c.bg, 1);
+            } else {
+                c.fb.fillRect(x0 + px + 1, yTop, tw + 2, 9, c.bg);
+                c.fb.drawText(x0 + px + 2, yTop + 1, t, c.ink, 1);
+            }
+        }
+        if (m.seCursorPx >= 0 && m.seCursorPx < kSeCols)
+            for (int y = yTop; y < yTop + hgt; y += 2) c.fb.setPixel(x0 + m.seCursorPx, y, c.ink);
+    }
+    // Fila 1: S0.000 E2.530 C1.250 Z4X
+    {
+        int x = 2;
+        x += seg(c, x, 44, "S" + val(m, "start"), focused(m, "start"));
+        x += seg(c, x, 44, "E" + val(m, "end"), focused(m, "end"));
+        x += seg(c, x, 44, "C" + m.seCursorTxt, false);
+        std::string z = val(m, "zoom");
+        for (char& ch : z)
+            if (ch == 'x') ch = 'X';
+        seg(c, x, 44, "Z" + z, focused(m, "zoom"));
+    }
+    // Fila 2: chop + sus parametros y el slice
+    {
+        int x = 2;
+        const std::string chop = val(m, "chop");
+        x += seg(c, x, 53, chop, focused(m, "chop"));
+        if (chop != "MANUAL") x += seg(c, x, 53, "N" + val(m, "count"), focused(m, "count"));
+        if (chop == "TRANS") x += seg(c, x, 53, "S" + val(m, "sens"), focused(m, "sens"));
+        if (chop == "BPM") x += seg(c, x, 53, "B" + val(m, "bars"), focused(m, "bars"));
+        const std::string sl = "SL" + val(m, "slice");
+        seg(c, 158 - Framebuffer::textWidth(sl, 1), 53, sl, focused(m, "slice"));
+    }
+    // Fila 3: destino, modo y acciones
+    {
+        int x = 2;
+        x += seg(c, x, 62, ">" + val(m, "dest"), focused(m, "dest"));
+        x += seg(c, x, 62, val(m, "amode"), focused(m, "amode"));
+        x += seg(c, x, 62, "APPLY", focused(m, "apply"));
+        x += seg(c, x, 62, "CROP", focused(m, "crop"));
+        seg(c, x, 62, "UNDO", focused(m, "undo"));
+    }
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -362,6 +461,7 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (m.mode == Mode::Main) detail::drawMain(c, m);
     else if (m.mode == Mode::PadMute) detail::drawPadMute(c, m);
     else if (m.mode == Mode::Browse) detail::drawBrowse(c, m);
+    else if (m.mode == Mode::SampleEdit && !m.fields.empty()) detail::drawSample(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

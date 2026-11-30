@@ -59,6 +59,8 @@ data class UiStatus(
     val lcdPalette: Int = -1,
     /** Bloque `machine` (preset del modo MACHINE); null si el núcleo no lo informa. */
     val machine: MachineInfo? = null,
+    /** Bloque `sampleEdit` (modo SAMPLE); null si el núcleo no lo informa. */
+    val sampleEdit: SampleEditInfo? = null,
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -79,6 +81,73 @@ data class MachineInfo(val preset: String = "", val name: String = "") {
     val showInHeader: Boolean get() = !isClean && (name.isNotEmpty() || preset.isNotEmpty())
 
     fun headerText(): String = "MACH: " + name.ifEmpty { preset.uppercase() }
+}
+
+/**
+ * Bloque `sampleEdit` de statusJson. Con [frames] = 0 el pad no tiene sample. [slices] son los frames de inicio de
+ * cada slice; [sel] el slice seleccionado (-1 = ninguno); [chop] es "equal", "trans", "bpm" o "manual"; [amode] "pads" o "new".
+ */
+@androidx.compose.runtime.Immutable
+data class SampleEditInfo(
+    val slot: Int = -1,
+    val name: String = "",
+    val frames: Int = 0,
+    val rate: Int = 44100,
+    val channels: Int = 1,
+    val start: Int = 0,
+    val end: Int = 0,
+    val slices: List<Int> = emptyList(),
+    val sel: Int = -1,
+    val cursor: Int = 0,
+    val chop: String = "equal",
+    val count: Int = 8,
+    val sens: Float = 0.5f,
+    val bars: Int = 1,
+    val bpm: Double = 0.0,
+    val zoom: Int = 0,
+    val dest: Int = 0,
+    val amode: String = "pads",
+    val busy: Boolean = false,
+    val cropUndo: Boolean = false,
+    val applyUndo: Boolean = false,
+) {
+    val hasSample: Boolean get() = frames > 0
+    val durationSec: Double get() = if (rate > 0) frames.toDouble() / rate else 0.0
+
+    /** Fin (frame) del slice [i]: el siguiente inicio o el End de la región. */
+    fun sliceEnd(i: Int): Int = if (i + 1 < slices.size) slices[i + 1] else (if (end > 0) end else frames)
+
+    fun sliceDurationSec(i: Int): Double =
+        if (i !in slices.indices || rate <= 0) 0.0 else (sliceEnd(i) - slices[i]).coerceAtLeast(0).toDouble() / rate
+}
+
+private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
+    o ?: return null
+    val arr = o.optJSONArray("slices")
+    val slices = if (arr == null) emptyList() else List(arr.length()) { arr.optInt(it) }
+    return SampleEditInfo(
+        slot = o.optInt("slot", -1),
+        name = o.optString("name"),
+        frames = o.optInt("frames").coerceAtLeast(0),
+        rate = o.optInt("rate", 44100).coerceAtLeast(1),
+        channels = o.optInt("channels", 1).coerceAtLeast(1),
+        start = o.optInt("start"),
+        end = o.optInt("end"),
+        slices = slices,
+        sel = o.optInt("sel", -1),
+        cursor = o.optInt("cursor"),
+        chop = o.optString("chop", "equal").lowercase().ifEmpty { "equal" },
+        count = o.optInt("count", 8).coerceAtLeast(1),
+        sens = o.optDouble("sens", 0.5).let { if (it.isNaN()) 0.5f else it.toFloat().coerceIn(0f, 1f) },
+        bars = o.optInt("bars", 1).coerceAtLeast(1),
+        bpm = o.optDouble("bpm", 0.0).let { if (it.isNaN()) 0.0 else it },
+        zoom = o.optInt("zoom"),
+        dest = o.optInt("dest"),
+        amode = o.optString("amode", "pads").lowercase().ifEmpty { "pads" },
+        busy = o.optBoolean("busy"),
+        cropUndo = o.optBoolean("cropUndo"),
+        applyUndo = o.optBoolean("applyUndo"),
+    )
 }
 
 private fun parseMachine(m: JSONObject?): MachineInfo? =
@@ -282,6 +351,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             redoAvailable = o.optBoolean("redoAvailable"),
             lcdPalette = o.optInt("lcdPalette", -1),
             machine = parseMachine(o.optJSONObject("machine")),
+            sampleEdit = parseSampleEdit(o.optJSONObject("sampleEdit")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,

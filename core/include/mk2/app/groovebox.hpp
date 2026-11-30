@@ -148,6 +148,27 @@ struct MachineStatus {
     float outq = 0.55f;            // Q del filtro de salida 0,50..1,00
 };
 
+// Pagina SAMPLE (edicion y troceo del sample del pad seleccionado; ver "Edicion de samples" en core/README.md).
+// Con un pad vacio solo vale `slot` (frames = 0).
+struct SampleEditStatus {
+    int slot = 0;                        // pad seleccionado (absoluto 0..127)
+    std::string name;
+    std::int64_t frames = 0;             // 0 = no hay sample en el pad
+    int rate = 0, channels = 0;
+    std::int64_t start = 0, end = 0;     // region, en frames del sample
+    std::vector<std::uint32_t> slices;   // puntos de corte (frames), ordenados; el primero es start
+    int sel = 0;                         // slice seleccionado
+    std::int64_t cursor = 0;
+    std::string chop = "equal";          // "equal" | "trans" | "bpm" | "manual"
+    int count = 8, sens = 50, bars = 1;  // count 2..64, sens 0..100 %, bars 1..16
+    double bpm = 0.0;                    // acidBpm del sample o, si no hay, el de la region como bars compases de 4/4
+    int zoom = 1;                        // 1, 2, 4 ... 64
+    int dest = 0;                        // primer pad (absoluto) de destino de apply
+    std::string amode = "pads";          // "pads" (no destructivo) | "new"
+    bool busy = false;                   // analisis de transitorios, apply o crop en curso
+    bool cropUndo = false, applyUndo = false;
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -204,6 +225,7 @@ struct GrooveboxStatus {
     int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
     MachineStatus machine;
+    SampleEditStatus sampleEdit;
     BrowseStatus browse;
     ProjectStatus project;
 };
@@ -311,10 +333,43 @@ public:
     // --- Info de samples (seguro desde cualquier hilo; los picos se calculan fuera del audio) ---
     std::string slotName(int slot) const;  // "" si esta vacio
     SlotSampleInfo slotInfo(int slot) const;
+    // El Sample del slot (nullptr si esta vacio). Los pads de un troceo en modo PADS devuelven el MISMO puntero.
+    std::shared_ptr<const Sample> slotSample(int slot) const;
     // Pico absoluto por bloque (0..1; estereo = media de canales). false si el slot esta vacio.
     bool slotPeaks(int slot, int buckets, std::vector<float>& out) const;
+    // Pico absoluto 0..1 por bloque del rango [fromFrame, toFrame) del sample (se recorta al sample; estereo = media).
+    // false (out vacio) si el slot esta vacio o el rango es nulo. buckets se limita a 8192.
+    bool slotPeaksRange(int slot, std::int64_t fromFrame, std::int64_t toFrame, int buckets, std::vector<float>& out) const;
     // Disparos acumulados del slot (secuencia, repeat, pads); la UI destella al cambiar.
     std::uint32_t triggerCount(int slot) const;
+    // Pone `sample` en el slot absoluto (como si se hubiera cargado del browser: conserva los PadParams salvo
+    // start/end, lo selecciona y lo guarda en el proyecto). Ocupa el hueco ya (no es asincrono). false si el slot es
+    // invalido, `sample` es nulo/vacio o la cola del Sampler esta llena. Pensado para tests y para el anfitrion.
+    bool loadSampleToSlot(int slot, std::shared_ptr<const Sample> sample, const std::string& name);
+
+    // --- Edicion y troceo de samples (pagina SAMPLE; el MK2 y la tablet comparten el mismo estado) ---
+    // Operan sobre el sample del pad SELECCIONADO (selectSlot). Cualquier hilo salvo el de audio; el analisis de
+    // transitorios, las copias de audio y apply/crop corren en el hilo trabajador (isBusy()/waitIdle()). Con el pad
+    // vacio no hacen nada. Los frames se recortan a su rango. Editar los cortes a mano (sliceAdd/Remove/Move/Clear)
+    // pasa el troceo a "manual"; el primer corte es siempre start y no se puede quitar.
+    void sampleSetStart(std::int64_t frame);
+    void sampleSetEnd(std::int64_t frame);
+    void sliceAdd(std::int64_t frame);
+    void sliceRemove(int index);
+    void sliceMove(int index, std::int64_t frame);
+    void sliceClear();                       // deja solo el corte de start (modo manual)
+    // mode: "equal" | "trans" | "bpm" | "manual" (false si no existe). count 2..64, sens 0..100, bars 1..16.
+    bool sampleChop(const std::string& mode, int count, float sens, int bars);
+    void sampleSelectSlice(int index);       // tambien mueve el cursor al inicio del slice
+    void sampleSetCursor(std::int64_t frame);
+    // Asigna los slices a pads desde `destSlot` (absoluto; < 0 = el de status().sampleEdit.dest) en modo "pads" (todos
+    // al MISMO Sample con sampleStart/sampleEnd) o "new" (cada slice como sample propio recortado), con UNA entrada de
+    // deshacer (campo `undo`). Sin confirmacion. false si el modo no existe.
+    bool sampleApply(int destSlot, const std::string& mode);
+    void sampleCrop();                       // recorte destructivo a start..end con respaldo de un nivel (campo `undo`)
+    // Audicion por el canal de preescucha del Engine (no se graba ni usa slots): index >= 0 = ese slice (y lo
+    // selecciona), -1 = la region completa, -2 = parar.
+    void sampleAudition(int index);
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
     // Todo es asincrono: las llamadas encolan trabajo para el hilo trabajador y vuelven. El resultado se lee en

@@ -21,7 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Menús superpuestos de la UI; solo uno abierto a la vez. Los pinta [dev.mk2.groovebox.ui.components.MenuLayer]. */
-enum class UiMenu { NONE, PALETTE, LEVELS16, MODES, SAVE, LOAD }
+enum class UiMenu { NONE, PALETTE, LEVELS16, MODES, SAVE, LOAD, SAMPLE_APPLY, SAMPLE_CROP }
 
 /** Carga de proyecto pendiente de confirmar: posición en la lista filtrada del browser y nombre mostrado. */
 data class PendingLoad(val index: Int, val name: String)
@@ -458,6 +458,26 @@ class Mk2Ui(
         wave = p
     }
 
+    // ---- picos por tramo (pantalla SAMPLE) ----------------------------------------------------
+
+    private val rangeCache = object : LinkedHashMap<String, FloatArray>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?) = size > RANGE_CACHE_MAX
+    }
+
+    /** Picos en caché de un tramo, o null (no pide nada al núcleo). [stamp] identifica el contenido del sample. */
+    fun cachedPeaksRange(stamp: String, slot: Int, from: Int, to: Int, buckets: Int): FloatArray? =
+        synchronized(rangeCache) { rangeCache["$stamp|$slot|$from|$to|$buckets"] }
+
+    /** Picos 0..1 de [from, to) en [buckets] bloques, con caché LRU de 32 tramos. Vacío si falla. */
+    suspend fun loadPeaksRange(stamp: String, slot: Int, from: Int, to: Int, buckets: Int): FloatArray {
+        cachedPeaksRange(stamp, slot, from, to, buckets)?.let { return it }
+        val p = withContext(Dispatchers.Default) {
+            try { backend.slotPeaksRange(slot, from, to, buckets) } catch (e: Throwable) { EMPTY }
+        }
+        if (p.isNotEmpty()) synchronized(rangeCache) { rangeCache["$stamp|$slot|$from|$to|$buckets"] = p }
+        return p
+    }
+
     // ---- lectura periódica ------------------------------------------------------------------
 
     private class Snap(val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?)
@@ -576,6 +596,7 @@ class Mk2Ui(
         const val POLL_MS = 33L
         const val FLASH_MS = 120L
         const val WAVE_BUCKETS = 128
+        private const val RANGE_CACHE_MAX = 32
         private val EMPTY = FloatArray(0)
     }
 }

@@ -409,6 +409,15 @@ void Engine::previewPlay(std::shared_ptr<const Sample> s) {
     pushPreview(std::move(c));
 }
 
+void Engine::previewPlayRegion(std::shared_ptr<const Sample> s, uint32_t startFrame, uint32_t endFrame) {
+    PrevCmd c;
+    c.stop = !s;
+    c.s = std::move(s);
+    c.startF = startFrame;
+    c.endF = endFrame;
+    pushPreview(std::move(c));
+}
+
 void Engine::previewStop() {
     PrevCmd c;
     c.stop = true;
@@ -444,13 +453,15 @@ void Engine::drainPreview() {
             prevB_.s = std::move(prevA_.s);
             prevB_.pos = prevA_.pos;
             prevB_.step = prevA_.step;
+            prevB_.endPos = prevA_.endPos;
             prevB_.env = prevA_.env;
             prevB_.fadingOut = true;
             prevA_ = PrevVoice();
         }
         if (!c.stop && c.s && c.s->frames() > 0) {
             prevA_.s = std::move(c.s);
-            prevA_.pos = 0.0;
+            prevA_.pos = static_cast<double>(c.startF);
+            prevA_.endPos = c.endF > 0 ? static_cast<double>(c.endF) : 0.0;
             prevA_.step = prevA_.s->sampleRate > 0 ? static_cast<double>(prevA_.s->sampleRate) / static_cast<double>(rate_) : 1.0;
             prevA_.env = 0.0f;
             prevA_.fadingOut = false;
@@ -471,6 +482,8 @@ void Engine::mixPreviewVoice(PrevVoice& v, float* out, int n) {
     if (!v.s) return;
     const Sample& s = *v.s;
     const size_t frames = s.frames();
+    const size_t limit = v.endPos > 0.0 ? std::min(frames, static_cast<size_t>(v.endPos)) : frames;
+    const double tail = v.endPos > 0.0 ? std::max(1.0, 0.004 * static_cast<double>(s.sampleRate > 0 ? s.sampleRate : rate_)) : 0.0;
     const float* d = s.data.data();
     const bool st = s.channels >= 2;
     const size_t ch = st ? 2 : 1;
@@ -478,7 +491,7 @@ void Engine::mixPreviewVoice(PrevVoice& v, float* out, int n) {
     const float dec = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.015 * rate_)));
     for (int i = 0; i < n; ++i) {
         const size_t i0 = static_cast<size_t>(v.pos);
-        if (i0 >= frames) {
+        if (i0 >= limit) {
             retirePreview(std::move(v.s));
             v = PrevVoice();
             return;
@@ -497,7 +510,11 @@ void Engine::mixPreviewVoice(PrevVoice& v, float* out, int n) {
         } else if (v.env < 1.0f) {
             v.env = std::min(1.0f, v.env + inc);
         }
-        const float g = kPreviewGain * v.env;
+        float g = kPreviewGain * v.env;
+        if (tail > 0.0) {  // fade de salida corto al final de la region
+            const double rem = static_cast<double>(limit) - v.pos;
+            if (rem < tail) g *= static_cast<float>(std::max(0.0, rem) / tail);
+        }
         out[2 * i] = std::max(-1.0f, std::min(1.0f, out[2 * i] + l * g));
         out[2 * i + 1] = std::max(-1.0f, std::min(1.0f, out[2 * i + 1] + r * g));
         v.pos += v.step;

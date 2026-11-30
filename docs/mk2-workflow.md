@@ -25,7 +25,7 @@ Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2
 | **SHIFT + BROWSE** | En BROWSE: carpeta anterior (como en la MPC del usuario). En cualquier otra página: GUARDAR con confirmación |
 | **SHIFT + MAIN** | GUARDAR con confirmación, desde cualquier página (también BROWSE) |
 | **BROWSE** | Browser. El jog navega con preescucha automática, pulsar el jog abre la carpeta o carga en el pad seleccionado, y golpear un pad carga el archivo en ese pad |
-| **SAMPLE START / SAMPLE END** | Abre SAMPLE EDIT del último pad con el foco en Start o End. El jog ajusta y el strip recorre la onda |
+| **SAMPLE START / SAMPLE END** | Abre la página SAMPLE (editar y trocear) del pad seleccionado con el foco en Start o End. El jog ajusta (el paso depende del zoom) y el strip en FOCO recorre el cursor. En SAMPLE, los pads tocan los slices sin grabarlos; campos chop (EQUAL/TRANS/BPM/MANUAL), count, sens, bars, slice, dest, amode (PADS no destructivo / NEW), apply, crop y undo |
 | **SAMPLE SELECT** | Elegir qué sample del proyecto suena en el pad seleccionado |
 | **PROGRAM SELECT / TRACK SELECT** | Elegir programa (kit) o pista con el jog |
 | **ZOOM** | Zoom de la onda en SAMPLE EDIT y vista por compás en SEQ |

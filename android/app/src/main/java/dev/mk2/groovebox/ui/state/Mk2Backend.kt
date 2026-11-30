@@ -56,6 +56,24 @@ interface Mk2Backend {
     fun listProjects(): Array<String>
     fun flushAutosave()
     fun libraryRefresh()
+
+    // Edición y troceo de samples (modo SAMPLE). Los frames son del sample completo; mode: "equal"|"trans"|"bpm"|"manual".
+    fun sampleSetStart(frame: Int)
+    fun sampleSetEnd(frame: Int)
+    fun sliceAdd(frame: Int)
+    fun sliceRemove(index: Int)
+    fun sliceMove(index: Int, frame: Int)
+    fun sliceClear()
+    fun sampleChop(mode: String, count: Int, sens: Float, bars: Int)
+    fun sampleSelectSlice(index: Int)
+    fun sampleSetCursor(frame: Int)
+    /** [mode]: "pads" (no destructivo) o "new" (samples nuevos). */
+    fun sampleApply(destSlot: Int, mode: String)
+    fun sampleCrop()
+    /** [index] -1 = región completa, -2 = parar. */
+    fun sampleAudition(index: Int)
+    /** Picos 0..1 de [fromFrame, toFrame) en [buckets] bloques. */
+    fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -108,6 +126,20 @@ object NativeBackend : Mk2Backend {
     override fun listProjects() = NativeBridge.listProjects()
     override fun flushAutosave() = NativeBridge.flushAutosave()
     override fun libraryRefresh() = NativeBridge.libraryRefresh()
+    override fun sampleSetStart(frame: Int) { NativeBridge.sampleSetStart(frame) }
+    override fun sampleSetEnd(frame: Int) { NativeBridge.sampleSetEnd(frame) }
+    override fun sliceAdd(frame: Int) { NativeBridge.sliceAdd(frame) }
+    override fun sliceRemove(index: Int) { NativeBridge.sliceRemove(index) }
+    override fun sliceMove(index: Int, frame: Int) { NativeBridge.sliceMove(index, frame) }
+    override fun sliceClear() { NativeBridge.sliceClear() }
+    override fun sampleChop(mode: String, count: Int, sens: Float, bars: Int) { NativeBridge.sampleChop(mode, count, sens, bars) }
+    override fun sampleSelectSlice(index: Int) { NativeBridge.sampleSelectSlice(index) }
+    override fun sampleSetCursor(frame: Int) { NativeBridge.sampleSetCursor(frame) }
+    override fun sampleApply(destSlot: Int, mode: String) { NativeBridge.sampleApply(destSlot, mode) }
+    override fun sampleCrop() { NativeBridge.sampleCrop() }
+    override fun sampleAudition(index: Int) { NativeBridge.sampleAudition(index) }
+    override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
+        NativeBridge.slotPeaksRange(slot, fromFrame, toFrame, buckets)
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -160,6 +192,20 @@ object FakeBackend : Mk2Backend {
     override fun listProjects() = FakeData.projects
     override fun flushAutosave() {}
     override fun libraryRefresh() {}
+    override fun sampleSetStart(frame: Int) {}
+    override fun sampleSetEnd(frame: Int) {}
+    override fun sliceAdd(frame: Int) {}
+    override fun sliceRemove(index: Int) {}
+    override fun sliceMove(index: Int, frame: Int) {}
+    override fun sliceClear() {}
+    override fun sampleChop(mode: String, count: Int, sens: Float, bars: Int) {}
+    override fun sampleSelectSlice(index: Int) {}
+    override fun sampleSetCursor(frame: Int) {}
+    override fun sampleApply(destSlot: Int, mode: String) {}
+    override fun sampleCrop() {}
+    override fun sampleAudition(index: Int) {}
+    override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
+        FakeData.rangePeaks(fromFrame, toFrame, buckets, FakeData.SAMPLE_FRAMES)
 }
 
 object FakeData {
@@ -260,6 +306,39 @@ object FakeData {
          "machine":{"preset":"v1226","name":"12/26"},
          "selectedSlot":5,"stripMode":"focus","levels16":false,"lcdPalette":0}
     """.trimIndent()
+
+    const val SAMPLE_FRAMES = 111_600
+
+    /** statusJson en SAMPLE con un sample falso (breakbeat, 2.53 s) y 8 slices. */
+    val sampleStatusJson = """
+        {"initialized":true,"transport":"stopped","bpm":92.0,"bank":0,
+         "page":{"mode":"sample","title":"SAMPLE EDIT","focus":0,"modeMenu":false,"fields":[
+           {"id":"pad","label":"Pad","value":"A01","editable":false},
+           {"id":"start","label":"Start","value":"0.000","editable":true},
+           {"id":"end","label":"End","value":"2.531","editable":true}]},
+         "sampleEdit":{"slot":0,"name":"breakbeat_95","frames":$SAMPLE_FRAMES,"rate":44100,"channels":2,
+           "start":0,"end":$SAMPLE_FRAMES,
+           "slices":[0,13950,27900,41292,55800,69192,83700,97092],"sel":2,"cursor":30000,
+           "chop":"equal","count":8,"sens":0.5,"bars":2,"bpm":95.0,"zoom":0,"dest":16,"amode":"pads",
+           "busy":false,"cropUndo":false,"applyUndo":false},
+         "selectedSlot":0,"stripMode":"focus","levels16":false,"lcdPalette":0}
+    """.trimIndent()
+
+    /** Estado SAMPLE de un pad sin sample. */
+    val sampleEmptyStatusJson = """
+        {"initialized":true,"transport":"stopped","bpm":92.0,"bank":0,
+         "page":{"mode":"sample","title":"SAMPLE EDIT","focus":0,"modeMenu":false,"fields":[]},
+         "sampleEdit":{"slot":3,"name":"","frames":0,"rate":44100,"channels":1,"start":0,"end":0,"slices":[],"sel":-1},
+         "selectedSlot":3,"stripMode":"focus","levels16":false,"lcdPalette":0}
+    """.trimIndent()
+
+    /** Picos falsos de un tramo [from, to) de un sample de [total] frames: golpes que decaen cada 1/8. */
+    fun rangePeaks(from: Int, to: Int, buckets: Int, total: Int): FloatArray = FloatArray(buckets) { i ->
+        val f = from + (to - from).toLong() * i / buckets.coerceAtLeast(1)
+        val x = f.toFloat() / total
+        val local = (x * 8f) % 1f
+        (kotlin.math.exp(-local * 5f) * (0.65f + 0.35f * kotlin.math.abs(kotlin.math.sin(x * 900f))) + 0.05f).coerceIn(0f, 1f)
+    }
 
     val kit = listOf(
         "kick", "snare", "clap", "rim", "hat_closed", "hat_open", "tom_hi", "tom_mid",

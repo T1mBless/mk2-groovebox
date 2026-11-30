@@ -24,11 +24,30 @@
 #include "mk2/app/media_library.hpp"
 #include "project_io.hpp"
 #include "mk2/engine/sample.hpp"
+#include "mk2/engine/sample_edit.hpp"
 #include "mk2/framebuffer.hpp"
 #include "mk2/protocol.hpp"
 #include "mk2/transport.hpp"
 
 using namespace mk2;
+
+// Contador de reservas del hilo de audio de las pruebas (el hilo que llama a renderAudio, con t_countHere activo):
+// operator new/delete globales solo en este ejecutable.
+static std::atomic<bool> g_countAllocs{false};
+static std::atomic<long> g_allocCount{0};
+static thread_local bool t_countHere = false;
+void* operator new(std::size_t n) {
+    if (t_countHere && g_countAllocs.load(std::memory_order_relaxed)) g_allocCount.fetch_add(1);
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void* operator new[](std::size_t n) { return operator new(n); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
 using mk2::app::Groovebox;
 using mk2::app::GrooveboxOptions;
 using mk2::app::Levels16Type;
@@ -867,7 +886,7 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
     // Paginas provisionales: sin campos
-    for (const char* id : {"sample", "recin", "browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
+    for (const char* id : {"recin", "browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
         CHECK(r.gb.setModeById(id));
         pg = r.gb.page();
         CHECK(pg.fields.empty());
@@ -942,9 +961,9 @@ TEST(page_buttons_main_browse_program_padmute) {
     r.press(Button::SAMPLE_SELECT);
     r.gb.pumpUi();
     CHECK_EQ(r.gb.status().message, std::string("M3"));
-    r.press(Button::ZOOM);
-    r.gb.pumpUi();
-    CHECK_EQ(r.gb.status().message, std::string("M3"));
+    r.press(Button::ZOOM);  // M3-A: ZOOM abre la pagina SAMPLE con el foco en Zoom
+    CHECK(r.gb.page().mode == Mode::SampleEdit);
+    CHECK_EQ(focusId(r), std::string("zoom"));
 }
 
 TEST(nudge_moves_focus_between_editable_fields) {
@@ -971,32 +990,35 @@ TEST(nudge_moves_focus_between_editable_fields) {
     CHECK_EQ(focusId(r), std::string("mach"));
 }
 
-TEST(sample_start_end_open_program_with_focus_and_jog_moves_them) {
+TEST(sample_start_end_open_sample_page_with_focus_and_jog_moves_them) {
     Rig r;
     r.gb.loadTestKit(0);
     CHECK(r.attach());
     r.press(Button::SAMPLE_START);
-    CHECK(r.gb.page().mode == Mode::Program);
+    CHECK(r.gb.page().mode == Mode::SampleEdit);
     CHECK_EQ(focusId(r), std::string("start"));
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
-    r.jog(1);
-    CHECK_EQ(fieldValue(r, "start"), std::string("0.010"));
+    r.jog(1);  // paso normal con zoom 1x: ~1/200 de la vista
+    const double st1 = num(fieldValue(r, "start"));
+    const std::int64_t f1 = r.gb.status().sampleEdit.start;
+    CHECK(st1 > 0.0005);
     r.down(Button::SHIFT);
     r.jog(1);
     r.up(Button::SHIFT);
-    CHECK_EQ(fieldValue(r, "start"), std::string("0.011"));  // fino: 1 ms
-    r.jog(-5);  // no baja de 0
+    const std::int64_t f2 = r.gb.status().sampleEdit.start;
+    CHECK(f2 > f1);  // fino: suma un paso mas pequeno
+    CHECK(f2 - f1 < f1 / 5);
+    r.jog(-50);  // no baja de 0
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     r.press(Button::SAMPLE_END);
     CHECK_EQ(focusId(r), std::string("end"));
-    const double len = num(fieldValue(r, "len"));
+    const double end0 = num(fieldValue(r, "end"));
     r.jog(-1);
-    CHECK(std::abs(num(fieldValue(r, "end")) - (len - 0.010)) < 0.0015);
+    CHECK(num(fieldValue(r, "end")) < end0);
     r.jog(50);  // no pasa de la duracion
-    CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
+    CHECK(std::abs(num(fieldValue(r, "end")) - end0) < 1e-9);
     for (int i = 0; i < 40; ++i) r.jog(-60);  // ni baja de start + 1 frame
     CHECK(num(fieldValue(r, "end")) < 0.002);
-    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
 }
 
 TEST(tune_held_with_jog_and_strip_tunes_selected_pad) {
@@ -4113,6 +4135,662 @@ TEST(baked_sample_is_saved_with_the_project_and_the_original_is_not) {
     const auto loaded = bakeHit(r, 5);
     CHECK(maxDiffOf(baked, loaded) < 1e-5);
 }
+
+// ===========================================================================
+// M3-A: edicion y troceo de samples (pagina SAMPLE)
+// ===========================================================================
+namespace {
+
+constexpr int kSeRate = 44100;
+
+// Sample sintetico: silencio digital con golpes (seno de 220 Hz con caida exponencial) en `hits` = {segundo, amplitud}.
+std::shared_ptr<Sample> synthHits(double secs, const std::vector<std::pair<double, float>>& hits, int channels = 1,
+                                  int rate = kSeRate) {
+    auto s = std::make_shared<Sample>();
+    s->name = "amen";
+    s->sampleRate = rate;
+    s->channels = channels;
+    const size_t n = static_cast<size_t>(secs * rate);
+    s->data.assign(n * static_cast<size_t>(channels), 0.0f);
+    for (const auto& h : hits) {
+        const size_t a = static_cast<size_t>(h.first * rate);
+        for (size_t i = 0; a + i < n && i < static_cast<size_t>(0.4 * rate); ++i) {
+            const double t = static_cast<double>(i) / rate;
+            const float v = h.second * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 220.0 * t) * std::exp(-t / 0.04));
+            for (int c = 0; c < channels; ++c) s->data[(a + i) * static_cast<size_t>(channels) + static_cast<size_t>(c)] += v;
+        }
+    }
+    return s;
+}
+
+std::shared_ptr<Sample> synthRamp(size_t frames, int channels = 2) {
+    auto s = std::make_shared<Sample>();
+    s->name = "amen";
+    s->sampleRate = kSeRate;
+    s->channels = channels;
+    s->data.resize(frames * static_cast<size_t>(channels));
+    for (size_t i = 0; i < frames; ++i)
+        for (int c = 0; c < channels; ++c)
+            s->data[i * static_cast<size_t>(channels) + static_cast<size_t>(c)] = 0.5f * std::sin(static_cast<float>(i) * 0.05f);
+    return s;
+}
+
+void seLoad(Rig& r, int slot, std::shared_ptr<Sample> s) {
+    CHECK(r.gb.loadSampleToSlot(slot, s, s->name));
+    r.gb.selectSlot(slot);
+    r.gb.setMode(Mode::SampleEdit);
+}
+
+}  // namespace
+
+TEST(sample_page_has_the_contract_fields_and_status_values) {
+    Rig r;
+    seLoad(r, 5, synthRamp(121000));
+    const auto pg = r.gb.page();
+    const char* ids[] = {"pad", "start", "end", "chop", "count", "sens", "bars", "slice", "zoom", "dest", "amode", "apply", "crop", "undo"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(14));
+    for (size_t i = 0; i < pg.fields.size() && i < 14; ++i) {
+        CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+        CHECK(pg.fields[i].editable);
+    }
+    CHECK_EQ(pg.title, std::string("SAMPLE"));
+    const auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slot, 5);
+    CHECK_EQ(se.frames, 121000);
+    CHECK_EQ(se.start, 0);
+    CHECK_EQ(se.end, 121000);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(se.chop, std::string("equal"));
+    CHECK_EQ(se.count, 8);
+    CHECK_EQ(se.sens, 50);
+    CHECK_EQ(se.bars, 1);
+    CHECK_EQ(se.zoom, 1);
+    CHECK_EQ(se.dest, 16);  // pad 1 del banco siguiente (B01)
+    CHECK_EQ(se.amode, std::string("pads"));
+    CHECK(!se.busy);
+    CHECK(!se.cropUndo && !se.applyUndo);
+    CHECK_EQ(fieldValue(r, "dest"), std::string("B01"));
+    r.gb.selectSlot(100);  // pad vacio
+    const auto e2 = r.gb.status().sampleEdit;
+    CHECK_EQ(e2.slot, 100);
+    CHECK_EQ(e2.frames, 0);
+    r.gb.selectSlot(5);
+    // dest en el ultimo banco: el actual
+    seLoad(r, 120, synthRamp(48000));
+    CHECK_EQ(r.gb.status().sampleEdit.dest, 112);
+}
+
+TEST(sample_chop_equal_8_gives_8_equal_slices_and_count_changes_recompute) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    for (size_t i = 0; i < se.slices.size(); ++i) CHECK_EQ(static_cast<int>(se.slices[i]), static_cast<int>(i) * 10000);
+    r.gb.adjustField(fieldIdx(r, "count"), 2, false);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.count, 10);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(10));
+    r.gb.sampleSetStart(8000);  // cambiar la region recalcula
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(static_cast<int>(se.slices[0]), 8000);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(10));
+    r.gb.sampleSetEnd(48000);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.end, 48000);
+    CHECK(se.slices.back() < 48000u);
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
+    CHECK(!r.gb.sampleChop("zzz", 4, 50, 1));
+}
+
+TEST(sample_chop_transients_finds_four_known_hits_within_5ms_and_sens_changes_the_count) {
+    const std::vector<std::pair<double, float>> hits = {{0.30, 0.8f}, {0.80, 0.8f}, {1.30, 0.8f}, {1.80, 0.8f}};
+    auto s = synthHits(2.4, hits);
+    const auto on = detectOnsets(*s, 0, static_cast<std::uint32_t>(s->frames()), 50, 63);
+    CHECK_EQ(on.size(), static_cast<size_t>(4));
+    for (size_t i = 0; i < on.size() && i < 4; ++i) CHECK(std::abs(static_cast<double>(on[i]) / kSeRate - hits[i].first) < 0.005);
+    // Por el Groovebox (asincrono, en el trabajador)
+    Rig r;
+    seLoad(r, 5, s);
+    CHECK(r.gb.sampleChop("trans", 16, 50, 1));
+    settle(r);
+    const auto se = r.gb.status().sampleEdit;
+    CHECK(!se.busy);
+    CHECK_EQ(se.chop, std::string("trans"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(5));  // start + 4 golpes
+    if (se.slices.size() == 5) {
+        CHECK_EQ(static_cast<int>(se.slices[0]), 0);
+        for (size_t i = 0; i < 4; ++i) CHECK(std::abs(static_cast<double>(se.slices[i + 1]) / kSeRate - hits[i].first) < 0.005);
+    }
+    // count limita el total
+    CHECK(r.gb.sampleChop("trans", 3, 50, 1));
+    settle(r);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(3));
+    // Golpes flojos (-24 dB): solo con sens alta
+    auto w = synthHits(2.4, {{0.30, 0.8f}, {0.80, 0.05f}, {1.30, 0.8f}, {1.80, 0.05f}});
+    const auto lo = detectOnsets(*w, 0, static_cast<std::uint32_t>(w->frames()), 10, 63);
+    const auto hi = detectOnsets(*w, 0, static_cast<std::uint32_t>(w->frames()), 90, 63);
+    CHECK_EQ(lo.size(), static_cast<size_t>(2));
+    CHECK_EQ(hi.size(), static_cast<size_t>(4));
+    // Longitud minima de 30 ms entre cortes
+    auto close = synthHits(1.0, {{0.30, 0.8f}, {0.31, 0.8f}, {0.60, 0.8f}});
+    const auto c = detectOnsets(*close, 0, static_cast<std::uint32_t>(close->frames()), 50, 63);
+    for (size_t i = 1; i < c.size(); ++i) CHECK(c[i] - c[i - 1] >= static_cast<std::uint32_t>(kSeRate * 30 / 1000));
+}
+
+TEST(sample_chop_transients_snaps_to_zero_crossings_and_gives_nothing_on_silence) {
+    auto s = synthHits(1.5, {{0.4, 0.8f}, {1.0, 0.8f}});
+    const auto on = detectOnsets(*s, 0, static_cast<std::uint32_t>(s->frames()), 50, 63);
+    CHECK_EQ(on.size(), static_cast<size_t>(2));
+    for (std::uint32_t p : on) {
+        const float a = s->data[p], b = s->data[p + 1];
+        CHECK(a == 0.0f || b == 0.0f || (a < 0.0f) != (b < 0.0f));
+    }
+    auto z = std::make_shared<Sample>();
+    z->sampleRate = kSeRate;
+    z->data.assign(kSeRate, 0.0f);
+    CHECK(detectOnsets(*z, 0, kSeRate, 90, 63).empty());
+}
+
+TEST(sample_chop_bpm_with_acid_120_and_bars_1_gives_16_sixteenth_notes) {
+    Rig r;
+    auto s = synthRamp(2 * kSeRate);  // 2 s = 1 compas a 120
+    s->acidBpm = 120.0;
+    seLoad(r, 5, s);
+    CHECK(r.gb.sampleChop("bpm", 16, 50, 1));
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(16));
+    for (size_t i = 0; i < se.slices.size(); ++i) CHECK(std::abs(static_cast<double>(se.slices[i]) - static_cast<double>(i) * 5512.5) <= 1.0);
+    CHECK(std::abs(se.bpm - 120.0) < 1e-9);
+    CHECK(r.gb.sampleChop("bpm", 8, 50, 1));  // se agrupan: corcheas
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
+    // sin acid: la region entre bars compases
+    auto t = synthRamp(4 * kSeRate);
+    t->acidBpm = 0.0;
+    seLoad(r, 6, t);
+    CHECK(r.gb.sampleChop("bpm", 16, 50, 2));  // 2 compases en 4 s = 120 BPM, 32 pasos agrupados de 2
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(16));
+    CHECK(std::abs(se.bpm - 120.0) < 1e-6);
+    CHECK_EQ(static_cast<int>(se.slices[1]), kSeRate / 4);
+}
+
+TEST(sample_chop_manual_add_remove_move_select_and_clear) {
+    Rig r;
+    seLoad(r, 5, synthRamp(100000));
+    r.gb.sliceAdd(30000);  // editar a mano pasa a MANUAL conservando lo que habia (EQUAL 8)
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("manual"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(9));
+    r.gb.sliceClear();
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK_EQ(static_cast<int>(se.slices[0]), 0);
+    r.gb.sliceAdd(60000);
+    r.gb.sliceAdd(20000);
+    r.gb.sliceAdd(20000);   // repetido: no duplica
+    r.gb.sliceAdd(100000);  // fuera de la region
+    r.gb.sliceAdd(0);       // en start
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK_EQ(static_cast<int>(se.slices[1]), 20000);
+    CHECK_EQ(static_cast<int>(se.slices[2]), 60000);
+    r.gb.sliceMove(1, 70000);  // no pasa del vecino
+    CHECK_EQ(static_cast<int>(r.gb.status().sampleEdit.slices[1]), 59999);
+    r.gb.sliceMove(1, 25000);
+    CHECK_EQ(static_cast<int>(r.gb.status().sampleEdit.slices[1]), 25000);
+    r.gb.sliceRemove(0);  // el primero no se quita
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(3));
+    r.gb.sliceRemove(1);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(2));
+    CHECK_EQ(static_cast<int>(se.slices[1]), 60000);
+    r.gb.sampleSelectSlice(1);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.sel, 1);
+    CHECK_EQ(se.cursor, 60000);
+    r.gb.sampleSelectSlice(99);
+    CHECK_EQ(r.gb.status().sampleEdit.sel, 1);
+    // start mueve el primer corte y descarta los que quedan antes
+    r.gb.sampleSetStart(70000);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK_EQ(static_cast<int>(se.slices[0]), 70000);
+    // Desde el MK2: pulsar el jog en `slice` corta en el cursor; SHIFT + pulsar quita el mas cercano
+    CHECK(r.attach());
+    r.gb.sampleSetStart(0);
+    r.gb.sampleSetCursor(40000);
+    r.gb.focusField(fieldIdx(r, "slice"));
+    r.press(Button::JOG_PRESS);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(2));
+    r.jog(3);  // en MANUAL el jog mueve el cursor
+    CHECK(r.gb.status().sampleEdit.cursor > 40000);
+    r.down(Button::SHIFT);
+    r.press(Button::JOG_PRESS);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
+}
+
+TEST(sample_apply_pads_mode_shares_the_sample_and_sets_start_end_per_pad) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    const auto src = r.gb.slotSample(5);
+    CHECK(r.gb.sampleApply(-1, "pads"));
+    settle(r);
+    CHECK_EQ(r.gb.status().message, std::string("APPLIED 8>B01"));
+    for (int i = 0; i < 8; ++i) {
+        CHECK(r.gb.slotSample(16 + i) == src);
+        CHECK_EQ(r.gb.slotName(16 + i), std::string("amen #") + std::to_string(i + 1));
+        r.gb.selectSlot(16 + i);
+        r.gb.setMode(Mode::Program);
+        CHECK(std::abs(num(fieldValue(r, "start")) - i * 10000.0 / kSeRate) < 0.0011);
+        CHECK(std::abs(num(fieldValue(r, "end")) - (i + 1) * 10000.0 / kSeRate) < 0.0011);
+    }
+    CHECK(r.gb.slotSample(24) == nullptr);
+    r.gb.selectSlot(5);
+    CHECK(r.gb.status().sampleEdit.applyUndo);
+    // destino explicito
+    CHECK(r.gb.sampleApply(40, "pads"));
+    settle(r);
+    CHECK(r.gb.slotSample(47) == src);
+    CHECK(r.gb.slotSample(48) == nullptr);
+}
+
+TEST(sample_apply_new_mode_makes_independent_samples_with_the_right_lengths) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    r.gb.sampleSetStart(8000);
+    r.gb.sampleSetEnd(72000);  // region de 64000 frames
+    CHECK(r.gb.sampleChop("equal", 8, 50, 1));
+    const auto src = r.gb.slotSample(5);
+    CHECK(r.gb.sampleApply(32, "new"));
+    settle(r);
+    for (int i = 0; i < 8; ++i) {
+        const auto s = r.gb.slotSample(32 + i);
+        CHECK(s != nullptr);
+        if (!s) continue;
+        CHECK(s != src);
+        CHECK_EQ(static_cast<int>(s->frames()), 8000);
+        CHECK_EQ(r.gb.slotInfo(32 + i).frames, 8000);
+        CHECK(s->data[0] == src->data[static_cast<size_t>(8000 + i * 8000) * 2]);  // el trozo i empieza en 8000 + i * 8000
+        r.gb.selectSlot(32 + i);
+        r.gb.setMode(Mode::Program);
+        CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    }
+    CHECK(r.gb.slotSample(40) == nullptr);
+}
+
+TEST(sample_apply_and_crop_undo_through_the_undo_field_without_extra_confirmation) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    CHECK(r.gb.sampleApply(-1, "new"));
+    settle(r);
+    CHECK(r.gb.slotSample(16) != nullptr);
+    r.gb.selectSlot(5);
+    CHECK_EQ(fieldValue(r, "undo"), std::string("JOG=UNDO"));
+    r.gb.focusField(fieldIdx(r, "undo"));
+    r.gb.pressEnter();  // una sola vez: sin confirmacion
+    CHECK(r.gb.slotSample(16) == nullptr);
+    CHECK_EQ(r.gb.status().message, std::string("APPLY UNDONE"));
+    CHECK(!r.gb.status().sampleEdit.applyUndo);
+    CHECK_EQ(fieldValue(r, "undo"), std::string("-"));
+    // Un apply sobre pads con contenido: el undo devuelve lo anterior
+    const auto old = synthRamp(5000);
+    CHECK(r.gb.loadSampleToSlot(17, old, "viejo"));
+    r.gb.selectSlot(5);
+    CHECK(r.gb.sampleApply(16, "pads"));
+    settle(r);
+    CHECK(r.gb.slotSample(17) != old);
+    r.gb.focusField(fieldIdx(r, "undo"));
+    r.gb.pressEnter();
+    CHECK(r.gb.slotSample(17) == old);
+    CHECK_EQ(r.gb.slotName(17), std::string("viejo"));
+    CHECK(r.gb.slotSample(16) == nullptr);
+    // CROP
+    r.gb.selectSlot(5);
+    const auto before = r.gb.slotSample(5);
+    r.gb.sampleSetStart(10000);
+    r.gb.sampleSetEnd(50000);
+    r.gb.sampleCrop();
+    settle(r);
+    CHECK_EQ(r.gb.slotInfo(5).frames, 40000);
+    CHECK_EQ(r.gb.status().message, std::string("CROPPED A06"));
+    CHECK(r.gb.slotSample(5)->data[0] == before->data[10000 * 2]);
+    auto se = r.gb.status().sampleEdit;
+    CHECK(se.cropUndo);
+    CHECK_EQ(se.start, 0);  // la region vuelve a ser el sample entero recortado
+    CHECK_EQ(se.end, 40000);
+    r.gb.focusField(fieldIdx(r, "undo"));
+    r.gb.pressEnter();
+    CHECK(r.gb.slotSample(5) == before);
+    CHECK_EQ(r.gb.status().message, std::string("CROP UNDONE"));
+    CHECK(!r.gb.status().sampleEdit.cropUndo);
+    // recortar el sample entero no hace nada
+    r.gb.sampleSetStart(0);
+    r.gb.sampleSetEnd(80000);
+    r.gb.sampleCrop();
+    CHECK_EQ(r.gb.status().message, std::string("NOTHING TO CROP"));
+}
+
+TEST(sample_mk2_apply_and_crop_ask_for_confirmation_with_the_jog) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(80000));
+    r.render(2);
+    r.gb.focusField(fieldIdx(r, "apply"));
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("APPLY 8>B01? JOG=OK"));
+    CHECK(r.gb.slotSample(16) == nullptr);
+    r.jog(1);  // girar cancela
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CANCELLED"));
+    r.gb.focusField(fieldIdx(r, "apply"));
+    r.press(Button::JOG_PRESS);
+    r.press(Button::JOG_PRESS);  // OK
+    settle(r);
+    CHECK(r.gb.slotSample(16) != nullptr);
+    CHECK(r.gb.slotSample(23) != nullptr);
+    r.gb.sampleSetStart(1000);
+    r.gb.focusField(fieldIdx(r, "crop"));
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CROP A06? JOG=OK"));
+    CHECK_EQ(r.gb.slotInfo(5).frames, 80000);
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    CHECK_EQ(r.gb.slotInfo(5).frames, 79000);
+}
+
+TEST(sample_pads_audition_slices_without_recording_or_allocating_in_process) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(80000));
+    r.render(4);
+    r.press(Button::RECORD);
+    r.press(Button::PLAY);
+    r.render(2);
+    const auto ev0 = r.gb.engine().snapshotStatus().eventCount;
+    const auto starts0 = r.gb.engine().previewStartCount();
+    r.padHit(2, 100);  // slice 3
+    r.padHit(5, 100);  // slice 6 (corta con fade al anterior)
+    g_allocCount = 0;
+    g_countAllocs = true;
+    t_countHere = true;
+    r.render(80);
+    t_countHere = false;
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);  // ni una reserva en process()
+    CHECK_EQ(r.gb.engine().previewStartCount(), starts0 + 2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, ev0);  // no se graba
+    CHECK_EQ(r.gb.engine().triggerCount(2), 0u);               // ni dispara los slots
+    CHECK_EQ(countNoteOn(r), 0);
+    CHECK_EQ(r.gb.status().sampleEdit.sel, 5);                 // golpear selecciona el slice
+    // suena algo (la preescucha se mezcla en la salida) y solo hasta el final del slice
+    r.press(Button::STOP);
+    r.render(2);
+    r.padHit(1, 127);
+    std::vector<float> out = r.capture(20);
+    float pk = 0.0f;
+    for (float v : out) pk = std::max(pk, std::fabs(v));
+    CHECK(pk > 0.05f);
+    r.render(30);  // 10000 frames a 44,1 k = ~10900 frames de motor = ~43 bloques: ya acabo
+    out = r.capture(60);
+    pk = 0.0f;
+    for (float v : out) pk = std::max(pk, std::fabs(v));
+    std::printf("DBG pk=%g active=%d transport=%d\n", pk, (int)r.gb.engine().previewActive(), (int)r.gb.status().transport);
+    CHECK(pk < 1e-6f);
+    CHECK(!r.gb.engine().previewActive());
+    // pad sin slice: aviso; -1 region completa; -2 para
+    r.padHit(12, 100);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO SLICE 13"));
+    r.gb.sampleAudition(-1);
+    r.render(4);
+    CHECK(r.gb.engine().previewActive());
+    r.gb.sampleAudition(-2);
+    r.render(40);
+    CHECK(!r.gb.engine().previewActive());
+}
+
+TEST(sample_page_mk2_buttons_zoom_strip_cursor_and_leaving_the_page_stops_the_audition) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(100000));
+    r.press(Button::ZOOM);
+    CHECK_EQ(focusId(r), std::string("zoom"));
+    r.press(Button::PLUS);
+    r.press(Button::PLUS);
+    CHECK_EQ(fieldValue(r, "zoom"), std::string("4x"));
+    CHECK_EQ(r.gb.status().sampleEdit.zoom, 4);
+    r.jog(10);
+    CHECK_EQ(fieldValue(r, "zoom"), std::string("64x"));
+    r.press(Button::MINUS);
+    CHECK_EQ(fieldValue(r, "zoom"), std::string("32x"));
+    r.gb.fieldDefault(fieldIdx(r, "zoom"));
+    CHECK_EQ(fieldValue(r, "zoom"), std::string("1x"));
+    // strip en FOCO recorre el cursor
+    for (int i = 0; i < 2; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> VOL -> FOCO
+    r.strip(8192);
+    CHECK(std::abs(static_cast<double>(r.gb.status().sampleEdit.cursor) - 50000.0) < 200.0);
+    r.strip(0);
+    CHECK_EQ(r.gb.status().sampleEdit.cursor, 0);
+    // el paso depende del zoom: con zoom 64 el paso del start es mucho menor
+    r.press(Button::SAMPLE_START);
+    r.jog(1);
+    const std::int64_t s1 = r.gb.status().sampleEdit.start;
+    r.gb.sampleSetStart(0);
+    r.gb.sampleSetCursor(0);
+    r.gb.adjustField(fieldIdx(r, "zoom"), 6, false);
+    r.press(Button::SAMPLE_START);
+    r.jog(1);
+    const std::int64_t s64 = r.gb.status().sampleEdit.start;
+    CHECK(s1 > 0 && s64 > 0 && s64 * 20 < s1);
+    // salir de la pagina corta la audicion
+    r.gb.sampleAudition(-1);
+    r.render(4);
+    CHECK(r.gb.engine().previewActive());
+    r.press(Button::MAIN);
+    r.render(40);
+    CHECK(!r.gb.engine().previewActive());
+}
+
+TEST(sample_page_pads_light_one_per_slice_on_the_mk2) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(80000));
+    r.gb.pumpUi();
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    std::vector<std::uint8_t> last;
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+        if (it->size() == 7 + 16 * 4 + 1 && (*it)[6] == 0x40) {
+            last = *it;
+            break;
+        }
+    CHECK_EQ(last.size(), static_cast<size_t>(7 + 16 * 4 + 1));
+    for (size_t p = 0; p < 16 && last.size() == 72; ++p) {
+        const bool lit = last[7 + p * 4 + 1] || last[7 + p * 4 + 2] || last[7 + p * 4 + 3];
+        CHECK_EQ(lit, p < 8);  // 8 slices: pads 1..8 encendidos
+    }
+}
+
+TEST(sample_save_and_load_with_shared_pads_writes_one_wav_and_keeps_the_slices) {
+    Rig r;
+    Lib l("proj_sliced");
+    r.gb.setMediaLibrary(l.lib);
+    seLoad(r, 5, synthRamp(80000));
+    CHECK(r.gb.sampleApply(-1, "pads"));
+    settle(r);
+    CHECK_EQ(r.gb.saveProject("sl"), std::string("sl"));
+    settle(r);
+    int wavs = 0;
+    for (const auto& e : fs::recursive_directory_iterator(fs::path(l.projDir) / "sl"))
+        if (e.path().extension() == ".wav") ++wavs;
+    CHECK_EQ(wavs, 1);  // el pad 6 (original) y los 8 slices comparten UN solo Sample
+    Rig r2;
+    r2.gb.setMediaLibrary(l.lib);
+    settle(r2);
+    CHECK(r2.gb.loadProject("sl"));
+    settle(r2);
+    const auto src = r2.gb.slotSample(5);
+    CHECK(src != nullptr);
+    for (int i = 0; i < 8; ++i) {
+        CHECK(r2.gb.slotSample(16 + i) == src);  // siguen compartiendo el Sample tras cargar
+        r2.gb.selectSlot(16 + i);
+        r2.gb.setMode(Mode::Program);
+        CHECK(std::abs(num(fieldValue(r2, "start")) - i * 10000.0 / kSeRate) < 0.0011);
+        CHECK(std::abs(num(fieldValue(r2, "end")) - (i + 1) * 10000.0 / kSeRate) < 0.0011);
+    }
+    CHECK_EQ(src->frames(), static_cast<size_t>(80000));
+    // project_io directo: dos slots con el mismo Sample comparten archivo y, al leer, el mismo puntero
+    app::ProjectData d;
+    d.slots.resize(2);
+    d.slots[0].slot = 0;
+    d.slots[1].slot = 1;
+    d.slots[0].sample = d.slots[1].sample = synthRamp(1000);
+    std::string err;
+    CHECK(app::saveProjectDir(l.projDir, "dup", d, err));
+    app::ProjectData back;
+    CHECK(app::loadProjectDir(l.projDir, "dup", back, err));
+    CHECK_EQ(back.slots.size(), static_cast<size_t>(2));
+    CHECK(back.slots[0].sample == back.slots[1].sample);
+    CHECK_EQ(back.slots[0].file, back.slots[1].file);
+    // dos Samples distintos (aunque iguales en contenido) siguen siendo dos archivos
+    d.slots[1].sample = synthRamp(1000);
+    CHECK(app::saveProjectDir(l.projDir, "dup2", d, err));
+    CHECK(app::loadProjectDir(l.projDir, "dup2", back, err));
+    CHECK(back.slots[0].sample != back.slots[1].sample);
+    CHECK(back.slots[0].file != back.slots[1].file);
+}
+
+TEST(sample_lcd_frames_stay_within_the_png_budget) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    r.gb.sampleChop("equal", 16, 50, 1);
+    const auto pg = r.gb.page();
+    unsigned seed = 12345u;
+    auto rnd = [&seed] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<int>(seed >> 24);
+    };
+    struct Case {
+        const char* name;
+        const char* focus;
+        const char* chop;
+        bool dense;
+        const char* msg;
+    };
+    const auto real = synthHits(2.4, {{0.3, 0.8f}, {0.8, 0.5f}, {1.3, 0.9f}, {1.8, 0.4f}});
+    const Case cases[] = {{"start", "start", "EQUAL", true, ""},
+                          {"real", "start", "EQUAL", false, ""},
+                          {"real msg", "slice", "TRANS", false, "APPLY 16>B01? JOG=OK"},
+                          {"trans", "sens", "TRANS", true, "APPLY 16>B01? JOG=OK"},
+                          {"manual", "slice", "MANUAL", true, ""},
+                          {"bpm", "bars", "BPM", false, ""},
+                          {"apply", "apply", "EQUAL", true, "APPLIED 16>B01"}};
+    for (int pal = 0; pal < 3; ++pal)
+        for (const Case& c : cases) {
+            app::lcdc::Model m;
+            m.palette = pal;
+            m.mode = Mode::SampleEdit;
+            m.titleLeft = "SAMPLE A06";
+            m.titleRight = "amen_break";
+            m.fields = pg.fields;
+            for (auto& f : m.fields)
+                if (f.id == "chop") f.value = c.chop;
+            for (size_t i = 0; i < m.fields.size(); ++i)
+                if (m.fields[i].id == c.focus) m.focus = static_cast<int>(i);
+            m.seValid = true;
+            {  // dense = ruido aleatorio (peor caso, imposible en un sample real); si no, picos reales de una onda
+                std::vector<float> pk;
+                peaksRange(*real, 0, static_cast<std::int64_t>(real->frames()), app::lcdc::kSeCols, pk);
+                for (int i = 0; i < app::lcdc::kSeCols; ++i)
+                    m.seWave.push_back(static_cast<std::uint8_t>(c.dense ? 20 + rnd() % 236 : std::lround(pk[static_cast<size_t>(i)] * 255.0f)));
+            }
+            m.seStartPx = 6;
+            m.seEndPx = 150;
+            m.seCursorPx = 77;
+            for (int i = 0; i < 16; ++i) {
+                m.seMarkPx.push_back(6 + i * 9);
+                m.seMarkNo.push_back(i + 1);
+            }
+            m.seSelA = 6 + 3 * 9;
+            m.seSelB = 6 + 4 * 9;
+            m.seCursorTxt = "1.250";
+            m.message = c.msg;
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t total = 0, png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                total += s.size();
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD SAMPLE %-7s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
+            CHECK(png < (c.dense ? 3400u : 2900u));
+        }
+    // y el LCD real (hilo de UI) dibuja la pagina sin romperse
+    CHECK(r.attach());
+    r.gb.setMode(Mode::SampleEdit);
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    r.gb.sampleSetCursor(40000);
+    r.gb.adjustField(fieldIdx(r, "zoom"), 3, false);
+    r.advanceMs(200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+}
+
+TEST(sample_slot_peaks_range_returns_peaks_of_the_requested_range) {
+    Rig r;
+    auto s = synthHits(1.0, {{0.5, 0.9f}});
+    CHECK(r.gb.loadSampleToSlot(3, s, "x"));
+    std::vector<float> pk;
+    CHECK(r.gb.slotPeaksRange(3, 0, static_cast<std::int64_t>(s->frames()), 100, pk));
+    CHECK_EQ(pk.size(), static_cast<size_t>(100));
+    CHECK(pk[10] < 1e-6f);
+    CHECK(pk[51] > 0.3f);
+    CHECK(r.gb.slotPeaksRange(3, 22050, 24000, 4, pk));  // un rango dentro del golpe
+    CHECK_EQ(pk.size(), static_cast<size_t>(4));
+    CHECK(pk[0] > 0.3f);
+    CHECK(r.gb.slotPeaksRange(3, -500, 1000000, 8, pk));  // recorte al sample
+    CHECK_EQ(pk.size(), static_cast<size_t>(8));
+    CHECK(!r.gb.slotPeaksRange(3, 100, 100, 8, pk));
+    CHECK(pk.empty());
+    CHECK(!r.gb.slotPeaksRange(3, 0, 100, 0, pk));
+    CHECK(!r.gb.slotPeaksRange(60, 0, 100, 8, pk));
+    auto st = std::make_shared<Sample>();  // estereo: media de canales
+    st->sampleRate = kSeRate;
+    st->channels = 2;
+    st->data = {1.0f, 0.0f, 0.0f, 0.0f};
+    CHECK(r.gb.loadSampleToSlot(4, st, "st"));
+    CHECK(r.gb.slotPeaksRange(4, 0, 2, 2, pk));
+    CHECK(std::fabs(pk[0] - 0.5f) < 1e-6f && pk[1] == 0.0f);
+}
+
+TEST(sample_edit_with_trans_cancels_stale_analyses_and_a_new_pad_resets_the_state) {
+    Rig r;
+    seLoad(r, 5, synthHits(3.0, {{0.5, 0.8f}, {1.2, 0.8f}, {2.0, 0.8f}}));
+    CHECK(r.gb.sampleChop("trans", 16, 50, 1));
+    for (int i = 0; i < 40; ++i) r.gb.sampleSetStart(i * 100);  // como arrastrar: el ultimo analisis es el que vale
+    settle(r);
+    auto se = r.gb.status().sampleEdit;
+    CHECK(!se.busy);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
+    CHECK_EQ(static_cast<int>(se.slices[0]), 3900);
+    seLoad(r, 6, synthRamp(10000));  // otro pad: estado nuevo, ajustes de troceo conservados
+    CHECK_EQ(r.gb.status().sampleEdit.start, 0);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trans"));
+    r.gb.selectSlot(5);
+    CHECK(r.gb.status().sampleEdit.busy);  // volver al pad lanza otro analisis
+    settle(r);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
+}
+
 
 // ---------------------------------------------------------------------------
 int main() {

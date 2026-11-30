@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <new>
 
 #include "json_mini.hpp"
@@ -428,12 +429,20 @@ bool saveProjectDir(const std::string& projectsDir, const std::string& id, const
         return false;
     };
     ProjectData pd = d;
+    // Varios slots pueden compartir el MISMO Sample (troceo en modo PADS): se escribe un solo WAV y todos lo referencian.
+    std::map<const Sample*, std::string> written;
     for (ProjectSlot& s : pd.slots) {
         if (!s.sample) return bail("slot " + std::to_string(s.slot) + " sin sample");
+        const auto dup = written.find(s.sample.get());
+        if (dup != written.end()) {
+            s.file = dup->second;
+            continue;
+        }
         char nn[16];
         std::snprintf(nn, sizeof nn, "%03d_", s.slot);
         s.file = std::string("samples/") + nn + safeStem(s.name.empty() ? s.sample->name : s.name) + ".wav";
         if (!writeWavFloat32((tmp / P(s.file)).u8string(), *s.sample)) return bail("no se pudo escribir " + s.file);
+        written[s.sample.get()] = s.file;
     }
     const std::string js = projectToJson(pd);
     if (!writeBytes(tmp / "project.json", js.data(), js.size())) return bail("no se pudo escribir project.json");
@@ -473,8 +482,17 @@ bool loadProjectDir(const std::string& projectsDir, const std::string& id, Proje
     if (!readBytes(dir / "project.json", kMaxJsonBytes, bytes, err)) return false;
     ProjectData d;
     if (!projectFromJson(std::string(bytes.begin(), bytes.end()), d, err)) return false;
+    std::map<std::string, std::shared_ptr<const Sample>> loaded;  // slots que comparten archivo comparten Sample
     for (ProjectSlot& s : d.slots) {
         std::string e2;
+        const auto shared = loaded.find(s.file);
+        if (shared != loaded.end()) {
+            const uint32_t fr = static_cast<uint32_t>(std::min<size_t>(shared->second->frames(), 0xFFFFFFFFu));
+            if (s.params.sampleEnd > fr) s.params.sampleEnd = 0;
+            if (s.params.sampleStart >= fr) s.params.sampleStart = 0;
+            s.sample = shared->second;
+            continue;
+        }
         if (!readBytes(dir / P(s.file), kMaxWavBytes, bytes, e2)) {
             err = "falta " + s.file;
             return false;
@@ -488,6 +506,7 @@ bool loadProjectDir(const std::string& projectsDir, const std::string& id, Proje
         const uint32_t frames = static_cast<uint32_t>(std::min<size_t>(smp->frames(), 0xFFFFFFFFu));
         if (s.params.sampleEnd > frames) s.params.sampleEnd = 0;
         if (s.params.sampleStart >= frames) s.params.sampleStart = 0;
+        loaded[s.file] = smp;
         s.sample = std::move(smp);
     }
     out = std::move(d);

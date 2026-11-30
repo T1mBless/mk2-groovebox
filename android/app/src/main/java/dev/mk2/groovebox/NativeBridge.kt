@@ -115,6 +115,31 @@ object NativeBridge {
     /** Selecciona el pad (slot absoluto) sin hacerlo sonar. */
     external fun selectSlot(slot: Int)
 
+    // --- Edicion y troceo de samples (M3-A; pagina "sample"). Operan sobre el pad seleccionado (selectSlot); los frames
+    //     son del sample (statusJson().sampleEdit.rate). El analisis de transitorios, apply y crop corren en el
+    //     trabajador del nucleo (sampleEdit.busy). `slices` = frames de INICIO de cada slice, el primero es start.
+    //     Los indices empiezan en 0. Editar los cortes a mano pasa el troceo a "manual". ---
+    external fun sampleSetStart(frame: Int)
+    external fun sampleSetEnd(frame: Int)
+    external fun sliceAdd(frame: Int)
+    /** El corte 0 (start) no se quita. */
+    external fun sliceRemove(index: Int)
+    external fun sliceMove(index: Int, frame: Int)
+    /** Deja solo el corte de start. */
+    external fun sliceClear()
+    /** [mode] = "equal" | "trans" | "bpm" | "manual"; [count] 2..64, [sens] 0..100 (%), [bars] 1..16. */
+    external fun sampleChop(mode: String, count: Int, sens: Float, bars: Int)
+    external fun sampleSelectSlice(index: Int)
+    external fun sampleSetCursor(frame: Int)
+    /** [destSlot] absoluto 0..127 (< 0 = sampleEdit.dest); [mode] = "pads" | "new". Sin confirmacion (la confirma la tablet). */
+    external fun sampleApply(destSlot: Int, mode: String)
+    /** Recorte destructivo a start..end (respaldo de un nivel; se deshace con el campo `undo`). Sin confirmacion. */
+    external fun sampleCrop()
+    /** Audicion por el canal de preescucha: index >= 0 = ese slice, -1 = region completa, -2 = parar. No se graba. */
+    external fun sampleAudition(index: Int)
+    /** Picos absolutos 0..1 por bucket de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo. */
+    external fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
+
     // --- Browser de samples y proyectos (contrato M2; el modelo vive en el nucleo, ver core/README.md).
     //     Son seguras sin motor iniciado. El estado llega en statusJson().browse y .project. Las que esperan al
     //     trabajador (saveProject, loadProject, listProjects, flushAutosave) llamalas desde un hilo de fondo. ---

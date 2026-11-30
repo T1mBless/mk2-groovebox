@@ -190,6 +190,10 @@ public:
     //   previewStop: corta con fade.
     // Ambos vacian la basura pendiente; collectPreviewGarbage() la vacia sin encolar nada.
     void previewPlay(std::shared_ptr<const Sample> s);
+    //   previewPlayRegion: igual, pero solo suena [startFrame, endFrame) del sample (endFrame 0 = hasta el final; frames
+    //                of the sample, no del motor), con un fade de salida de 4 ms al llegar al final de la region.
+    //                Es lo que usa la audicion de slices de la pagina SAMPLE (sin tocar slots ni secuencia).
+    void previewPlayRegion(std::shared_ptr<const Sample> s, uint32_t startFrame, uint32_t endFrame);
     void previewStop();
     void collectPreviewGarbage();
     // Estado publicado por el hilo de audio.
@@ -268,11 +272,13 @@ private:
     // Preescucha (hilo de audio)
     struct PrevCmd {
         bool stop = false;
+        uint32_t startF = 0, endF = 0;  // region (endF 0 = completo)
         std::shared_ptr<const Sample> s;
     };
     struct PrevVoice {
         std::shared_ptr<const Sample> s;
         double pos = 0.0, step = 1.0;
+        double endPos = 0.0;  // 0 = hasta el final del sample; si no, fin de la region (frames del sample)
         float env = 0.0f;
         bool fadingOut = false;
     };

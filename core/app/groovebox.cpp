@@ -21,6 +21,7 @@
 #include "mk2/device.hpp"
 #include "mk2/engine/bake.hpp"
 #include "mk2/engine/kit_loader.hpp"
+#include "mk2/engine/sample_edit.hpp"
 #include "mk2/engine/sampler.hpp"
 #include "mk2/engine/test_kit.hpp"
 #include "mk2/framebuffer.hpp"
@@ -383,10 +384,42 @@ struct BakeUndo {
     std::shared_ptr<const Sample> sample;
     std::string name, src;
     PadParams params;
+    int seq = 0;  // orden de la operacion (crop): para que el campo `undo` deshaga la mas reciente
 };
 
+// --- Edicion de samples (pagina SAMPLE) ---
+enum class SeChop { Equal, Trans, Bpm, Manual };
+struct SeUndoPad {
+    int slot = 0;
+    std::shared_ptr<const Sample> sample;
+    std::string name, src;
+    PadParams params;
+    Rgb hue;
+};
+struct SeApplyUndo {
+    bool valid = false;
+    int seq = 0;
+    std::vector<SeUndoPad> pads;
+};
+struct SeState {
+    int slot = -1;
+    std::shared_ptr<const Sample> smp;
+    std::int64_t start = 0, end = 0, cursor = 0;
+    std::vector<std::uint32_t> slices;  // frames de INICIO de cada slice; el primero es start
+    int sel = 0;
+    int zoomIdx = 0;  // zoom = 1 << zoomIdx (1..64)
+    SeChop chop = SeChop::Equal;
+    int count = 8, sens = 50, bars = 1;
+    int destSlot = -1;  // -1 = automatico (pad 1 del banco siguiente)
+    bool amodeNew = false;
+    bool chopBusy = false;  // analisis de transitorios en curso
+    std::uint32_t gen = 0;  // generacion: invalida analisis viejos
+    SeApplyUndo applyUndo;
+};
+constexpr int kSeCountMin = 2, kSeCountMax = 64;
+
 struct ConfirmState {
-    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad)
+    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad), 5 apply, 6 crop
     int slot = -1, arg = 0;
     std::string id, text;
     std::int64_t until = 0;
@@ -422,7 +455,7 @@ struct BrowseState {
     int infoRate = 0, infoCh = 0;
 };
 
-enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake };
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop };
 struct Job {
     JobKind kind = JobKind::List;
     std::string id, name;
@@ -431,6 +464,12 @@ struct Job {
     bool bakeNorm = false;
     bool play = false, projects = false;
     std::uint32_t gen = 0;
+    // Edicion de samples (SeApply / SeCrop): el sample, los frames de inicio de los slices y el fin de la region
+    std::shared_ptr<const Sample> smp;
+    std::vector<std::uint32_t> pts;
+    std::int64_t rangeEnd = 0;
+    int dest = 0;
+    bool amodeNew = false;
 };
 
 struct BrowseLcd {
@@ -512,6 +551,9 @@ struct UiRt {
     int waveSlot = -1;
     std::shared_ptr<const Sample> wavePtr;
     std::vector<std::uint8_t> wave;
+    std::shared_ptr<const Sample> seSmp;  // onda de la pagina SAMPLE (cache por sample y vista)
+    std::int64_t seVs = -1, seVl = -1;
+    std::vector<std::uint8_t> seWave;
     int selTrigSlot = -1;
     std::uint32_t selTrig = 0;
     std::int64_t selHitAt = 0;
@@ -535,6 +577,14 @@ struct PageSnap {
     PadParams selParams;
     std::string confirm;  // texto de la confirmacion pendiente ("" = ninguna)
     BrowseLcd bl;
+    // Pagina SAMPLE
+    struct SeLcd {
+        bool valid = false;
+        std::shared_ptr<const Sample> smp;
+        std::int64_t vs = 0, vl = 1, start = 0, end = 0, cursor = 0;
+        std::vector<std::uint32_t> slices;
+        int sel = 0;
+    } se;
 };
 
 // Parte del estado publicable que solo conoce el hilo de UI.
@@ -625,6 +675,7 @@ struct Groovebox::Impl {
         std::lock_guard<std::mutex> lk(smpMu);
         samples[static_cast<size_t>(slot)] = std::move(smp);
         bakeUndo[static_cast<size_t>(slot)] = BakeUndo();  // cualquier cambio de sample invalida el respaldo del BAKE
+        cropUndo[static_cast<size_t>(slot)] = BakeUndo();  // ... y el del CROP
         srcs[static_cast<size_t>(slot)].clear();
         names[static_cast<size_t>(slot)] = name;
         hues[static_cast<size_t>(slot)] = hue;
@@ -964,6 +1015,7 @@ struct Groovebox::Impl {
     void setModeLocked(Mode m) {
         if (m == ctl.mode) return;
         if (ctl.mode == Mode::Browse) brLeaveLocked();
+        if (ctl.mode == Mode::SampleEdit) engine.previewStop();  // la audicion de slices acaba al salir de la pagina
         ctl.prevMode = ctl.mode;
         ctl.mode = m;
         ctl.copyA = -1;
@@ -1631,11 +1683,739 @@ struct Groovebox::Impl {
         }
     }
 
+    // =========================================================================
+    // Edicion y troceo de samples (pagina SAMPLE). Todo con ctlMu tomado salvo los jobSe* del trabajador.
+    // =========================================================================
+    std::int64_t seFramesLocked() const { return se.smp ? static_cast<std::int64_t>(se.smp->frames()) : 0; }
+    int seZoomVal() const { return 1 << se.zoomIdx; }
+    bool seBusyLocked() const { return se.chopBusy || seWork.load() > 0; }
+    int seDestLocked() const {  // primer pad de destino: el indicado o el pad 1 del banco siguiente (o el actual)
+        if (se.destSlot >= 0) return se.destSlot;
+        const int bk = std::min(std::max(se.slot, 0), kSlots - 1) / kPadsPerBank;
+        return (bk + 1 < kBanks ? bk + 1 : bk) * kPadsPerBank;
+    }
+    // Vista: 1/zoom del sample centrada en el cursor.
+    void seView(std::int64_t& vs, std::int64_t& vl) const {
+        const std::int64_t fr = std::max<std::int64_t>(1, seFramesLocked());
+        vl = std::max<std::int64_t>(1, fr / seZoomVal());
+        vs = std::min(std::max<std::int64_t>(se.cursor - vl / 2, 0), std::max<std::int64_t>(0, fr - vl));
+    }
+    // Paso de start / end / cursor (frames): depende del zoom (normal ~ 1 columna del LCD, fino, grueso x10).
+    std::int64_t seStep(Gran g) const {
+        std::int64_t vs, vl;
+        seView(vs, vl);
+        const std::int64_t normal = std::max<std::int64_t>(1, vl / 200);
+        return pick<std::int64_t>(g, normal, std::max<std::int64_t>(1, vl / 4000), normal * 10);
+    }
+    double seBpmLocked() const {
+        if (!se.smp || se.smp->sampleRate <= 0) return 0.0;
+        if (se.smp->acidBpm > 0.0) return se.smp->acidBpm;
+        const double secs = static_cast<double>(se.end - se.start) / se.smp->sampleRate;
+        return secs > 0.0 ? se.bars * 4.0 * 60.0 / secs : 0.0;
+    }
+    static const char* seChopId(SeChop c) {
+        static const char* const n[4] = {"equal", "trans", "bpm", "manual"};
+        return n[static_cast<int>(c)];
+    }
+
+    // Recalcula los slices segun el troceo. EQUAL / BPM / MANUAL al instante; TRANS en el trabajador (placeholder = solo
+    // start hasta que acabe; cada llamada invalida el analisis anterior y el trabajador lo cancela).
+    void seRecomputeLocked(bool fresh) {
+        ++se.gen;
+        seGenA = se.gen;
+        se.chopBusy = false;
+        if (!se.smp) {
+            se.slices.clear();
+            se.sel = 0;
+            return;
+        }
+        const auto st = static_cast<std::uint32_t>(se.start), en = static_cast<std::uint32_t>(se.end);
+        switch (se.chop) {
+            case SeChop::Equal: se.slices = chopEqual(st, en, se.count); break;
+            case SeChop::Bpm: se.slices = chopBpm(st, en, se.smp->sampleRate, se.smp->acidBpm, se.bars, se.count); break;
+            case SeChop::Manual: {
+                std::vector<std::uint32_t> v;
+                v.push_back(st);
+                if (!fresh)
+                    for (std::uint32_t p : se.slices)
+                        if (p > st && p < en && p > v.back()) v.push_back(p);
+                se.slices = v;
+                break;
+            }
+            case SeChop::Trans: {
+                se.slices.assign(1, st);
+                se.chopBusy = true;
+                Job j;
+                j.kind = JobKind::SeChop;
+                j.gen = se.gen;
+                startWorker();
+                post(std::move(j));
+                break;
+            }
+        }
+        se.sel = std::min(std::max(se.sel, 0), std::max(0, static_cast<int>(se.slices.size()) - 1));
+    }
+    // Sincroniza el estado con el pad seleccionado (nuevo pad o sample distinto: region y troceo desde cero).
+    void seSyncLocked() {
+        const int slot = ctl.selectedSlot;
+        const auto smp = sampleAt(slot);
+        if (se.slot == slot && se.smp == smp) return;
+        se.slot = slot;
+        se.smp = smp;
+        se.sel = 0;
+        if (!smp || smp->frames() == 0) {
+            se.smp = nullptr;
+            se.start = se.end = se.cursor = 0;
+            seRecomputeLocked(true);
+            return;
+        }
+        const std::int64_t fr = static_cast<std::int64_t>(smp->frames());
+        const PadParams& p = padParams[static_cast<size_t>(slot)];
+        se.start = p.sampleStart < fr ? static_cast<std::int64_t>(p.sampleStart) : 0;
+        se.end = p.sampleEnd > 0 ? std::min<std::int64_t>(p.sampleEnd, fr) : fr;
+        if (se.end <= se.start) {
+            se.start = 0;
+            se.end = fr;
+        }
+        se.cursor = se.start;
+        seRecomputeLocked(true);
+    }
+    void seToManualLocked() {
+        if (se.chop == SeChop::Manual) return;
+        se.chop = SeChop::Manual;
+        ++se.gen;  // cancela un analisis en curso
+        seGenA = se.gen;
+        se.chopBusy = false;
+    }
+    void seSetStartLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        f = std::min(std::max<std::int64_t>(f, 0), se.end - 1);
+        if (f == se.start) return;
+        se.start = f;
+        if (se.chop == SeChop::Manual) {
+            std::vector<std::uint32_t> v(1, static_cast<std::uint32_t>(f));
+            for (size_t i = 1; i < se.slices.size(); ++i)
+                if (se.slices[i] > v.back()) v.push_back(se.slices[i]);
+            se.slices = v;
+            se.sel = std::min(se.sel, static_cast<int>(se.slices.size()) - 1);
+        } else {
+            seRecomputeLocked(false);
+        }
+    }
+    void seSetEndLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        f = std::min(std::max<std::int64_t>(f, se.start + 1), seFramesLocked());
+        if (f == se.end) return;
+        se.end = f;
+        if (se.chop == SeChop::Manual) {
+            while (se.slices.size() > 1 && static_cast<std::int64_t>(se.slices.back()) >= f) se.slices.pop_back();
+            se.sel = std::min(se.sel, static_cast<int>(se.slices.size()) - 1);
+        } else {
+            seRecomputeLocked(false);
+        }
+    }
+    void seSetCursorLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        se.cursor = std::min(std::max<std::int64_t>(f, 0), seFramesLocked());
+    }
+    void seSelectLocked(int i) {
+        seSyncLocked();
+        if (!se.smp || se.slices.empty()) return;
+        se.sel = std::min(std::max(i, 0), static_cast<int>(se.slices.size()) - 1);
+        se.cursor = se.slices[static_cast<size_t>(se.sel)];
+    }
+    void seAddLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        if (f <= se.start || f >= se.end) {
+            say("OUT OF REGION");
+            return;
+        }
+        const auto p = static_cast<std::uint32_t>(f);
+        auto it = std::lower_bound(se.slices.begin(), se.slices.end(), p);
+        if (it != se.slices.end() && *it == p) {
+            se.sel = static_cast<int>(it - se.slices.begin());
+            return;
+        }
+        if (static_cast<int>(se.slices.size()) >= kMaxSlices) {
+            say("MAX SLICES");
+            return;
+        }
+        seToManualLocked();
+        it = se.slices.insert(it, p);
+        se.sel = static_cast<int>(it - se.slices.begin());
+    }
+    void seRemoveLocked(int i) {
+        seSyncLocked();
+        if (!se.smp || i <= 0 || i >= static_cast<int>(se.slices.size())) return;  // el corte 0 (start) no se quita
+        seToManualLocked();
+        se.slices.erase(se.slices.begin() + i);
+        se.sel = std::min(se.sel >= i ? se.sel - 1 : se.sel, static_cast<int>(se.slices.size()) - 1);
+    }
+    void seRemoveNearestLocked() {  // SHIFT + pulsar el jog en el campo slice: quita el corte mas cercano al cursor
+        seSyncLocked();
+        int best = -1;
+        std::int64_t bd = 0;
+        for (size_t i = 1; i < se.slices.size(); ++i) {
+            const std::int64_t d = std::llabs(static_cast<std::int64_t>(se.slices[i]) - se.cursor);
+            if (best < 0 || d < bd) {
+                best = static_cast<int>(i);
+                bd = d;
+            }
+        }
+        if (best < 0) {
+            say("NO CUT");
+            return;
+        }
+        seRemoveLocked(best);
+    }
+    void seMoveLocked(int i, std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp || i < 0 || i >= static_cast<int>(se.slices.size())) return;
+        if (i == 0) {
+            seSetStartLocked(f);
+            return;
+        }
+        const std::int64_t lo = static_cast<std::int64_t>(se.slices[static_cast<size_t>(i) - 1]) + 1;
+        const std::int64_t hi = (i + 1 < static_cast<int>(se.slices.size()) ? static_cast<std::int64_t>(se.slices[static_cast<size_t>(i) + 1]) : se.end) - 1;
+        if (hi < lo) return;
+        seToManualLocked();
+        se.slices[static_cast<size_t>(i)] = static_cast<std::uint32_t>(std::min(std::max(f, lo), hi));
+        se.sel = i;
+    }
+    void seClearLocked() {
+        seSyncLocked();
+        if (!se.smp) return;
+        seToManualLocked();
+        se.slices.assign(1, static_cast<std::uint32_t>(se.start));
+        se.sel = 0;
+    }
+    void seSetChopLocked(SeChop c, int count, int sens, int bars) {
+        seSyncLocked();
+        se.count = std::min(std::max(count, kSeCountMin), kSeCountMax);
+        se.sens = std::min(std::max(sens, 0), 100);
+        se.bars = std::min(std::max(bars, 1), 16);
+        const bool changed = c != se.chop;
+        se.chop = c;
+        (void)changed;
+        seRecomputeLocked(false);
+    }
+    void seSetZoomIdxLocked(int i) {
+        seSyncLocked();
+        se.zoomIdx = std::min(std::max(i, 0), 6);
+    }
+
+    // ---- Audicion por el canal de preescucha del Engine (no toca slots ni secuencia ni grabacion) ----
+    void seAuditionLocked(int index) {
+        if (index == -2) {
+            engine.previewStop();
+            return;
+        }
+        seSyncLocked();
+        if (!se.smp) {
+            say("EMPTY PAD");
+            return;
+        }
+        const std::int64_t fr = seFramesLocked();
+        std::int64_t a = se.start, b = se.end;
+        if (index >= 0) {
+            if (index >= static_cast<int>(se.slices.size())) {
+                say("NO SLICE " + std::to_string(index + 1));
+                return;
+            }
+            a = se.slices[static_cast<size_t>(index)];
+            b = index + 1 < static_cast<int>(se.slices.size()) ? static_cast<std::int64_t>(se.slices[static_cast<size_t>(index) + 1]) : se.end;
+            seSelectLocked(index);
+        }
+        engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(a), b >= fr ? 0u : static_cast<std::uint32_t>(b));
+    }
+    void seAuditionPadLocked(int pad) { seAuditionLocked(pad); }
+
+    // ---- Apply / crop / undo ----
+    bool seUndoAvailableLocked() {
+        if (se.applyUndo.valid) return true;
+        std::lock_guard<std::mutex> lk(smpMu);
+        return ctl.selectedSlot >= 0 && cropUndo[static_cast<size_t>(ctl.selectedSlot)].valid;
+    }
+    void seApplyLocked(int dest, bool newMode) {
+        seSyncLocked();
+        if (!se.smp) {
+            say("EMPTY PAD");
+            return;
+        }
+        if (seBusyLocked()) {
+            say("BUSY");
+            return;
+        }
+        se.amodeNew = newMode;
+        if (dest >= 0) se.destSlot = std::min(dest, kSlots - 1);
+        Job j;
+        j.kind = JobKind::SeApply;
+        j.slot = se.slot;
+        j.dest = seDestLocked();
+        j.amodeNew = newMode;
+        j.pts = se.slices;
+        j.rangeEnd = se.end;
+        j.smp = se.smp;
+        ++seWork;
+        say("APPLYING...");
+        startWorker();
+        post(std::move(j));
+    }
+    void seCropLocked() {
+        seSyncLocked();
+        if (!se.smp) {
+            say("EMPTY PAD");
+            return;
+        }
+        if (seBusyLocked()) {
+            say("BUSY");
+            return;
+        }
+        if (se.start == 0 && se.end == seFramesLocked()) {
+            say("NOTHING TO CROP");
+            return;
+        }
+        Job j;
+        j.kind = JobKind::SeCrop;
+        j.slot = se.slot;
+        j.pts.assign(1, static_cast<std::uint32_t>(se.start));
+        j.rangeEnd = se.end;
+        j.smp = se.smp;
+        ++seWork;
+        say("CROPPING...");
+        startWorker();
+        post(std::move(j));
+    }
+    // Pide confirmacion en el MK2 ("APPLY 8>B01? JOG=OK"); con la misma confirmacion ya pedida (segundo ENTER de la
+    // tablet, o el jog del MK2 que la resuelve en confirmIntercept) ejecuta.
+    void seAskLocked(int kind) {
+        seSyncLocked();
+        if (!se.smp) {
+            say("EMPTY PAD");
+            return;
+        }
+        if (ctl.confirm.kind == kind && ctl.confirm.slot == se.slot && clock() <= ctl.confirm.until) {
+            runConfirmLocked();
+            return;
+        }
+        if (seBusyLocked()) {
+            say("BUSY");
+            return;
+        }
+        std::string text;
+        if (kind == 5) {
+            const int dest = seDestLocked();
+            const int n = std::min(static_cast<int>(se.slices.size()), kSlots - dest);
+            text = "APPLY " + std::to_string(n) + ">" + slotLabel(dest) + "? JOG=OK";
+        } else {
+            if (se.start == 0 && se.end == seFramesLocked()) {
+                say("NOTHING TO CROP");
+                return;
+            }
+            text = "CROP " + slotLabel(se.slot) + "? JOG=OK";
+        }
+        ctl.confirm = ConfirmState();
+        ctl.confirm.kind = kind;
+        ctl.confirm.slot = se.slot;
+        ctl.confirm.text = text;
+        ctl.confirm.until = clock() + kConfirmNs;
+        say(text);
+    }
+    // Campo `undo`: deshace la operacion mas reciente (apply de la pagina o crop del pad seleccionado), sin confirmacion.
+    void seUndoLocked() {
+        seSyncLocked();
+        if (seBusyLocked()) {
+            say("BUSY");
+            return;
+        }
+        BakeUndo cu;
+        {
+            std::lock_guard<std::mutex> lk(smpMu);
+            if (ctl.selectedSlot >= 0) cu = cropUndo[static_cast<size_t>(ctl.selectedSlot)];
+        }
+        if (!se.applyUndo.valid && !cu.valid) {
+            say("NOTHING TO UNDO");
+            return;
+        }
+        Sampler& sm = engine.sampler();
+        if (se.applyUndo.valid && (!cu.valid || se.applyUndo.seq >= cu.seq)) {
+            const SeApplyUndo u = se.applyUndo;
+            se.applyUndo = SeApplyUndo();
+            int n = 0;
+            for (const SeUndoPad& p : u.pads) {
+                if (!sm.setSample(p.slot, p.sample)) {
+                    failLocked("COLA LLENA");
+                    break;
+                }
+                storeSample(p.slot, p.sample, p.name, p.hue);
+                setSrc(p.slot, p.src);
+                padParams[static_cast<size_t>(p.slot)] = p.params;
+                sm.setPadParams(p.slot, p.params);
+                if (++n % 16 == 0) sm.collectGarbage();
+            }
+            say("APPLY UNDONE");
+        } else {
+            const int slot = ctl.selectedSlot;
+            if (!sm.setSample(slot, cu.sample)) {
+                failLocked("COLA LLENA");
+                return;
+            }
+            padParams[static_cast<size_t>(slot)] = cu.params;
+            sm.setPadParams(slot, cu.params);
+            storeSample(slot, cu.sample, cu.name, hueAt(slot));  // limpia el respaldo (un nivel)
+            setSrc(slot, cu.src);
+            say("CROP UNDONE");
+        }
+        sm.collectGarbage();
+    }
+
+    // ---- Trabajador ----
+    void jobSeChop(const Job& j) {
+        std::shared_ptr<const Sample> smp;
+        std::uint32_t st = 0, en = 0;
+        int count = 8, sens = 50;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (j.gen != se.gen || !se.smp) return;
+            smp = se.smp;
+            st = static_cast<std::uint32_t>(se.start);
+            en = static_cast<std::uint32_t>(se.end);
+            count = se.count;
+            sens = se.sens;
+        }
+        const std::uint32_t gen = j.gen;
+        const auto cancel = [this, gen] { return seGenA.load() != gen || !workerRun.load(); };
+        std::vector<std::uint32_t> pts = chopTransients(*smp, st, en, count, sens, cancel);
+        if (cancel()) return;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        if (j.gen != se.gen || se.smp != smp) return;
+        se.slices = std::move(pts);
+        se.chopBusy = false;
+        se.sel = std::min(se.sel, static_cast<int>(se.slices.size()) - 1);
+    }
+    struct SeWorkGuard {
+        std::atomic<int>& n;
+        ~SeWorkGuard() { --n; }
+    };
+    void jobSeApply(const Job& j) {
+        SeWorkGuard guard{seWork};
+        const std::size_t n = std::min<std::size_t>(j.pts.size(), static_cast<std::size_t>(kSlots - j.dest));
+        std::vector<std::shared_ptr<const Sample>> parts;  // modo NEW: las copias de audio, aqui y no en el hilo de control
+        if (j.amodeNew) {
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint32_t a = j.pts[i];
+                const std::uint32_t b = i + 1 < j.pts.size() ? j.pts[i + 1] : static_cast<std::uint32_t>(j.rangeEnd);
+                std::shared_ptr<Sample> part = extractFrames(*j.smp, a, b);
+                if (!part) {
+                    fail("APPLY: SLICE VACIO");
+                    return;
+                }
+                parts.push_back(std::move(part));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (sampleAt(j.slot) != j.smp) {
+                say("APPLY CANCELLED");
+                return;
+            }
+            const PadParams tpl = padParams[static_cast<size_t>(j.slot)];
+            const std::string base = nameAt(j.slot);
+            const Rgb hue = hueAt(j.slot);
+            std::string srcPath;
+            {
+                std::lock_guard<std::mutex> sl(smpMu);
+                srcPath = srcs[static_cast<size_t>(j.slot)];
+            }
+            const std::int64_t frames = static_cast<std::int64_t>(j.smp->frames());
+            SeApplyUndo u;
+            for (std::size_t i = 0; i < n; ++i) {
+                const int slot = j.dest + static_cast<int>(i);
+                SeUndoPad up;
+                up.slot = slot;
+                up.sample = sampleAt(slot);
+                up.name = nameAt(slot);
+                {
+                    std::lock_guard<std::mutex> sl(smpMu);
+                    up.src = srcs[static_cast<size_t>(slot)];
+                }
+                up.params = padParams[static_cast<size_t>(slot)];
+                up.hue = hueAt(slot);
+                u.pads.push_back(std::move(up));
+            }
+            Sampler& sm = engine.sampler();
+            sm.collectGarbage();
+            int done = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const int slot = j.dest + static_cast<int>(i);
+                const std::uint32_t a = j.pts[i];
+                const std::int64_t b = i + 1 < j.pts.size() ? static_cast<std::int64_t>(j.pts[i + 1]) : j.rangeEnd;
+                PadParams np = tpl;
+                std::shared_ptr<const Sample> ptr;
+                if (j.amodeNew) {
+                    ptr = parts[i];
+                    np.sampleStart = 0;
+                    np.sampleEnd = 0;
+                } else {  // no destructivo: el MISMO Sample, cada pad con su start / end
+                    ptr = j.smp;
+                    np.sampleStart = a;
+                    np.sampleEnd = b >= frames ? 0u : static_cast<std::uint32_t>(b);
+                }
+                if (!sm.setSample(slot, ptr)) {
+                    failLocked("COLA LLENA");
+                    break;
+                }
+                storeSample(slot, ptr, base + " #" + std::to_string(i + 1), hue);
+                setSrc(slot, srcPath);
+                padParams[static_cast<size_t>(slot)] = np;
+                sm.setPadParams(slot, np);
+                ++done;
+                if (done % 16 == 0) sm.collectGarbage();
+            }
+            u.pads.resize(static_cast<std::size_t>(done));
+            u.valid = done > 0;
+            u.seq = ++seOpSeq;
+            se.applyUndo = std::move(u);
+            say("APPLIED " + std::to_string(done) + ">" + slotLabel(j.dest));
+        }
+        engine.sampler().collectGarbage();
+    }
+    void jobSeCrop(const Job& j) {
+        SeWorkGuard guard{seWork};
+        const std::uint32_t a = j.pts.empty() ? 0u : j.pts[0];
+        std::shared_ptr<Sample> out = extractFrames(*j.smp, a, static_cast<std::uint32_t>(j.rangeEnd));
+        if (!out) {
+            fail("CROP FAILED");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            if (sampleAt(j.slot) != j.smp) {
+                say("CROP CANCELLED");
+                return;
+            }
+            const PadParams before = padParams[static_cast<size_t>(j.slot)];
+            const std::string name = nameAt(j.slot);
+            std::string srcPath;
+            {
+                std::lock_guard<std::mutex> sl(smpMu);
+                srcPath = srcs[static_cast<size_t>(j.slot)];
+            }
+            std::shared_ptr<const Sample> fresh = out;
+            if (!engine.sampler().setSample(j.slot, fresh)) {
+                failLocked("COLA LLENA");
+                return;
+            }
+            PadParams np = before;
+            np.sampleStart = 0;
+            np.sampleEnd = 0;
+            padParams[static_cast<size_t>(j.slot)] = np;
+            engine.sampler().setPadParams(j.slot, np);
+            storeSample(j.slot, fresh, name, hueAt(j.slot));
+            {
+                std::lock_guard<std::mutex> sl(smpMu);
+                BakeUndo& u = cropUndo[static_cast<size_t>(j.slot)];
+                u.valid = true;
+                u.sample = j.smp;
+                u.name = name;
+                u.src = srcPath;
+                u.params = before;
+                u.seq = ++seOpSeq;
+            }
+            say("CROPPED " + slotLabel(j.slot));
+        }
+        engine.sampler().collectGarbage();
+    }
+
+    // ---- Campos de la pagina ----
+    void sampleFields(std::vector<Field>& f) {
+        seSyncLocked();
+        const bool has = se.smp != nullptr;
+        const int sr = has && se.smp->sampleRate > 0 ? se.smp->sampleRate : 1;
+        auto secs = [&](std::int64_t fr) { return has ? fmt("%.3f", static_cast<double>(fr) / sr) : std::string("-"); };
+        {
+            Field x = mk("pad", "Pad", slotLabel(ctl.selectedSlot));
+            x.adjust = [this](int d, Gran g) { selectPadDelta(enumStep(d, g)); };
+            x.norm = [this](double v) { ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16)); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("start", "Start", secs(se.start));
+            x.adjust = [this](int d, Gran g) { seSetStartLocked(se.start + d * seStep(g)); };
+            x.setDefault = [this] { seSetStartLocked(0); };
+            x.norm = [this](double v) { seSetStartLocked(static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, se.end - 1)) * v)); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("end", "End", secs(se.end));
+            x.adjust = [this](int d, Gran g) { seSetEndLocked(se.end + d * seStep(g)); };
+            x.setDefault = [this] { seSetEndLocked(seFramesLocked()); };
+            x.norm = [this](double v) {
+                seSetEndLocked(se.start + 1 + static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, seFramesLocked() - se.start - 1)) * v));
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            static const char* const n[4] = {"EQUAL", "TRANS", "BPM", "MANUAL"};
+            Field x = mk("chop", "Chop", n[static_cast<int>(se.chop)]);
+            x.adjust = [this](int d, Gran g) {
+                const int i = std::min(std::max(static_cast<int>(se.chop) + enumStep(d, g), 0), 3);
+                seSetChopLocked(static_cast<SeChop>(i), se.count, se.sens, se.bars);
+            };
+            x.setDefault = [this] { seSetChopLocked(SeChop::Equal, se.count, se.sens, se.bars); };
+            x.norm = [this](double v) { seSetChopLocked(static_cast<SeChop>(std::min(3, static_cast<int>(v * 4))), se.count, se.sens, se.bars); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("count", "Count", std::to_string(se.count));
+            x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count + d * pick(g, 1, 1, 4), se.sens, se.bars); };
+            x.setDefault = [this] { seSetChopLocked(se.chop, 8, se.sens, se.bars); };
+            x.norm = [this](double v) { seSetChopLocked(se.chop, kSeCountMin + static_cast<int>(v * (kSeCountMax - kSeCountMin)), se.sens, se.bars); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("sens", "Sens", std::to_string(se.sens) + "%");
+            x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count, se.sens + d * pick(g, 5, 1, 25), se.bars); };
+            x.setDefault = [this] { seSetChopLocked(se.chop, se.count, 50, se.bars); };
+            x.norm = [this](double v) { seSetChopLocked(se.chop, se.count, static_cast<int>(std::lround(v * 100.0)), se.bars); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("bars", "Bars", std::to_string(se.bars));
+            x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count, se.sens, se.bars + d * pick(g, 1, 1, 4)); };
+            x.setDefault = [this] { seSetChopLocked(se.chop, se.count, se.sens, 1); };
+            x.norm = [this](double v) { seSetChopLocked(se.chop, se.count, se.sens, 1 + static_cast<int>(v * 16)); };
+            f.push_back(std::move(x));
+        }
+        {  // MANUAL: el jog mueve el cursor y pulsar el jog corta ahi (SHIFT + pulsar quita el corte mas cercano);
+           // el resto: el jog elige el slice
+            Field x = mk("slice", "Slice", has && !se.slices.empty() ? std::to_string(se.sel + 1) + "/" + std::to_string(se.slices.size()) : std::string("-"));
+            x.adjust = [this](int d, Gran g) {
+                if (se.chop == SeChop::Manual) seSetCursorLocked(se.cursor + d * seStep(g));
+                else seSelectLocked(se.sel + d);
+            };
+            x.setDefault = [this] { seRemoveNearestLocked(); };
+            x.enter = [this] { seAddLocked(se.cursor); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("zoom", "Zoom", std::to_string(seZoomVal()) + "x");
+            x.adjust = [this](int d, Gran g) { seSetZoomIdxLocked(se.zoomIdx + enumStep(d, g)); };
+            x.setDefault = [this] { seSetZoomIdxLocked(0); };
+            x.norm = [this](double v) { seSetZoomIdxLocked(std::min(6, static_cast<int>(v * 7))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("dest", "Dest", slotLabel(seDestLocked()));
+            x.adjust = [this](int d, Gran g) { se.destSlot = std::min(std::max(seDestLocked() + d * pick(g, 1, 1, 16), 0), kSlots - 1); };
+            x.setDefault = [this] { se.destSlot = -1; };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("amode", "AMode", se.amodeNew ? "NEW" : "PADS");
+            x.adjust = [this](int d, Gran) { se.amodeNew = d > 0; };
+            x.setDefault = [this] { se.amodeNew = false; };
+            x.norm = [this](double v) { se.amodeNew = v >= 0.5; };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("apply", "Apply", seBusyLocked() ? "WORKING..." : "JOG=APPLY");
+            x.enter = [this] { seAskLocked(5); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("crop", "Crop", seBusyLocked() ? "WORKING..." : "JOG=CROP");
+            x.enter = [this] { seAskLocked(6); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("undo", "Undo", seUndoAvailableLocked() ? "JOG=UNDO" : "-");
+            x.enter = [this] { seUndoLocked(); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    void fillSampleEditLocked(SampleEditStatus& o) {
+        seSyncLocked();
+        o.slot = se.slot;
+        if (!se.smp) return;
+        o.name = nameAt(se.slot);
+        o.frames = seFramesLocked();
+        o.rate = se.smp->sampleRate;
+        o.channels = se.smp->channels;
+        o.start = se.start;
+        o.end = se.end;
+        o.slices = se.slices;
+        o.sel = se.sel;
+        o.cursor = se.cursor;
+        o.chop = seChopId(se.chop);
+        o.count = se.count;
+        o.sens = se.sens;
+        o.bars = se.bars;
+        o.bpm = seBpmLocked();
+        o.zoom = seZoomVal();
+        o.dest = seDestLocked();
+        o.amode = se.amodeNew ? "new" : "pads";
+        o.busy = seBusyLocked();
+        o.applyUndo = se.applyUndo.valid;
+        std::lock_guard<std::mutex> lk(smpMu);
+        o.cropUndo = cropUndo[static_cast<size_t>(se.slot)].valid;
+    }
+
+    // Modelo del LCD de la pagina SAMPLE (hilo de UI, sin ctlMu: usa la copia de `ps`).
+    void seFillLcd(lcdc::Model& m, const PageSnap& ps) {
+        const PageSnap::SeLcd& s = ps.se;
+        m.seValid = s.valid;
+        if (!s.valid) return;
+        if (rt.seSmp != s.smp || rt.seVs != s.vs || rt.seVl != s.vl) {
+            rt.seSmp = s.smp;
+            rt.seVs = s.vs;
+            rt.seVl = s.vl;
+            rt.seWave.clear();
+            std::vector<float> pk;
+            if (peaksRange(*s.smp, s.vs, s.vs + s.vl, lcdc::kSeCols, pk)) {
+                float mx = 0.0f;
+                for (float x : pk) mx = std::max(mx, x);
+                for (float x : pk) rt.seWave.push_back(static_cast<std::uint8_t>(mx > 0.0f ? std::lround(x / mx * 255.0f) : 0));
+            }
+        }
+        m.seWave = rt.seWave;
+        const std::int64_t vs = s.vs, vl = s.vl;
+        auto col = [&](std::int64_t fr) { return static_cast<int>((fr - vs) * lcdc::kSeCols / vl); };
+        auto inView = [&](std::int64_t fr) { return fr >= vs && fr < vs + vl; };
+        if (inView(s.start)) m.seStartPx = col(s.start);
+        m.seStartLeft = s.start < vs;
+        if (s.end > vs && s.end <= vs + vl) m.seEndPx = std::min(col(s.end), lcdc::kSeCols - 1);
+        m.seEndRight = s.end > vs + vl;
+        if (inView(s.cursor)) m.seCursorPx = col(s.cursor);
+        for (size_t i = 0; i < s.slices.size(); ++i)
+            if (inView(s.slices[i])) {
+                m.seMarkPx.push_back(col(s.slices[i]));
+                m.seMarkNo.push_back(static_cast<int>(i) + 1);
+            }
+        if (!s.slices.empty() && s.sel >= 0 && s.sel < static_cast<int>(s.slices.size())) {
+            const std::int64_t a = s.slices[static_cast<size_t>(s.sel)];
+            const std::int64_t b = s.sel + 1 < static_cast<int>(s.slices.size()) ? static_cast<std::int64_t>(s.slices[static_cast<size_t>(s.sel) + 1]) : s.end;
+            if (b > vs && a < vs + vl) {
+                m.seSelA = a < vs ? 0 : col(a);
+                m.seSelB = b >= vs + vl ? lcdc::kSeCols : std::max(col(b), m.seSelA + 1);
+            }
+        }
+        const int sr = s.smp->sampleRate > 0 ? s.smp->sampleRate : 1;
+        m.seCursorTxt = fmt("%.3f", static_cast<double>(s.cursor) / sr);
+    }
+
+
     std::vector<Field> buildFields(Mode m) {
         std::vector<Field> f;
         if (m == Mode::Main) mainFields(f);
         else if (m == Mode::Program) programFields(f);
         else if (m == Mode::Machine) machineFields(f);
+        else if (m == Mode::SampleEdit) sampleFields(f);
         return f;
     }
 
@@ -1835,7 +2615,9 @@ struct Groovebox::Impl {
         } else {
             std::vector<Field> f;
             const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
-            if (focusIndex(i, f) && f[static_cast<size_t>(i)].norm) f[static_cast<size_t>(i)].norm(x);
+            if (ctl.mode == Mode::SampleEdit)  // el strip recorre el cursor por todo el sample
+                seSetCursorLocked(static_cast<std::int64_t>(x * static_cast<double>(std::max<std::int64_t>(0, seFramesLocked() - 1))));
+            else if (focusIndex(i, f) && f[static_cast<size_t>(i)].norm) f[static_cast<size_t>(i)].norm(x);
             showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
         }
     }
@@ -1867,6 +2649,10 @@ struct Groovebox::Impl {
         }
         if (ctl.mode == Mode::PadMute) {
             toggleMute(slotHere);
+            return false;
+        }
+        if (ctl.mode == Mode::SampleEdit) {  // SAMPLE: los pads tocan los slices (preescucha); no suenan ni se graban
+            seAuditionPadLocked(p);
             return false;
         }
         if (ctl.mode == Mode::Browse &&
@@ -2137,12 +2923,15 @@ struct Groovebox::Impl {
                 break;
             case Button::TRACK_SELECT: say("M5"); break;
             case Button::SAMPLE_SELECT: say("M3"); break;
-            case Button::ZOOM: say("M3"); break;
+            case Button::ZOOM:  // pagina SAMPLE con el foco en Zoom (PLUS / MINUS o el jog lo cambian)
+                setModeLocked(Mode::SampleEdit);
+                ctl.focus[static_cast<size_t>(Mode::SampleEdit)] = fieldIndex(Mode::SampleEdit, "zoom");
+                break;
             case Button::SAMPLE_START:
             case Button::SAMPLE_END:
-                setModeLocked(Mode::Program);
-                ctl.focus[static_cast<size_t>(Mode::Program)] =
-                    fieldIndex(Mode::Program, b == Button::SAMPLE_START ? "start" : "end");
+                setModeLocked(Mode::SampleEdit);
+                ctl.focus[static_cast<size_t>(Mode::SampleEdit)] =
+                    fieldIndex(Mode::SampleEdit, b == Button::SAMPLE_START ? "start" : "end");
                 break;
             case Button::LEVEL_16:
                 if (sh) {  // SHIFT + 16 LEVELS recorre el tipo: VEL -> TUNE -> FILTER -> DECAY
@@ -2348,6 +3137,17 @@ struct Groovebox::Impl {
             else ps.confirm = ctl.confirm.text;
         }
         if (ctl.mode == Mode::Browse) buildBrowseLcd(ps.bl);
+        if (ctl.mode == Mode::SampleEdit) {
+            seSyncLocked();
+            ps.se.valid = se.smp != nullptr;
+            ps.se.smp = se.smp;
+            seView(ps.se.vs, ps.se.vl);
+            ps.se.start = se.start;
+            ps.se.end = se.end;
+            ps.se.cursor = se.cursor;
+            ps.se.slices = se.slices;
+            ps.se.sel = se.sel;
+        }
     }
 
     Rgb padColor(const PageSnap& ps, int bk, int p, bool has, Rgb hue, bool lvHas, Rgb lvHue) const {
@@ -2357,6 +3157,10 @@ struct Groovebox::Impl {
             return m == ps.view.mode ? mkRgb(127, 127, 127) : mkRgb(0, 28, 70);
         }
         const PadVis& v = rt.vis[static_cast<size_t>(p)];
+        if (ps.view.mode == Mode::SampleEdit) {  // pad k = slice k: encendido si existe, el seleccionado mas brillante
+            if (p >= static_cast<int>(ps.se.slices.size())) return Rgb{};
+            return p == ps.se.sel ? mkRgb(127, 127, 127) : scaled(hueColor(p, 16), 0.4f);
+        }
         if (ps.levels16) {  // degradado del tipo: VEL brillo del pad, TUNE arcoiris, FILTER cian, DECAY ambar
             if (!lvHas) return Rgb{};
             const float t = static_cast<float>(p + 1) / 16.0f;
@@ -2598,7 +3402,11 @@ struct Groovebox::Impl {
             m.bSel = ps.bl.sel;
             m.bFooter = ps.bl.footer;
         }
-        if (m.mode == Mode::Program) {
+        if (m.mode == Mode::SampleEdit && !m.modeMenu) {
+            m.titleLeft = "SAMPLE " + m.slotLabel;
+            m.titleRight = m.padName;
+            seFillLcd(m, ps);
+        } else if (m.mode == Mode::Program) {
             m.titleLeft = "PAD " + m.slotLabel;
             m.titleRight = m.padName;
         } else if (m.mode == Mode::PadMute) {
@@ -2747,6 +3555,7 @@ struct Groovebox::Impl {
                 s.machine.dither = m.dither;
                 s.machine.outq = m.outQ;
             }
+            fillSampleEditLocked(s.sampleEdit);
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
@@ -2770,9 +3579,10 @@ struct Groovebox::Impl {
     }
     void post(Job&& j) {  // cualquier hilo, con o sin ctlMu (jobMu es hoja)
         std::lock_guard<std::mutex> lk(jobMu);
-        if (j.kind == JobKind::List)  // un listado nuevo sustituye a los pendientes
-            jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const Job& x) { return x.kind == JobKind::List; }),
-                       jobs.end());
+        if (j.kind == JobKind::List || j.kind == JobKind::SeChop) {  // el nuevo sustituye a los pendientes del mismo tipo
+            const JobKind k = j.kind;
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [k](const Job& x) { return x.kind == k; }), jobs.end());
+        }
         jobs.push_back(std::move(j));
         jobCv.notify_all();
     }
@@ -2828,6 +3638,9 @@ struct Groovebox::Impl {
             case JobKind::LoadProject: lastLoadOk = doLoadProject(j.id); break;
             case JobKind::AutoName: refreshAutoName(); break;
             case JobKind::Bake: jobBake(j); break;
+            case JobKind::SeChop: jobSeChop(j); break;
+            case JobKind::SeApply: jobSeApply(j); break;
+            case JobKind::SeCrop: jobSeCrop(j); break;
             case JobKind::Autosave: {
                 bool need;
                 {
@@ -3172,6 +3985,14 @@ struct Groovebox::Impl {
         ctl.confirm = ConfirmState();
         if (c.kind == 3 || c.kind == 4) {
             postBakeLocked(c.slot, c.kind == 4 ? c.arg : -1);
+            return;
+        }
+        if (c.kind == 5) {
+            seApplyLocked(-1, se.amodeNew);
+            return;
+        }
+        if (c.kind == 6) {
+            seCropLocked();
             return;
         }
         Job j;
@@ -3525,6 +4346,7 @@ struct Groovebox::Impl {
             ctl.mach = m;
             applyMachine();
         }
+        se.applyUndo = SeApplyUndo();  // ni el del APPLY de la pagina SAMPLE
         {  // el respaldo del BAKE no sobrevive a cargar otro proyecto
             std::lock_guard<std::mutex> lk(smpMu);
             for (BakeUndo& u : bakeUndo) u = BakeUndo();
@@ -3780,6 +4602,11 @@ struct Groovebox::Impl {
     std::array<std::shared_ptr<const Sample>, kSlots> samples;
     std::array<std::string, kSlots> names;
     std::array<BakeUndo, kSlots> bakeUndo;  // smpMu
+    std::array<BakeUndo, kSlots> cropUndo;  // smpMu: respaldo de un nivel del ultimo CROP de cada pad
+    SeState se;                                    // ctlMu
+    std::atomic<std::uint32_t> seGenA{0};          // espejo de se.gen para cancelar el analisis del trabajador
+    std::atomic<int> seWork{0};                    // apply / crop en curso
+    int seOpSeq = 0;                               // ctlMu
     std::atomic<bool> baking{false};
     std::atomic<bool> bakeCut{false};  // el ultimo BAKE se corto por el limite de 5 min
     UiRt rt;
@@ -4128,6 +4955,91 @@ bool Groovebox::restoreAutosave() {
     i.waitIdle(30000);
     return i.lastLoadOk.load();
 }
+
+// ---- Edicion de samples ----
+std::shared_ptr<const Sample> Groovebox::slotSample(int slot) const { return p_->sampleAt(slot); }
+bool Groovebox::slotPeaksRange(int slot, std::int64_t fromFrame, std::int64_t toFrame, int buckets, std::vector<float>& out) const {
+    out.clear();
+    const auto s = p_->sampleAt(slot);
+    if (!s) return false;
+    return peaksRange(*s, fromFrame, toFrame, buckets, out);
+}
+bool Groovebox::loadSampleToSlot(int slot, std::shared_ptr<const Sample> sample, const std::string& name) {
+    if (slot < 0 || slot >= kSlots || !sample || sample->frames() == 0) return false;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lk(p_->ctlMu);
+        ok = p_->engine.sampler().setSample(slot, sample);
+        if (ok) {
+            PadParams& pp = p_->padParams[static_cast<size_t>(slot)];
+            pp.sampleStart = 0;
+            pp.sampleEnd = 0;
+            p_->engine.sampler().setPadParams(slot, pp);
+            p_->storeSample(slot, sample, name, hueColor(slot % kPadsPerBank, 16));
+            p_->ctl.selectedSlot = slot;
+        }
+    }
+    p_->engine.sampler().collectGarbage();
+    return ok;
+}
+void Groovebox::sampleSetStart(std::int64_t frame) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seSetStartLocked(frame);
+}
+void Groovebox::sampleSetEnd(std::int64_t frame) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seSetEndLocked(frame);
+}
+void Groovebox::sliceAdd(std::int64_t frame) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seAddLocked(frame);
+}
+void Groovebox::sliceRemove(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seRemoveLocked(index);
+}
+void Groovebox::sliceMove(int index, std::int64_t frame) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seMoveLocked(index, frame);
+}
+void Groovebox::sliceClear() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seClearLocked();
+}
+bool Groovebox::sampleChop(const std::string& mode, int count, float sens, int bars) {
+    SeChop c;
+    if (mode == "equal") c = SeChop::Equal;
+    else if (mode == "trans") c = SeChop::Trans;
+    else if (mode == "bpm") c = SeChop::Bpm;
+    else if (mode == "manual") c = SeChop::Manual;
+    else return false;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seSetChopLocked(c, count, static_cast<int>(std::lround(sens)), bars);
+    return true;
+}
+void Groovebox::sampleSelectSlice(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seSelectLocked(index);
+}
+void Groovebox::sampleSetCursor(std::int64_t frame) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seSetCursorLocked(frame);
+}
+bool Groovebox::sampleApply(int destSlot, const std::string& mode) {
+    if (mode != "pads" && mode != "new") return false;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seApplyLocked(destSlot, mode == "new");
+    return true;
+}
+void Groovebox::sampleCrop() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seCropLocked();
+}
+void Groovebox::sampleAudition(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seAuditionLocked(index);
+}
+
 
 GrooveboxStatus Groovebox::status() const { return p_->status(); }
 Engine& Groovebox::engine() { return p_->engine; }
