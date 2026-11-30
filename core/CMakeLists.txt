@@ -31,6 +31,8 @@ add_library(mk2 STATIC
   src/engine/test_kit.cpp
   src/engine/kit_loader.cpp
   app/groovebox.cpp
+  app/sample_recorder.cpp
+  app/sample_recorder.hpp
   app/json_mini.cpp
   app/project_io.cpp
   app/fs_media_library.cpp
@@ -40,6 +42,7 @@ add_library(mk2 STATIC
   include/mk2/app/media_library.hpp
   include/mk2/engine/sample.hpp
   include/mk2/engine/spsc_queue.hpp
+  include/mk2/engine/audio_ring.hpp
   include/mk2/engine/svf.hpp
   include/mk2/engine/sampler.hpp
   include/mk2/engine/bake.hpp
@@ -118,6 +121,15 @@ if(MK2_BUILD_TESTS)
     MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
   mk2_set_warnings(mk2_groovebox_tests)
   add_test(NAME mk2_groovebox_tests COMMAND mk2_groovebox_tests)
+
+  add_executable(mk2_recin_tests tests/test_recin.cpp)
+  target_link_libraries(mk2_recin_tests PRIVATE mk2)
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mk2_recin_tests PRIVATE Threads::Threads)
+  endif()
+  mk2_set_warnings(mk2_recin_tests)
+  add_test(NAME mk2_recin_tests COMMAND mk2_recin_tests)
 
   add_executable(mk2_library_tests tests/test_library.cpp)
   target_link_libraries(mk2_library_tests PRIVATE mk2)

@@ -61,6 +61,8 @@ data class UiStatus(
     val machine: MachineInfo? = null,
     /** Bloque `sampleEdit` (modo SAMPLE); null si el núcleo no lo informa. */
     val sampleEdit: SampleEditInfo? = null,
+    /** Bloque `recIn` (modo REC IN, sin medidores ni tiempo: esos van en [RecMeter]); null si el núcleo no lo informa. */
+    val recIn: RecInInfo? = null,
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -148,6 +150,128 @@ private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
         cropUndo = o.optBoolean("cropUndo"),
         applyUndo = o.optBoolean("applyUndo"),
     )
+}
+
+/** Dispositivo de entrada de audio del bloque `recIn`. [type] llega en texto libre ("mic", "usb", "builtin"...). */
+@androidx.compose.runtime.Immutable
+data class RecDevice(val id: Int, val name: String, val type: String)
+
+/**
+ * Bloque `recIn` de statusJson (REC IN). [state]: idle|armed|recording|processing|done|error; [src]: input|resample;
+ * [mode]: now|thresh|sync; [len]: "free"|"0.5"|"1"|"2"|"4"|"8"|"16" (compases). [gain] en dB y [thresh] en dB (si llega
+ * un valor positivo se toma como lineal 0..1); [monvol] en dB. [dest] y [lastSlot] son slots absolutos (-1 = ninguno).
+ * Los medidores y el tiempo NO están aquí (cambian cada lectura): ver [RecMeter].
+ */
+@androidx.compose.runtime.Immutable
+data class RecInInfo(
+    val state: String = "idle",
+    val src: String = "input",
+    val devices: List<RecDevice> = emptyList(),
+    val dev: Int = 0,
+    val gain: Double = 0.0,
+    val mono: Boolean = false,
+    val mode: String = "now",
+    val thresh: Double = -24.0,
+    val len: String = "free",
+    val cin: Boolean = false,
+    val mon: Boolean = false,
+    val monvol: Double = -12.0,
+    val dest: Int = -1,
+    val trim: Boolean = false,
+    val norm: Boolean = false,
+    val maxSeconds: Double = 0.0,
+    val permission: Boolean = true,
+    val error: String = "",
+    val lastSlot: Int = -1,
+    val note: String = "",
+    val undoAvailable: Boolean = false,
+) {
+    val armed: Boolean get() = state == "armed"
+    val recording: Boolean get() = state == "recording"
+    val processing: Boolean get() = state == "processing"
+    val done: Boolean get() = state == "done"
+    val resample: Boolean get() = src == "resample"
+
+    /** Posición en [devices] del dispositivo elegido: [dev] se toma como id y, si no coincide ninguno, como posición. */
+    val deviceIndex: Int
+        get() = devices.indexOfFirst { it.id == dev }.takeIf { it >= 0 } ?: dev.coerceIn(0, (devices.size - 1).coerceAtLeast(0))
+
+    val device: RecDevice? get() = if (resample) null else devices.getOrNull(deviceIndex)
+
+    /** Umbral en dB (<= 0). */
+    val threshDb: Float
+        get() = if (thresh > 0.0) (20.0 * Math.log10(thresh.coerceAtLeast(1e-6))).toFloat() else thresh.toFloat()
+
+    /** Micrófono del propio aparato (el monitor realimentaría con los altavoces). */
+    val internalMic: Boolean
+        get() = device?.type?.lowercase()?.let { it.contains("mic") || it.contains("builtin") || it.contains("internal") } == true
+}
+
+/** Medidores y tiempo de `recIn`: cambian en cada lectura, por eso no forman parte de [UiStatus]. */
+data class RecMeter(val peakL: Float = 0f, val peakR: Float = 0f, val seconds: Float = 0f)
+
+private fun JSONObject.optOn(key: String): Boolean = when (val v = opt(key)) {
+    is Boolean -> v
+    is Number -> v.toDouble() > 0.0
+    is String -> v.equals("on", true) || v.equals("true", true) || (v.toDoubleOrNull() ?: 0.0) > 0.0
+    else -> false
+}
+
+private fun normLen(o: JSONObject): String {
+    val v = o.opt("len")
+    val d = when (v) {
+        is Number -> v.toDouble()
+        is String -> v.trim().toDoubleOrNull()
+        else -> null
+    } ?: return "free"
+    return if (d <= 0.0) "free" else if (d == Math.floor(d)) d.toInt().toString() else "0.5"
+}
+
+private fun parseRecIn(o: JSONObject?): RecInInfo? {
+    o ?: return null
+    val arr = o.optJSONArray("devices")
+    val devices = ArrayList<RecDevice>()
+    if (arr != null) {
+        for (i in 0 until arr.length()) {
+            val d = arr.optJSONObject(i) ?: continue
+            devices += RecDevice(d.optInt("id"), d.optString("name"), d.optString("type"))
+        }
+    }
+    val ch = o.opt("ch")
+    val mono = when (ch) {
+        is Number -> ch.toInt() == 1
+        is String -> ch.trim().lowercase().let { it.startsWith("m") || it == "1" }
+        else -> false
+    }
+    return RecInInfo(
+        state = o.optString("state", "idle").lowercase().ifEmpty { "idle" },
+        src = o.optString("src", "input").lowercase().ifEmpty { "input" },
+        devices = devices,
+        dev = o.optInt("dev"),
+        gain = o.optDouble("gain", 0.0).let { if (it.isNaN()) 0.0 else it },
+        mono = mono,
+        mode = o.optString("mode", "now").lowercase().ifEmpty { "now" },
+        thresh = o.optDouble("thresh", -24.0).let { if (it.isNaN()) -24.0 else it },
+        len = normLen(o),
+        cin = o.optOn("cin"),
+        mon = o.optOn("mon"),
+        monvol = o.optDouble("monvol", -12.0).let { if (it.isNaN()) -12.0 else it },
+        dest = o.optInt("dest", -1),
+        trim = o.optOn("trim"),
+        norm = o.optOn("norm"),
+        maxSeconds = o.optDouble("maxSeconds", 0.0).let { if (it.isNaN()) 0.0 else it },
+        permission = if (o.has("permission")) o.optBoolean("permission") else true,
+        error = o.optString("error"),
+        lastSlot = o.optInt("lastSlot", -1),
+        note = o.optString("note"),
+        undoAvailable = o.optBoolean("undoAvailable"),
+    )
+}
+
+private fun parseRecMeter(o: JSONObject?): RecMeter {
+    o ?: return RecMeter()
+    fun f(k: String) = o.optDouble(k, 0.0).let { if (it.isNaN()) 0f else it.toFloat() }
+    return RecMeter(f("peakL").coerceIn(0f, 1f), f("peakR").coerceIn(0f, 1f), f("seconds").coerceAtLeast(0f))
 }
 
 private fun parseMachine(m: JSONObject?): MachineInfo? =
@@ -253,6 +377,7 @@ class ParsedStatus(
     val loopPos: Float,
     val browse: BrowseState = BrowseState(),
     val project: ProjectState = ProjectState(),
+    val recMeter: RecMeter = RecMeter(),
 )
 
 private fun parseBrowse(b: JSONObject?): BrowseState {
@@ -352,6 +477,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             lcdPalette = o.optInt("lcdPalette", -1),
             machine = parseMachine(o.optJSONObject("machine")),
             sampleEdit = parseSampleEdit(o.optJSONObject("sampleEdit")),
+            recIn = parseRecIn(o.optJSONObject("recIn")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,
@@ -362,6 +488,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
         o.optDouble("loopPos", 0.0).let { if (it.isNaN()) 0f else it.toFloat() },
         parseBrowse(o.optJSONObject("browse")),
         parseProject(o.optJSONObject("project")),
+        parseRecMeter(o.optJSONObject("recIn")),
     )
 } catch (e: Exception) {
     ParsedStatus(UiStatus(), AudioInfo(), 0f)

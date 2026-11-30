@@ -161,6 +161,26 @@ Ya confirmado en hardware (puertos 0/0): pads con sonido, LEDs, LCD, grabación 
 - Troceo de SysEx (LCD) en `core/transport/amidi` (1015 bytes por paquete): no se había probado con el MK2 real en la tablet.
 - Reconexión en caliente: ver arriba; la versión por sondeo está pendiente de la prueba física.
 
+## REC IN: entrada de audio, permiso y primer plano (parte no visual)
+
+- **Manifest**: `RECORD_AUDIO`, `FOREGROUND_SERVICE_MICROPHONE` y el servicio con `foregroundServiceType="mediaPlayback|microphone"`.
+- **`audio/AudioInputManager`** (object): lista las entradas con `AudioManager.getDevices(GET_DEVICES_INPUTS)` con el **id real** de
+  `AudioDeviceInfo`, nombre legible y tipo (`builtin_mic`, `usb_device`, `usb_headset`, `wired_headset`, `bluetooth`), siempre con
+  "Predeterminado" (id 0) delante, y la envía con `NativeBridge.setInputDevices` (elementos `idnametype`). Un
+  `AudioDeviceCallback` reenvía la lista al enchufar o quitar. `hasPermission()` / `requestPermission()` (la Activity registra el
+  `RequestPermission` con `setLauncher`, como el de carpetas) y, tras cada cambio (también `onStart`), `NativeBridge.recPermission(granted)`.
+  Sin permiso, armar INPUT da `SIN PERMISO DE MICROFONO` y RESAMPLE sigue funcionando.
+- **Primer plano con micrófono**: Android 14 exige el tipo `microphone` para usarlo. `GrooveboxService` consulta cada 200 ms
+  `NativeBridge.recInputActive()` (toma INPUT armada o grabando) y llama a `startForeground` con `mediaPlayback|microphone`; al
+  terminar lo vuelve a dejar en `mediaPlayback`. Si el sistema no lo permite (p. ej. desde segundo plano) llama a
+  `NativeBridge.recFail(msg)` y la toma se cancela con un mensaje claro (`MICROFONO: ABRE LA APP PARA GRABAR`). `recInputActive` y
+  `recFail` son extras fuera del contrato de la pantalla.
+- **JNI**: crea un `AAudioInput` y se lo pasa a `Groovebox::setAudioInput`; el `deviceId` real sale del campo `dev` elegido. La
+  entrada solo se abre con la página REC IN abierta (INPUT) o con una toma en curso.
+- **statusJson.recIn**: `state, src, devices[{id,name,type}], dev (= id del dispositivo), gain, ch ("mono"|"st"), mode, thresh, len
+  ("free"|"0.5"|"1"|"2"|"4"|"8"|"16"), cin, mon, monvol (dB), dest, trim, norm, peakL, peakR, seconds, maxSeconds, permission,
+  error, lastSlot` (+ `note`, `undoAvailable`).
+
 ## Interfaz (Jetpack Compose, "estilo C")
 
 Chasis de consola digital de los 90 más LCD monocromo de sampler clásico; diseño a 1280x800 dp horizontal
@@ -169,7 +189,7 @@ Chasis de consola digital de los 90 más LCD monocromo de sampler clásico; dise
 - `ui/theme/`: colores (`Colors.kt`), fuentes (`Type.kt`), paletas del LCD (`LcdPalette.kt`: verde, ámbar, azul) y fondo (`Chassis.kt`).
 - `ui/components/`: `Led`, `HardKey` (actúa al pulsar, se hunde 2 dp, háptico, táctil >= 44 dp), `ModeBar`, `Lcd` (+ texto,
   título, fila de teclas F, `LcdWaveform`, `LcdProgress`), `FKeyRow`, `PadButton`.
-- `ui/screens/`: `PadsScreen` (modo main), `PageScreen` (página genérica: program y el resto de modos), `PadMuteScreen`, `PlaceholderScreen` (envoltorio de `PageScreen` sin campos para nativo antiguo), `TransportRow`.
+- `ui/screens/`: `RecInScreen` (modo recin), `PadsScreen` (modo main), `PageScreen` (página genérica: program y el resto de modos), `PadMuteScreen`, `PlaceholderScreen` (envoltorio de `PageScreen` sin campos para nativo antiguo), `TransportRow`.
 - `ui/components/` también: `ModeMap` (mapa de modos 4x4), `FieldGestures` (gestos de campo), `PaletteMenu`.
 - `ui/state/`: `Mk2Ui` (estado y bucle de lectura), `UiStatus` (parseo defensivo de `statusJson`), `Mk2Backend` (real y falso para previews).
 - `ui/DiagScreen.kt`: la antigua pantalla de estado (MK2, audio, kit, "Iniciar motor"), con la tecla DIAG de la cabecera.
@@ -221,6 +241,19 @@ Decisiones:
   sensibilidad (TRANS) y compases (BPM); cada cambio llama a `sampleChop` y `busy` muestra "ANALIZANDO…". Teclas F: ◄ SLICE, SLICE ►,
   ESCUCHAR/PARAR (`sampleAudition(-1)`/`-2`), APLICAR → PADS (diálogo: bancos A–H + 16 pads, modo PADS/NUEVOS, confirmación),
   RECORTAR (confirmación; DESHACER si `cropUndo`) y LIMPIAR SLICES. La minirejilla 4x4 hace sonar los slices 1..16 (`sampleAudition(k-1)`).
+- **REC IN** (modo `recin`, `ui/screens/RecInScreen.kt`): lee `statusJson.recIn` (`RecInInfo`; los medidores `peakL/peakR` y `seconds`
+  van aparte en `RecMeter` y en estados de `Mk2Ui` leídos solo al dibujar, para no recomponer cada 33 ms) y los campos de la página
+  (`src, dev, gain, ch, mode, thresh, len, cin, mon, monvol, dest, trim, norm, rec, undo`). LCD grande: estado (IDLE, ARMED
+  parpadeando, "● REC mm:ss.d", PROCESANDO, "HECHO > B04"), destino, medidores L/R en dB (caída suave `REC_DECAY` en `poll`, línea del
+  umbral con modo THRESH) y la onda creciendo (`recPeaks(600)` cada ~100 ms grabando y una vez en HECHO; banda de ERROR). Bajo el LCD:
+  chips de fuente (cada dispositivo con su tipo MIC/USB + RESAMPLE; elegir mueve `src` y `dev` con `focusField`+`adjustField` por
+  delta), aviso de permiso con PERMITIR (`AudioInputManager.requestPermission`; RESAMPLE no lo necesita) y teclas grandes REC
+  (`recArm`, LED parpadeante armado / fijo grabando), PARAR Y GUARDAR (`recStop`), CANCELAR (`recCancel`), EDITAR / TROCEAR
+  (`selectSlot(lastSlot)` + `setMode("sample")`) y DESHACER (`pressEnter` sobre `undo`). Panel derecho: perillas GAIN y MONITOR
+  (arrastre vertical = `adjustField`, doble toque = defecto), MODE NOW/THRESH/SYNC, umbral −/+, duración FREE/½/1/2/4/8/16, MONO/ST,
+  cuenta previa, monitor (con micrófono interno avisa de realimentación y sugiere auriculares), TRIM, NORM y minirejilla de destino
+  con bancos A–H (`dest` por delta). Suposiciones: `gain` en dB (-24..+24), `thresh` en dB, `monvol` en dB (-40..+6) y `dest`/`lastSlot` slots
+  absolutos; `recPeaks` devuelve solo lo grabado hasta ahora (la onda ocupa `seconds/maxSeconds` del ancho).
 - Pendiente: OVER DUB real (ahora llama a `toggleRecord`), nombre de kit en "Pgm" (se muestra "A kit").
 
 Fuentes (licencia SIL OFL 1.1, textos en `app/src/main/assets/licenses/`): VT323 (The VT323 Project Authors) e

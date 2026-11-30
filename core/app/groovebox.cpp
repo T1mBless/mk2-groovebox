@@ -27,6 +27,7 @@
 #include "mk2/framebuffer.hpp"
 #include "mk2/protocol.hpp"
 #include "project_io.hpp"
+#include "sample_recorder.hpp"
 
 namespace mk2::app {
 
@@ -50,6 +51,8 @@ const char* controlsHelp() {
            "                  girar rapido (>6 pasos en 100 ms) = x4 en campos numericos; TAP + jog = BPM +-1\n"
            "  PLUS / MINUS    +-1 paso en el campo con foco (Loop solo con el transporte parado)\n"
            "  SAMPLE START/END  pagina PROGRAM con el foco en Start / End\n"
+           "  REC IN          (MODE+pad 3) REC = armar/empezar/parar y guardar la toma de audio; STOP = cancelar;\n"
+           "                  pulsar el jog en el campo rec = REC; con la toma lista (DONE), pulsar el jog abre SAMPLE\n"
            "  TUNE (mantenido) + jog o strip  afina el pad seleccionado\n"
            "  COPY (mantenido) + pad A + pad B  copia el pad A (sample y parametros) al B\n"
            "  ERASE (mantenido) + pad  parado: borra todos los eventos del pad; en marcha: al pasar el cabezal\n"
@@ -455,6 +458,16 @@ struct BrowseState {
     int infoRate = 0, infoCh = 0;
 };
 
+// Respaldo de un nivel del destino de la ultima grabacion (campo `undo` de REC IN). Protegido por ctlMu.
+struct RecUndo {
+    bool valid = false;
+    int slot = 0;
+    std::shared_ptr<const Sample> prev, recorded;
+    std::string name, src;
+    PadParams params;
+    Rgb hue;
+};
+
 enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop };
 struct Job {
     JobKind kind = JobKind::List;
@@ -529,6 +542,7 @@ struct Ctl {
     int bakeMask = kBkDefault;
     bool bakeNorm = false;
     int bakeQual = 0;
+    RecParams rp;  // pagina REC IN
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -570,6 +584,7 @@ struct PageSnap {
     PageView view;
     int selectedSlot = 0, levelsSlot = 0, palette = 0;
     StripMode strip = StripMode::Tune;
+    int recThreshDb = -24, recDevIdx = 0;
     bool levels16 = false, tuneHeld = false, copyHeld = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
@@ -606,9 +621,17 @@ struct Groovebox::Impl {
         resetCtl();
         applyEngineDefaults();
         resetBaseline();
+        SampleRecorder::Callbacks cb;
+        cb.onStart = [this] { recOnStart(); };
+        cb.onFinish = [this](std::shared_ptr<Sample> smp, int dest, std::string& err) {
+            return recCommit(std::move(smp), dest, err);
+        };
+        cb.onEnd = [this](bool saved) { recOnEnd(saved); };
+        rec.setCallbacks(std::move(cb));
     }
 
     ~Impl() {
+        rec.shutdown();  // el grabador llama a recCommit: primero el
         stopWorker();      // primero el trabajador: ya no hay mas E/S
         finalAutosave();   // guarda lo pendiente (sin esperar al audio mas de 100 ms)
         silence();
@@ -647,6 +670,7 @@ struct Groovebox::Impl {
 
     // ---- Audio ----
     void prepareAudio(int sampleRate, int maxBlockFrames, double latencyMs) {
+        rec.cancel();
         engine.prepare(sampleRate, maxBlockFrames);
         rate = sampleRate > 0 ? sampleRate : 48000;
         bufFrames = maxBlockFrames;
@@ -661,6 +685,7 @@ struct Groovebox::Impl {
     void render(float* out, int frames) {
         const auto t0 = std::chrono::steady_clock::now();
         engine.process(out, frames, clock());
+        rec.mixMonitor(out, frames, rate.load(std::memory_order_relaxed));
         const auto t1 = std::chrono::steady_clock::now();
         const double sec = std::chrono::duration<double>(t1 - t0).count();
         const int r = rate.load(std::memory_order_relaxed);
@@ -1016,10 +1041,16 @@ struct Groovebox::Impl {
         if (m == ctl.mode) return;
         if (ctl.mode == Mode::Browse) brLeaveLocked();
         if (ctl.mode == Mode::SampleEdit) engine.previewStop();  // la audicion de slices acaba al salir de la pagina
+        const bool wasRec = ctl.mode == Mode::RecIn;
         ctl.prevMode = ctl.mode;
         ctl.mode = m;
         ctl.copyA = -1;
         if (m == Mode::Browse) brEnterPageLocked();
+        if (wasRec) {  // el resultado (DONE / ERROR) se queda solo mientras se ve la pagina
+            const RecState rs = rec.state();
+            if (rs == RecState::Done || rs == RecState::Error) rec.clearResult();
+        }
+        if (wasRec || m == Mode::RecIn) recSyncLocked();
     }
     void setVolDb(int v) {
         ctl.volDb = std::min(std::max(v, -40), 6);
@@ -2410,12 +2441,390 @@ struct Groovebox::Impl {
     }
 
 
+    // =========================================================================
+    // REC IN (samplear)
+    // =========================================================================
+    std::vector<InputDevice> recDevListLocked() const {
+        if (!recDevices.empty()) return recDevices;
+        return {InputDevice{0, "DEFAULT", "default"}};
+    }
+    int recDevIdLocked() const {
+        const auto l = recDevListLocked();
+        const int i = std::min(std::max(ctl.rp.devIdx, 0), static_cast<int>(l.size()) - 1);
+        return l[static_cast<size_t>(i)].id;
+    }
+    // Slot de destino efectivo: el elegido o, en automatico, el primer pad vacio del banco actual (si no hay, el seleccionado).
+    int recDestLocked() {
+        if (ctl.rp.dest >= 0) return std::min(ctl.rp.dest, kSlots - 1);
+        const int base = bank.load() * kPadsPerBank;
+        for (int i = 0; i < kPadsPerBank; ++i)
+            if (!sampleAt(base + i)) return base + i;
+        return ctl.selectedSlot;
+    }
+    RecParams recParamsLocked() {
+        RecParams p = ctl.rp;
+        p.devId = recDevIdLocked();
+        return p;
+    }
+    void recSyncLocked() { rec.setLive(recParamsLocked(), ctl.mode == Mode::RecIn); }
+
+    static const char* recLenName(int i) {
+        static const char* const n[kRecLenCount] = {"FREE", "1/2 BAR", "1 BAR", "2 BARS", "4 BARS", "8 BARS", "16 BARS"};
+        return n[std::min(std::max(i, 0), kRecLenCount - 1)];
+    }
+    static const char* recLenId(int i) {
+        static const char* const n[kRecLenCount] = {"free", "0.5", "1", "2", "4", "8", "16"};
+        return n[std::min(std::max(i, 0), kRecLenCount - 1)];
+    }
+
+    // Aplica un cambio a los parametros y los propaga al grabador.
+    template <class F>
+    void recEdit(F f) {
+        f(ctl.rp);
+        recSyncLocked();
+    }
+    Field recToggle(const char* id, const char* label, bool value, bool def, bool RecParams::*member) {
+        Field x = mk(id, label, value ? "ON" : "OFF");
+        x.adjust = [this, member](int d, Gran) {
+            if (d != 0) recEdit([&](RecParams& p) { p.*member = d > 0; });
+        };
+        x.setDefault = [this, member, def] { recEdit([&](RecParams& p) { p.*member = def; }); };
+        x.norm = [this, member](double v) { recEdit([&](RecParams& p) { p.*member = v >= 0.5; }); };
+        return x;
+    }
+
+    void recFields(std::vector<Field>& f) {
+        const RecParams p = ctl.rp;
+        const auto devs = recDevListLocked();
+        const int di = std::min(std::max(p.devIdx, 0), static_cast<int>(devs.size()) - 1);
+        {
+            Field x = mk("src", "Src", p.src == RecSrc::Input ? "INPUT" : "RESAMPLE");
+            x.adjust = [this](int d, Gran) {
+                if (d != 0) recEdit([&](RecParams& q) { q.src = d > 0 ? RecSrc::Resample : RecSrc::Input; });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.src = RecSrc::Input; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.src = v >= 0.5 ? RecSrc::Resample : RecSrc::Input; }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("dev", "Dev", devs[static_cast<size_t>(di)].name);
+            x.adjust = [this](int d, Gran g) {
+                const int n = static_cast<int>(recDevListLocked().size());
+                recEdit([&](RecParams& q) { q.devIdx = std::min(std::max(q.devIdx + enumStep(d, g), 0), n - 1); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.devIdx = 0; }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("gain", "Gain", fmt("%+.0fdB", p.gainDb));
+            x.adjust = [this](int d, Gran g) {
+                recEdit([&](RecParams& q) { q.gainDb = std::min(std::max(q.gainDb + d * pick(g, 1, 1, 6), -24), 24); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.gainDb = 0; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.gainDb = static_cast<int>(std::lround(-24.0 + v * 48.0)); }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("ch", "Ch", p.stereo ? "ST" : "MONO");
+            x.adjust = [this](int d, Gran) {
+                if (d != 0) recEdit([&](RecParams& q) { q.stereo = d > 0; });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.stereo = true; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.stereo = v >= 0.5; }); };
+            f.push_back(std::move(x));
+        }
+        {
+            static const char* const n[3] = {"NOW", "THRESH", "SYNC"};
+            Field x = mk("mode", "Mode", n[static_cast<int>(p.mode)]);
+            x.adjust = [this](int d, Gran g) {
+                recEdit([&](RecParams& q) {
+                    q.mode = static_cast<RecMode>(std::min(std::max(static_cast<int>(q.mode) + enumStep(d, g), 0), 2));
+                });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.mode = RecMode::Now; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.mode = static_cast<RecMode>(std::min(2, static_cast<int>(v * 3))); }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("thresh", "Thresh", fmt("%.0fdB", p.threshDb));
+            x.adjust = [this](int d, Gran g) {
+                recEdit([&](RecParams& q) { q.threshDb = std::min(std::max(q.threshDb + d * pick(g, 1, 1, 6), -60), 0); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.threshDb = -24; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.threshDb = static_cast<int>(std::lround(-60.0 + v * 60.0)); }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("len", "Len", recLenName(p.lenIdx));
+            x.adjust = [this](int d, Gran g) {
+                recEdit([&](RecParams& q) { q.lenIdx = std::min(std::max(q.lenIdx + enumStep(d, g), 0), kRecLenCount - 1); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.lenIdx = 0; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.lenIdx = std::min(kRecLenCount - 1, static_cast<int>(v * kRecLenCount)); }); };
+            f.push_back(std::move(x));
+        }
+        f.push_back(recToggle("cin", "CountIn", p.countIn, false, &RecParams::countIn));
+        f.push_back(recToggle("mon", "Monitor", p.monitor, false, &RecParams::monitor));
+        {
+            Field x = mk("monvol", "MonVol", fmt("%.0fdB", p.monVolDb));
+            x.adjust = [this](int d, Gran g) {
+                recEdit([&](RecParams& q) { q.monVolDb = std::min(std::max(q.monVolDb + d * pick(g, 1, 1, 6), -60), 0); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.monVolDb = -12; }); };
+            x.norm = [this](double v) { recEdit([&](RecParams& q) { q.monVolDb = static_cast<int>(std::lround(-60.0 + v * 60.0)); }); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("dest", "Dest", slotLabel(recDestLocked()));
+            x.adjust = [this](int d, Gran g) {
+                const int cur = recDestLocked();
+                recEdit([&](RecParams& q) { q.dest = std::min(std::max(cur + d * pick(g, 1, 1, 16), 0), kSlots - 1); });
+            };
+            x.setDefault = [this] { recEdit([](RecParams& q) { q.dest = -1; }); };
+            f.push_back(std::move(x));
+        }
+        f.push_back(recToggle("trim", "Trim", p.trim, true, &RecParams::trim));
+        f.push_back(recToggle("norm", "Norm", p.norm, true, &RecParams::norm));
+        {
+            const RecState st = rec.state();
+            const char* v = st == RecState::Armed ? "CANCEL" : st == RecState::Recording ? "STOP"
+                            : st == RecState::Processing ? "WAIT" : "ARM";
+            Field x = mk("rec", "Rec", v);
+            x.enter = [this] { recPressLocked(); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("undo", "Undo", recUndo.valid ? "JOG=UNDO" : "-");
+            x.enter = [this] { recUndoLocked(); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    // REC (MK2 en la pagina REC IN, jog sobre `rec`, recArm de la tablet): arma/empieza, cancela lo armado o para y guarda.
+    void recPressLocked() {
+        switch (rec.state()) {
+            case RecState::Idle:
+            case RecState::Done:
+            case RecState::Error: recStartLocked(); break;
+            case RecState::Armed:
+                recCancelLocked();
+                say("REC CANCELLED");
+                break;
+            case RecState::Recording:
+                rec.stopAndSave();
+                say("REC STOP");
+                break;
+            case RecState::Processing: say("BUSY"); break;
+        }
+    }
+    void recStartLocked() {
+        const RecParams p = recParamsLocked();
+        const int dest = recDestLocked();
+        const EngineStatus st = engine.snapshotStatus();
+        const bool running = st.transport != Transport::Stopped;
+        bool immediate = false, countIn = false;
+        if (p.mode == RecMode::Sync && !running) {  // sin transporte no hay compas: cuenta previa (si cin) o empezar ya
+            if (p.countIn) countIn = true;
+            else immediate = true;
+        }
+        if (!rec.arm(p, dest, immediate, currentBpm(clock()))) {
+            const RecStatus rs = rec.status();
+            say(rs.error.empty() ? std::string("REC BUSY") : rs.error);
+            return;
+        }
+        if (countIn) {  // arranca el transporte con su cuenta previa; al acabar, la toma empieza en el compas 1
+            recSeqArmBefore = ctl.armed;
+            recStartedTransport = true;
+            ctl.armed = true;
+            engine.setRecordArmed(true);
+            ctl.userStopped = false;
+            engine.playFromStart();
+        }
+        say(p.mode == RecMode::Now ? "REC..." : (p.mode == RecMode::Thresh ? "REC WAIT SIGNAL" : "REC WAIT BAR"));
+    }
+    void recCancelLocked() {
+        rec.cancel();
+        recRestoreTransportLocked();
+    }
+    // Devuelve el transporte a como estaba si lo arranco la cuenta previa de una toma SYNC.
+    void recRestoreTransportLocked() {
+        if (!recStartedTransport) return;
+        recStartedTransport = false;
+        ctl.armed = recSeqArmBefore;
+        engine.setRecordArmed(ctl.armed);
+        engine.stop();
+        ctl.userStopped = true;
+    }
+    bool recDoneJogLocked() {  // pulsar el jog con la toma terminada: a la pagina SAMPLE de ese pad para trocearla
+        if (rec.state() != RecState::Done) return false;
+        const int slot = rec.lastSlot();
+        if (slot >= 0) ctl.selectedSlot = slot;
+        rec.clearResult();
+        setModeLocked(Mode::SampleEdit);
+        return true;
+    }
+    void recUndoLocked() {
+        if (!recUndo.valid) {
+            say("NOTHING TO UNDO");
+            return;
+        }
+        const RecUndo u = recUndo;
+        recUndo = RecUndo();
+        if (sampleAt(u.slot) != u.recorded) {  // el pad cambio despues: no se pisa
+            say("NOTHING TO UNDO");
+            return;
+        }
+        Sampler& sm = engine.sampler();
+        if (!sm.setSample(u.slot, u.prev)) {
+            failLocked("COLA LLENA");
+            return;
+        }
+        padParams[static_cast<size_t>(u.slot)] = u.params;
+        sm.setPadParams(u.slot, u.params);
+        storeSample(u.slot, u.prev, u.name, u.hue);
+        setSrc(u.slot, u.src);
+        say("REC UNDONE");
+        sm.collectGarbage();
+    }
+
+    // Callbacks del grabador (hilo del grabador, sin mu_).
+    void recOnStart() {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        if (recStartedTransport) {  // la toma ya empezo: el transporte sigue sonando pero deja de grabar secuencia
+            ctl.armed = recSeqArmBefore;
+            engine.setRecordArmed(ctl.armed);
+        }
+        say("RECORDING");
+    }
+    void recOnEnd(bool saved) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        recRestoreTransportLocked();
+        const RecStatus rs = rec.status();
+        if (!saved) {
+            if (rs.state == RecState::Error && !rs.error.empty()) say(rs.error);
+        } else if (!rs.note.empty()) {
+            say("REC > " + slotLabel(rec.lastSlot()) + " " + rs.note);
+        }
+    }
+    std::string recNextNameLocked() {
+        int mx = 0;
+        std::lock_guard<std::mutex> sl(smpMu);
+        for (const std::string& n : names)
+            if (n.size() >= 5 && n.compare(0, 4, "REC_") == 0) {
+                char* end = nullptr;
+                const long v = std::strtol(n.c_str() + 4, &end, 10);
+                if (end && *end == '\0' && v > mx) mx = static_cast<int>(v);
+            }
+        char b[16];
+        std::snprintf(b, sizeof b, "REC_%03d", mx + 1);
+        return b;
+    }
+    bool recCommit(std::shared_ptr<Sample> smp, int dest, std::string& err) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        if (!smp || smp->frames() == 0) {
+            err = "NADA GRABADO";
+            return false;
+        }
+        if (dest < 0 || dest >= kSlots) dest = ctl.selectedSlot;
+        RecUndo u;
+        u.valid = true;
+        u.slot = dest;
+        u.prev = sampleAt(dest);
+        u.name = nameAt(dest);
+        {
+            std::lock_guard<std::mutex> sl(smpMu);
+            u.src = srcs[static_cast<size_t>(dest)];
+            u.hue = hues[static_cast<size_t>(dest)];
+        }
+        u.params = padParams[static_cast<size_t>(dest)];
+        smp->name = recNextNameLocked();
+        std::shared_ptr<const Sample> cs = smp;
+        Sampler& sm = engine.sampler();
+        if (!sm.setSample(dest, cs)) {
+            err = "COLA LLENA";
+            return false;
+        }
+        PadParams np = padParams[static_cast<size_t>(dest)];
+        np.sampleStart = 0;
+        np.sampleEnd = 0;
+        padParams[static_cast<size_t>(dest)] = np;
+        sm.setPadParams(dest, np);
+        storeSample(dest, cs, smp->name, hueColor(dest % kPadsPerBank, 16));
+        setSrc(dest, std::string());
+        u.recorded = cs;
+        recUndo = std::move(u);
+        ctl.selectedSlot = dest;
+        say("REC > " + slotLabel(dest) + " \xC2\xB7 JOG=EDIT");
+        sm.collectGarbage();
+        return true;
+    }
+
+    void fillRecInLocked(RecInStatus& o) {
+        const RecParams& p = ctl.rp;
+        const RecStatus rs = rec.status();
+        o.state = recStateId(rs.state);
+        o.src = p.src == RecSrc::Input ? "input" : "resample";
+        o.devices = recDevListLocked();
+        o.dev = recDevIdLocked();
+        o.gain = p.gainDb;
+        o.ch = p.stereo ? "st" : "mono";
+        o.mode = p.mode == RecMode::Now ? "now" : (p.mode == RecMode::Thresh ? "thresh" : "sync");
+        o.thresh = p.threshDb;
+        o.len = recLenId(p.lenIdx);
+        o.cin = p.countIn;
+        o.mon = p.monitor;
+        o.monvol = p.monVolDb;
+        o.dest = recDestLocked();
+        o.trim = p.trim;
+        o.norm = p.norm;
+        o.peakL = rs.peakL;
+        o.peakR = rs.peakR;
+        o.seconds = rs.seconds;
+        o.maxSeconds = rs.maxSeconds;
+        o.permission = rec.permission();
+        o.error = rs.error;
+        o.note = rs.note;
+        o.lastSlot = rec.lastSlot();
+        o.undoAvailable = recUndo.valid;
+    }
+
+    // Modelo del LCD de REC IN (hilo de UI).
+    void recFillLcd(lcdc::Model& m, const PageSnap& ps) {
+        const RecStatus rs = rec.status();
+        static const char* const lab[6] = {"IDLE", "ARM", "REC", "PROC", "DONE", "ERR"};
+        m.riState = lab[static_cast<int>(rs.state)];
+        char t[24];
+        const double sec = rs.seconds;
+        const int mn = static_cast<int>(sec / 60.0);
+        std::snprintf(t, sizeof t, "%02d:%04.1f", std::min(mn, 99), sec - 60.0 * mn);
+        m.riTime = t;
+        auto pct = [](float v) {
+            const double db = 20.0 * std::log10(std::max(static_cast<double>(v), 1e-5));
+            return static_cast<int>(std::lround(std::min(std::max((db + 60.0) / 60.0, 0.0), 1.0) * 100.0));
+        };
+        m.riL = pct(rs.peakL);
+        m.riR = pct(rs.peakR);
+        m.riThr = static_cast<int>(std::lround(std::min(std::max((ps.recThreshDb + 60.0) / 60.0, 0.0), 1.0) * 100.0));
+        m.riDev = ps.recDevIdx + 1;
+        m.riWave.clear();
+        std::vector<float> pk;
+        if (rec.peaks(lcdc::kRiCols, pk)) {
+            float mx = 0.1f;
+            for (float x : pk) mx = std::max(mx, x);
+            for (float x : pk) m.riWave.push_back(static_cast<std::uint8_t>(std::lround(std::min(x / mx, 1.0f) * 255.0f)));
+        }
+        m.titleLeft = "REC IN";
+        m.titleRight = (rs.state == RecState::Recording || rs.state == RecState::Done) ? m.riState + " " + m.riTime : m.riState;
+        if (rs.state == RecState::Error && m.message.empty()) m.message = rs.error;
+    }
+
     std::vector<Field> buildFields(Mode m) {
         std::vector<Field> f;
         if (m == Mode::Main) mainFields(f);
         else if (m == Mode::Program) programFields(f);
         else if (m == Mode::Machine) machineFields(f);
         else if (m == Mode::SampleEdit) sampleFields(f);
+        else if (m == Mode::RecIn) recFields(f);
         return f;
     }
 
@@ -2477,6 +2886,12 @@ struct Groovebox::Impl {
         if (focusIndex(index, f) && f[static_cast<size_t>(index)].setDefault) f[static_cast<size_t>(index)].setDefault();
     }
     void enterFocus() {
+        if (ctl.mode == Mode::RecIn && rec.state() == RecState::Done) {  // el campo `undo` conserva su enter
+            const auto rf = buildFields(Mode::RecIn);
+            const int fi = ctl.focus[static_cast<size_t>(Mode::RecIn)];
+            if (fi < 0 || fi >= static_cast<int>(rf.size()) || rf[static_cast<size_t>(fi)].id != "undo")
+                if (recDoneJogLocked()) return;
+        }
         std::vector<Field> f;
         const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
         if (focusIndex(i, f) && f[static_cast<size_t>(i)].enter) f[static_cast<size_t>(i)].enter();
@@ -2867,10 +3282,17 @@ struct Groovebox::Impl {
                 engine.playFromStart();
                 break;
             case Button::STOP:
-                doStop();
+                if (ctl.mode == Mode::RecIn && !ctl.modeHeld &&
+                    (rec.state() == RecState::Armed || rec.state() == RecState::Recording)) {
+                    recCancelLocked();  // STOP en REC IN = cancelar la toma sin guardar
+                    say("REC CANCELLED");
+                } else {
+                    doStop();
+                }
                 break;
             case Button::RECORD:
-                doRecord();
+                if (ctl.mode == Mode::RecIn && !ctl.modeHeld) recPressLocked();  // REC IN: samplear
+                else doRecord();
                 break;
             case Button::OVERDUB:
                 if (!running) {
@@ -3129,6 +3551,8 @@ struct Groovebox::Impl {
         ps.scaleLen = scaleLength(ctl.scale);
         ps.tuneHeld = ctl.tuneHeld;
         ps.copyHeld = ctl.copyHeld;
+        ps.recThreshDb = ctl.rp.threshDb;
+        ps.recDevIdx = std::min(std::max(ctl.rp.devIdx, 0), static_cast<int>(recDevListLocked().size()) - 1);
         ps.muted = ctl.muted;
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
         ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
@@ -3261,11 +3685,14 @@ struct Groovebox::Impl {
             setLed(Button::SHIFT, shift.load() ? 2 : 0);
             setLed(Button::FULL_LEVEL, fullLevel.load() ? 2 : 0);
             setLed(Button::PLAY, est.transport == Transport::Stopped ? 0 : 2);
-            int rec = 0;
-            if (est.transport == Transport::Recording) rec = 2;
-            else if (est.transport == Transport::CountIn) rec = (now / kMs / 125) % 2 == 0 ? 2 : 0;
-            else if (est.recordArmed) rec = 1;
-            setLed(Button::RECORD, rec);
+            int recLed = 0;
+            if (est.transport == Transport::Recording) recLed = 2;
+            else if (est.transport == Transport::CountIn) recLed = (now / kMs / 125) % 2 == 0 ? 2 : 0;
+            else if (est.recordArmed) recLed = 1;
+            const RecState rs = rec.state();  // la toma de audio manda sobre el LED
+            if (rs == RecState::Armed) recLed = (now / kMs / 250) % 2 == 0 ? 2 : 0;
+            else if (rs == RecState::Recording) recLed = 2;
+            setLed(Button::RECORD, recLed);
             setLed(Button::OVERDUB, est.transport == Transport::Recording ? 2 : (seqRunning ? 1 : 0));
             setLed(Button::ERASE, est.eraseHeld ? 2 : 0);
             setLed(Button::UNDO, est.undoAvailable ? 1 : 0);
@@ -3406,6 +3833,8 @@ struct Groovebox::Impl {
             m.titleLeft = "SAMPLE " + m.slotLabel;
             m.titleRight = m.padName;
             seFillLcd(m, ps);
+        } else if (m.mode == Mode::RecIn && !m.modeMenu) {
+            recFillLcd(m, ps);
         } else if (m.mode == Mode::Program) {
             m.titleLeft = "PAD " + m.slotLabel;
             m.titleRight = m.padName;
@@ -3556,6 +3985,7 @@ struct Groovebox::Impl {
                 s.machine.outq = m.outQ;
             }
             fillSampleEditLocked(s.sampleEdit);
+            fillRecInLocked(s.recIn);
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
@@ -4565,6 +4995,11 @@ struct Groovebox::Impl {
     // ---- Datos ----
     GrooveboxOptions opt;
     Engine engine;
+    SampleRecorder rec{engine};           // REC IN (despues del Engine: usa su tap)
+    std::vector<InputDevice> recDevices;  // ctlMu: lista dada por el anfitrion
+    RecUndo recUndo;                      // ctlMu
+    bool recStartedTransport = false;     // ctlMu: la cuenta previa de una toma SYNC arranco el transporte
+    bool recSeqArmBefore = false;
 
     // Compartido entre hilos MIDI / UI / audio / anfitrión
     std::atomic<int> bank{0};
@@ -5040,6 +5475,50 @@ void Groovebox::sampleAudition(int index) {
     p_->seAuditionLocked(index);
 }
 
+
+void Groovebox::setAudioInput(std::shared_ptr<audio::AudioInput> input) { p_->rec.setAudioInput(std::move(input)); }
+void Groovebox::setInputDevices(std::vector<InputDevice> devices) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    const int oldId = p_->recDevIdLocked();
+    p_->recDevices = std::move(devices);
+    const auto l = p_->recDevListLocked();
+    int idx = 0;
+    for (size_t i = 0; i < l.size(); ++i)
+        if (l[i].id == oldId) idx = static_cast<int>(i);
+    p_->ctl.rp.devIdx = idx;
+    p_->recSyncLocked();
+}
+void Groovebox::setRecPermission(bool granted) {
+    p_->rec.setPermission(granted);
+    if (granted && p_->rec.state() == RecState::Error) p_->rec.clearResult();
+}
+void Groovebox::recArm() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->recPressLocked();
+}
+void Groovebox::recStop() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    const RecState s = p_->rec.state();
+    if (s == RecState::Recording) {
+        p_->rec.stopAndSave();
+        p_->say("REC STOP");
+    } else if (s == RecState::Armed) {
+        p_->recCancelLocked();
+        p_->say("REC CANCELLED");
+    }
+}
+void Groovebox::recCancel() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    const RecState s = p_->rec.state();
+    if (s == RecState::Armed || s == RecState::Recording) {
+        p_->recCancelLocked();
+        p_->say("REC CANCELLED");
+    }
+}
+void Groovebox::recFail(const std::string& message) { p_->rec.fail(message); }
+bool Groovebox::recInputActive() const { return p_->rec.inputTakeActive(); }
+bool Groovebox::recPeaks(int buckets, std::vector<float>& out) const { return p_->rec.peaks(buckets, out); }
+bool Groovebox::recWaitIdle(int timeoutMs) { return p_->rec.waitIdle(timeoutMs); }
 
 GrooveboxStatus Groovebox::status() const { return p_->status(); }
 Engine& Groovebox::engine() { return p_->engine; }

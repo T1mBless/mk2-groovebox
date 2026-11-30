@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "mk2/app/media_library.hpp"
+#include "mk2/audio_input.hpp"
 #include "mk2/engine/engine.hpp"
 #include "mk2/transport.hpp"
 
@@ -169,6 +170,40 @@ struct SampleEditStatus {
     bool cropUndo = false, applyUndo = false;
 };
 
+// Entrada de audio elegible (la lista la da el anfitrion). id 0 = la de por defecto; es el valor de
+// InputConfig::deviceId. type: "builtin", "usb", "wired", "bluetooth"... (informativo).
+struct InputDevice {
+    int id = 0;
+    std::string name;
+    std::string type;
+};
+
+// Pagina REC IN (samplear; ver "REC IN" en core/README.md).
+struct RecInStatus {
+    std::string state = "idle";  // idle | armed | recording | processing | done | error
+    std::string src = "input";   // input | resample
+    std::vector<InputDevice> devices;
+    int dev = 0;                 // ID del dispositivo elegido (devices[].id)
+    int gain = 0;                // dB, -24..24
+    std::string ch = "st";       // mono | st
+    std::string mode = "now";    // now | thresh | sync
+    int thresh = -24;            // dBFS, -60..0
+    std::string len = "free";    // free | 0.5 | 1 | 2 | 4 | 8 | 16 (compases)
+    bool cin = false;
+    bool mon = false;
+    int monvol = -12;            // dB
+    int dest = 0;                // slot absoluto efectivo del destino
+    bool trim = true, norm = true;
+    float peakL = 0.0f, peakR = 0.0f;  // pico de entrada 0..1 (con la ganancia)
+    double seconds = 0.0;        // duracion grabada
+    double maxSeconds = 300.0;   // duracion reservada (la de `len` o 5 min)
+    bool permission = true;
+    std::string error;
+    std::string note;
+    int lastSlot = -1;           // destino de la ultima toma guardada
+    bool undoAvailable = false;
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -226,6 +261,7 @@ struct GrooveboxStatus {
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
     MachineStatus machine;
     SampleEditStatus sampleEdit;
+    RecInStatus recIn;
     BrowseStatus browse;
     ProjectStatus project;
 };
@@ -404,6 +440,24 @@ public:
     // detachController() y al destruir. restoreAutosave() carga _autosave si existe ("SESION RESTAURADA").
     void flushAutosave();
     bool restoreAutosave();
+
+    // --- REC IN (pagina "recin"; el MK2 y la tablet comparten el mismo estado) ---
+    // El anfitrion presta la entrada de audio (debe sobrevivir al Groovebox) y la lista de dispositivos; la entrada solo
+    // se abre mientras la pagina REC IN esta abierta con fuente INPUT o hay una toma en curso, y se cierra despues.
+    // Los campos (src, dev, gain, ch, mode, thresh, len, cin, mon, monvol, dest, trim, norm, rec, undo) se editan con
+    // adjustField/pressEnter. Seguras desde cualquier hilo salvo el de audio y el callback de captura.
+    void setAudioInput(std::shared_ptr<audio::AudioInput> input);
+    void setInputDevices(std::vector<InputDevice> devices);  // id 0 = por defecto; vacia = solo "por defecto"
+    void setRecPermission(bool granted);                    // sin permiso, armar INPUT da "SIN PERMISO DE MICROFONO"
+    void recArm();     // como REC en la pagina: arma/empieza (idle), cancela (armed) o para y guarda (recording)
+    void recStop();    // para y guarda la toma en curso (armada = cancela)
+    void recCancel();  // cancela sin guardar
+    void recFail(const std::string& message);  // el anfitrion no pudo dar soporte a la toma: la cancela con este error
+    bool recInputActive() const;               // hay una toma con fuente INPUT armada o grabando (el servicio sube el tipo microphone)
+    // Onda 0..1 de lo grabado hasta ahora (o de la ultima toma terminada) en `buckets`; false si no hay toma.
+    bool recPeaks(int buckets, std::vector<float>& out) const;
+    // Pruebas: espera a que el grabador haya vaciado los anillos de captura y atendido los comandos pendientes.
+    bool recWaitIdle(int timeoutMs = 5000);
 
     GrooveboxStatus status() const;  // copia; solo locks cortos
     Engine& engine();

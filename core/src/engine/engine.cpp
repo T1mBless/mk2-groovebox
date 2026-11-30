@@ -38,6 +38,7 @@ Engine::Engine()
       blockCmds_(new BlockCmd[kCmdCap]) {
     undo_.buf.reset(new Sequence[kUndoLevels]);
     redo_.buf.reset(new Sequence[kUndoLevels]);
+    tap_.reserve(1 << 17);
     for (auto& t : triggerCount_) t.store(0, std::memory_order_relaxed);
     recomputeTps();
 }
@@ -51,6 +52,10 @@ void Engine::recomputeTps() {
 void Engine::prepare(int sampleRate, int maxBlockFrames) {
     std::lock_guard<std::mutex> lk(ctlMutex_);
     rate_ = sampleRate > 0 ? sampleRate : 48000;
+    sRate_.store(rate_, std::memory_order_relaxed);
+    tapOn_.store(false, std::memory_order_relaxed);
+    tap_.reset();
+    barNext_ = 0.0;
     sampler_.prepare(rate_, maxBlockFrames);
     Cmd c;
     while (cmdQ_.try_pop(c)) {
@@ -634,6 +639,12 @@ void Engine::beginRunning(Transport t) {
     resyncCursor();
     const double x = tickPos_ - kEpsDue * tps_;
     clickNext_ = x <= 0.0 ? 0.0 : std::ceil(x / kPpq) * kPpq;
+    resyncBar();
+}
+
+void Engine::resyncBar() {
+    const double x = tickPos_ - kEpsDue * tps_;
+    barNext_ = x <= 0.0 ? 0.0 : std::ceil(x / kTicksPerBar) * kTicksPerBar;
 }
 
 void Engine::resyncClick() {
@@ -864,6 +875,7 @@ void Engine::exec(const BlockCmd& bc) {
                 clearRec();
                 repArmed_ = false;
                 resyncClick();
+                resyncBar();
             }
             resyncCursor();
             break;
@@ -947,8 +959,16 @@ bool Engine::fireDue() {
             repNext_ += gridTicks(repGrid_);
             any = true;
         }
+        // 4b) inicio de compas (referencia del grabador de samples)
+        if (barNext_ < L && barNext_ <= tickPos_ + eps) {
+            barTapPos_.store(tapBase_ + static_cast<uint64_t>(curPos_), std::memory_order_release);
+            barCount_.fetch_add(1, std::memory_order_release);
+            barNext_ += static_cast<double>(kTicksPerBar);
+            any = true;
+        }
         // 5) fin del loop
         if (L <= tickPos_ + eps) {
+            if (barNext_ >= L) barNext_ -= L;
             tickPos_ -= L;
             nextIdx_ = 0;
             ++pass_;
@@ -990,6 +1010,7 @@ int Engine::nextSourceOffset() const {
         for (int i = 0; i < nPending_; ++i) cand(pending_[i].remain);
         if (clickActive() && clickNext_ < L) cand(clickNext_ - tickPos_);
         if (repArmed_ && repNext_ < L) cand(repNext_ - tickPos_);
+        if (barNext_ < L) cand(barNext_ - tickPos_);
     } else if (state_ == Transport::CountIn) {
         const double bar = static_cast<double>(kTicksPerBar);
         if (ciClickNext_ < bar) cand(ciClickNext_ - ciPos_);
@@ -1013,6 +1034,7 @@ void Engine::advance(int n) {
 void Engine::process(float* out, int frames, int64_t hostTimeNs) {
     if (!out || frames <= 0) return;
     sampler_.beginBlock();
+    tapBase_ = tap_.written();
     drainPreview();
 
     // Petición de exportación (ver copySequence) y de importación (loadSequence).
@@ -1074,6 +1096,7 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
         if (curPos_ >= frames) break;
     }
     samplesDone_ += frames;
+    if (tapOn_.load(std::memory_order_relaxed)) tap_.write(out, 2, static_cast<size_t>(frames));
     publishStatus();
 }
 

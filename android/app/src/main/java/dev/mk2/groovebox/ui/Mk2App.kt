@@ -47,6 +47,7 @@ import dev.mk2.groovebox.ui.screens.BrowseScreen
 import dev.mk2.groovebox.ui.screens.PadsScreen
 import dev.mk2.groovebox.ui.screens.PadMuteScreen
 import dev.mk2.groovebox.ui.screens.PageScreen
+import dev.mk2.groovebox.ui.screens.RecInScreen
 import dev.mk2.groovebox.ui.screens.SampleEditScreen
 import dev.mk2.groovebox.ui.screens.previewUi
 import dev.mk2.groovebox.ui.state.Mk2Ui
@@ -107,6 +108,7 @@ fun Mk2App(ui: Mk2Ui) {
                         "padmute" -> PadMuteScreen(ui, full)
                         "browse" -> BrowseScreen(ui, full)
                         "sample" -> SampleEditScreen(ui, full)
+                        "recin" -> RecInScreen(ui, full)
                         else -> PageScreen(ui, page ?: PageState(modeId, modeLabel(modeId)), full)
                     }
                 }

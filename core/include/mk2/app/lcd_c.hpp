@@ -18,6 +18,7 @@ namespace mk2::app::lcdc {
 
 constexpr int kWaveBuckets = 52;  // x 3 px = 156
 constexpr int kSeCols = 156;      // columnas de la onda de la pagina SAMPLE (1 px cada una)
+constexpr int kRiCols = 156;      // columnas de la onda de REC IN
 constexpr int kMsgY = 71;
 
 struct Palette {
@@ -72,6 +73,11 @@ struct Model {
     std::vector<int> seMarkPx, seMarkNo;   // cortes visibles: columna y numero de slice (1-based)
     int seSelA = -1, seSelB = -1;          // columnas [A, B) del slice seleccionado (inverso)
     std::string seCursorTxt;               // posicion del cursor en segundos ("1.250")
+    // Pagina REC IN
+    std::string riState, riTime;           // "REC", "00:03.4"
+    int riL = 0, riR = 0, riThr = 0;       // medidores y linea del umbral, 0..100 (-60..0 dBFS)
+    int riDev = 1;                         // dispositivo (1-based)
+    std::vector<std::uint8_t> riWave;      // 0..255 por columna (onda de lo grabado)
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -89,7 +95,9 @@ struct Model {
                bSel == o.bSel && bFooter == o.bFooter && seValid == o.seValid && seWave == o.seWave &&
                seStartPx == o.seStartPx && seEndPx == o.seEndPx && seCursorPx == o.seCursorPx &&
                seStartLeft == o.seStartLeft && seEndRight == o.seEndRight && seMarkPx == o.seMarkPx &&
-               seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt;
+               seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt &&
+               riState == o.riState && riTime == o.riTime && riL == o.riL && riR == o.riR && riThr == o.riThr &&
+               riDev == o.riDev && riWave == o.riWave;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -443,6 +451,65 @@ inline void drawSample(Ctx& c, const Model& m) {
     }
 }
 
+// Pagina REC IN: medidores L/R con la linea del umbral, la onda de la toma y tres filas de campos.
+inline void drawRecIn(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    // Medidores (-60..0 dBFS) con la linea del umbral
+    constexpr int mx = 12, mw = 144;
+    const int pcts[2] = {m.riL, m.riR};
+    for (int ch = 0; ch < 2; ++ch) {
+        const int y = 13 + ch * 7;
+        c.fb.drawText(2, y - 1, ch == 0 ? "L" : "R", c.ink, 1);
+        c.fb.drawRect(mx, y, mw + 2, 6, c.ink);
+        const int w = std::min(std::max(pcts[ch], 0), 100) * mw / 100;
+        if (w > 0) c.fb.fillRect(mx + 1, y + 1, w, 4, c.ink);
+    }
+    const int tx = mx + 1 + std::min(std::max(m.riThr, 0), 100) * mw / 100;
+    c.fb.vline(tx, 11, 17, c.ink);
+    // Onda
+    constexpr int wTop = 29, wH = 16, wMid = 37;
+    c.fb.hline(2, wMid, kRiCols, c.ink);
+    for (size_t i = 0; i < m.riWave.size() && i < static_cast<size_t>(kRiCols); ++i) {
+        const int h = std::max(1, (static_cast<int>(m.riWave[i]) * (wH - 1) + 127) / 255);
+        c.fb.fillRect(2 + static_cast<int>(i), wMid - h / 2, 1, h, c.ink);
+    }
+    (void)wTop;
+    // Fila 1: src, dispositivo, ganancia, canales, modo
+    {
+        int x = 2;
+        x += seg(c, x, 47, val(m, "src") == "INPUT" ? "IN" : "RS", focused(m, "src"));
+        x += seg(c, x, 47, "D" + std::to_string(m.riDev), focused(m, "dev"));
+        x += seg(c, x, 47, val(m, "gain"), focused(m, "gain"));
+        x += seg(c, x, 47, val(m, "ch") == "MONO" ? "MO" : "ST", focused(m, "ch"));
+        const std::string md = val(m, "mode");
+        seg(c, x, 47, md == "THRESH" ? "THR" : (md == "SYNC" ? "SYN" : "NOW"), focused(m, "mode"));
+    }
+    // Fila 2: umbral, duracion, cuenta previa, monitor
+    {
+        int x = 2;
+        std::string th = val(m, "thresh");
+        if (th.size() > 2 && th.compare(th.size() - 2, 2, "dB") == 0) th.resize(th.size() - 2);
+        x += seg(c, x, 56, "T" + th, focused(m, "thresh"));
+        std::string ln = val(m, "len");
+        if (ln == "FREE") ln = "FREE";
+        else if (ln == "1/2 BAR") ln = "1/2B";
+        else if (!ln.empty()) ln = ln.substr(0, ln.find(' ')) + "B";
+        x += seg(c, x, 56, ln, focused(m, "len"));
+        x += seg(c, x, 56, val(m, "cin") == "ON" ? "CI+" : "CI-", focused(m, "cin"));
+        x += seg(c, x, 56, val(m, "mon") == "ON" ? "MON+" : "MON-", focused(m, "mon"));
+        seg(c, x, 56, "V" + val(m, "monvol"), focused(m, "monvol"));
+    }
+    // Fila 3: destino, trim, norm, rec, undo
+    {
+        int x = 2;
+        x += seg(c, x, 65, ">" + val(m, "dest"), focused(m, "dest"));
+        x += seg(c, x, 65, val(m, "trim") == "ON" ? "TR+" : "TR-", focused(m, "trim"));
+        x += seg(c, x, 65, val(m, "norm") == "ON" ? "NM+" : "NM-", focused(m, "norm"));
+        x += seg(c, x, 65, "REC", focused(m, "rec"));
+        seg(c, x, 65, "UNDO", focused(m, "undo"));
+    }
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -462,6 +529,7 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (m.mode == Mode::PadMute) detail::drawPadMute(c, m);
     else if (m.mode == Mode::Browse) detail::drawBrowse(c, m);
     else if (m.mode == Mode::SampleEdit && !m.fields.empty()) detail::drawSample(c, m);
+    else if (m.mode == Mode::RecIn && !m.fields.empty()) detail::drawRecIn(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

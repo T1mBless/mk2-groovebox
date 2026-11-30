@@ -10,10 +10,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Log
+import dev.mk2.groovebox.audio.AudioInputManager
 import dev.mk2.groovebox.library.LibraryManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /** Estado compartido (mismo proceso) entre el servicio y la UI. */
 object AppState {
@@ -33,6 +36,12 @@ class GrooveboxService : Service() {
     private val tag = "MK2"
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "mk2-service") }
     private var midi: MidiController? = null
+
+    // REC IN: mientras hay una toma INPUT armada o grabando, el servicio lleva ademas el tipo "microphone" (Android 14 lo
+    // exige para usar el micro). Se consulta cada 200 ms a NativeBridge.recInputActive() y se actualiza startForeground.
+    private val micPoller = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "mk2-mic-fg").also { it.isDaemon = true } }
+    private var micPollFuture: ScheduledFuture<*>? = null
+    private var micForeground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,6 +69,8 @@ class GrooveboxService : Service() {
 
     override fun onDestroy() {
         // Idempotente: si "Detener" ya paró el motor, no hace nada.
+        micPollFuture?.cancel(false)
+        micPoller.shutdownNow()
         worker.execute { stopEngine() }
         worker.shutdown()
         super.onDestroy()
@@ -79,9 +90,47 @@ class GrooveboxService : Service() {
             AppState.controller = it
             it.start()
         }
+        AudioInputManager.init(applicationContext)
+        micPollFuture?.cancel(false)
+        micPollFuture = micPoller.scheduleWithFixedDelay({ updateMicForeground() }, 200, 200, TimeUnit.MILLISECONDS)
+    }
+
+    // Hilo micPoller. true -> tipo mediaPlayback|microphone; false -> solo mediaPlayback.
+    private fun updateMicForeground() {
+        try {
+            val want = NativeBridge.recInputActive()
+            if (want == micForeground) return
+            if (want) {
+                if (!AudioInputManager.hasPermission()) {
+                    NativeBridge.recFail("SIN PERMISO DE MICROFONO")
+                    return
+                }
+                try {
+                    startForeground(
+                        NOTIF_ID, buildNotification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                    )
+                    micForeground = true
+                    Log.i(tag, "Servicio: primer plano con tipo microphone")
+                } catch (e: Exception) {
+                    // Android 14+: no se puede subir el tipo microphone desde segundo plano.
+                    Log.w(tag, "Servicio: no se pudo usar el microfono en primer plano: $e")
+                    NativeBridge.recFail("MICROFONO: ABRE LA APP PARA GRABAR")
+                }
+            } else {
+                startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                micForeground = false
+                Log.i(tag, "Servicio: primer plano sin microphone")
+            }
+        } catch (e: Throwable) {
+            Log.w(tag, "updateMicForeground: $e")
+        }
     }
 
     private fun stopEngine() {
+        micPollFuture?.cancel(false)
+        micPollFuture = null
+        AudioInputManager.shutdown()
         AppState.controller = null
         // Autosave con el audio aun en marcha (shutdown tambien lo hace; sin cambios no cuesta nada).
         NativeBridge.flushAutosave()

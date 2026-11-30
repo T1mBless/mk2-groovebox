@@ -478,6 +478,27 @@ class Mk2Ui(
         return p
     }
 
+    // ---- REC IN -------------------------------------------------------------------------------
+
+    /** Medidores L/R (con caída suave) y tiempo de la toma: se leen solo en la fase de dibujo o en composables mínimos. */
+    val recLevelL = mutableFloatStateOf(0f)
+    val recLevelR = mutableFloatStateOf(0f)
+    val recSeconds = mutableFloatStateOf(0f)
+
+    /** Onda de la toma (picos 0..1) pedida con [loadRecPeaks]. */
+    var recWave by mutableStateOf(FloatArray(0))
+        internal set
+
+    /** Pide la onda de la toma en [buckets] bloques (hilo de fondo). Si falla o llega vacía, conserva la anterior. */
+    suspend fun loadRecPeaks(buckets: Int) {
+        val p = withContext(Dispatchers.Default) {
+            try { backend.recPeaks(buckets) } catch (e: Throwable) { EMPTY }
+        }
+        if (p.isNotEmpty()) recWave = p
+    }
+
+    fun clearRecWave() { if (recWave.isNotEmpty()) recWave = EMPTY }
+
     // ---- lectura periódica ------------------------------------------------------------------
 
     private class Snap(val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?)
@@ -512,6 +533,7 @@ class Mk2Ui(
         var prevPalette = -2
         var prevMode: String? = "?"
         var prevTransport = "stopped"
+        var prevRecState: String? = null
         val deadline = LongArray(16)
         while (true) {
             val t0 = SystemClock.uptimeMillis()
@@ -532,6 +554,11 @@ class Mk2Ui(
                 browse = snap.parsed.browse // mismo contenido: no invalida
                 project = snap.parsed.project
                 loopPos.floatValue = snap.parsed.loopPos
+                val rm = snap.parsed.recMeter
+                // Subida inmediata, caída suave (~0,86 por lectura).
+                recLevelL.floatValue = maxOf(rm.peakL, recLevelL.floatValue * REC_DECAY).let { if (it < 0.002f) 0f else it }
+                recLevelR.floatValue = maxOf(rm.peakR, recLevelR.floatValue * REC_DECAY).let { if (it < 0.002f) 0f else it }
+                recSeconds.floatValue = rm.seconds
                 if (bank != st.bank) bank = st.bank
                 snap.names?.let { n ->
                     if (n != names) {
@@ -560,6 +587,12 @@ class Mk2Ui(
                     waveVersion++
                 }
                 prevTransport = st.transport
+                val recState = st.recIn?.state
+                if (recState == "done" && prevRecState != "done") {
+                    waveCache.clear() // una toma nueva sustituyó el sample del pad destino
+                    waveVersion++
+                }
+                prevRecState = recState
 
                 val now = SystemClock.uptimeMillis()
                 val c = snap.counts
@@ -596,6 +629,7 @@ class Mk2Ui(
         const val POLL_MS = 33L
         const val FLASH_MS = 120L
         const val WAVE_BUCKETS = 128
+        const val REC_DECAY = 0.86f
         private const val RANGE_CACHE_MAX = 32
         private val EMPTY = FloatArray(0)
     }

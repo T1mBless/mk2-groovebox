@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "aaudio_device.hpp"
+#include "aaudio_input.hpp"
 #include "amidi_transport.hpp"
 #include "jni_library.hpp"
 #include "jni_text.hpp"
@@ -44,6 +45,9 @@ struct Globals {
     std::string midiName;
     std::string initError;
     std::string projectsDir;
+    // REC IN: lo que Kotlin envia (puede llegar antes del init) y se aplica al crear el motor.
+    std::vector<mk2::app::InputDevice> inputDevices;
+    bool permission = true;
 };
 
 Globals g;
@@ -175,6 +179,10 @@ bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
                         " Hz: " + audio->lastError());
     }
     gb->setOutputLatencyMs(audio->outputLatencyMs());
+    // REC IN: la entrada (AAudio) solo se abre al entrar en la pagina REC IN o al armar con fuente INPUT.
+    gb->setAudioInput(std::make_shared<mk2::audio::AAudioInput>());
+    gb->setInputDevices(g.inputDevices);
+    gb->setRecPermission(g.permission);
     gb->loadTestKit(0);
     // Biblioteca y proyectos DESPUES del kit de prueba; si hay autosave, sustituye al kit.
     gb->setMediaLibrary(makeJniMediaLibrary(projectsDir));
@@ -603,6 +611,77 @@ JNIEXPORT jintArray JNICALL Java_dev_mk2_groovebox_NativeBridge_triggerCounts(JN
     return arr;
 }
 
+// ---- REC IN (M4): seguras sin motor iniciado ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_recArm(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->recArm();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_recStop(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->recStop();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_recCancel(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->recCancel();
+}
+
+// Picos 0..1 de lo grabado hasta ahora repartidos en `buckets`; array vacio si no hay toma.
+JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_recPeaks(JNIEnv* env, jobject, jint buckets) {
+    std::vector<float> pk;
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb) g.gb->recPeaks(buckets, pk);
+    }
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(pk.size()));
+    if (!arr) return nullptr;
+    if (!pk.empty()) env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(pk.size()), pk.data());
+    return arr;
+}
+
+// Un elemento "id\u001Fname\u001Ftype" por entrada (id 0 = por defecto).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_setInputDevices(JNIEnv* env, jobject, jobjectArray devices) {
+    std::vector<mk2::app::InputDevice> list;
+    const jsize n = devices ? env->GetArrayLength(devices) : 0;
+    for (jsize i = 0; i < n; ++i) {
+        jstring js = static_cast<jstring>(env->GetObjectArrayElement(devices, i));
+        if (!js) continue;
+        const std::string item = toStd(env, js);
+        env->DeleteLocalRef(js);
+        const size_t a = item.find('\x1F');
+        const size_t b = a == std::string::npos ? a : item.find('\x1F', a + 1);
+        mk2::app::InputDevice d;
+        d.id = std::atoi(item.substr(0, a).c_str());
+        if (a != std::string::npos) d.name = item.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
+        if (b != std::string::npos) d.type = item.substr(b + 1);
+        list.push_back(std::move(d));
+    }
+    std::lock_guard<std::mutex> lk(g.mu);
+    g.inputDevices = list;
+    if (g.gb) g.gb->setInputDevices(std::move(list));
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_recPermission(JNIEnv*, jobject, jboolean granted) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    g.permission = granted == JNI_TRUE;
+    if (g.gb) g.gb->setRecPermission(g.permission);
+}
+
+// Extra (no esta en el contrato): Kotlin avisa de que no pudo poner el servicio en primer plano con el tipo
+// microphone; si hay una toma INPUT armada o grabando se cancela con ese mensaje.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_recFail(JNIEnv* env, jobject, jstring message) {
+    const std::string m = toStd(env, message);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->recFail(m);
+}
+
+// Extra: true si hay una toma INPUT armada o grabando (el servicio sube/baja el tipo microphone). Barata.
+JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_recInputActive(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    return g.gb && g.gb->recInputActive() ? JNI_TRUE : JNI_FALSE;
+}
+
 // ---- Browser, proyectos y autosave (M2): seguras sin motor iniciado. saveProject/loadProject/listProjects/
 //      flushAutosave esperan al trabajador del nucleo o leen disco: llamarlas desde un hilo de fondo. ----
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetRoot(JNIEnv*, jobject, jint index) {
@@ -819,6 +898,40 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             j += std::string(",\"cropUndo\":") + jsonBool(e.cropUndo);
             j += std::string(",\"applyUndo\":") + jsonBool(e.applyUndo) + "}";
         }
+    }
+
+    {
+        // REC IN (pagina "recin"; los campos editables van por page.fields)
+        const mk2::app::RecInStatus& r = s.recIn;
+        j += ",\"recIn\":{\"state\":" + jsonStr(r.state);
+        j += ",\"src\":" + jsonStr(r.src);
+        j += ",\"devices\":[";
+        for (size_t i = 0; i < r.devices.size(); ++i) {
+            const mk2::app::InputDevice& d = r.devices[i];
+            if (i) j += ",";
+            j += "{\"id\":" + std::to_string(d.id) + ",\"name\":" + jsonStr(d.name) + ",\"type\":" + jsonStr(d.type) + "}";
+        }
+        j += "],\"dev\":" + std::to_string(r.dev);
+        j += ",\"gain\":" + std::to_string(r.gain);
+        j += ",\"ch\":" + jsonStr(r.ch);
+        j += ",\"mode\":" + jsonStr(r.mode);
+        j += ",\"thresh\":" + std::to_string(r.thresh);
+        j += ",\"len\":" + jsonStr(r.len);
+        j += std::string(",\"cin\":") + jsonBool(r.cin);
+        j += std::string(",\"mon\":") + jsonBool(r.mon);
+        j += ",\"monvol\":" + std::to_string(r.monvol);
+        j += ",\"dest\":" + std::to_string(r.dest);
+        j += std::string(",\"trim\":") + jsonBool(r.trim);
+        j += std::string(",\"norm\":") + jsonBool(r.norm);
+        j += ",\"peakL\":" + jsonNum(r.peakL);
+        j += ",\"peakR\":" + jsonNum(r.peakR);
+        j += ",\"seconds\":" + jsonNum(r.seconds);
+        j += ",\"maxSeconds\":" + jsonNum(r.maxSeconds);
+        j += std::string(",\"permission\":") + jsonBool(r.permission);
+        j += ",\"error\":" + jsonStr(r.error);
+        j += ",\"note\":" + jsonStr(r.note);
+        j += ",\"lastSlot\":" + std::to_string(r.lastSlot);
+        j += std::string(",\"undoAvailable\":") + jsonBool(r.undoAvailable) + "}";
     }
 
     {

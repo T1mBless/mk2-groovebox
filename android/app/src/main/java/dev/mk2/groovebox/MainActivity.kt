@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.mk2.groovebox.audio.AudioInputManager
 import dev.mk2.groovebox.library.LibraryManager
 import dev.mk2.groovebox.ui.Mk2App
 import dev.mk2.groovebox.ui.state.Mk2Ui
@@ -34,10 +35,18 @@ class MainActivity : ComponentActivity() {
             LibraryManager.onFolderPicked(uri)
         }
 
+    // Permiso de micrófono (REC IN); lo lanza AudioInputManager.requestPermission().
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            AudioInputManager.onPermissionResult(granted)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LibraryManager.init(applicationContext)
         LibraryManager.setLauncher { pickFolder.launch(null) }
+        AudioInputManager.init(applicationContext)
+        AudioInputManager.setLauncher { micPermission.launch(Manifest.permission.RECORD_AUDIO) }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
@@ -72,6 +81,11 @@ class MainActivity : ComponentActivity() {
         c.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    override fun onStart() {
+        super.onStart()
+        AudioInputManager.publishPermission()  // se pudo cambiar en Ajustes mientras estaba en segundo plano
+    }
+
     override fun onStop() {
         super.onStop()
         // Pasa a segundo plano: autosave en un hilo de fondo por si el sistema mata el proceso.
@@ -80,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         LibraryManager.setLauncher(null)
+        AudioInputManager.setLauncher(null)
         super.onDestroy()
     }
 

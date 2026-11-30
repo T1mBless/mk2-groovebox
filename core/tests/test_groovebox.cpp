@@ -886,7 +886,7 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
     // Paginas provisionales: sin campos
-    for (const char* id : {"recin", "browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
+    for (const char* id : {"browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
         CHECK(r.gb.setModeById(id));
         pg = r.gb.page();
         CHECK(pg.fields.empty());

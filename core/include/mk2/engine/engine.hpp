@@ -34,6 +34,7 @@
 #include <mutex>
 #include <vector>
 
+#include "mk2/engine/audio_ring.hpp"
 #include "mk2/engine/sampler.hpp"
 #include "mk2/engine/sequence.hpp"
 #include "mk2/engine/spsc_queue.hpp"
@@ -201,6 +202,19 @@ public:
     uint32_t previewStartCount() const { return sPreviewStarts_.load(std::memory_order_relaxed); }
     static constexpr float kPreviewGain = 0.5011872f;  // -6 dB
 
+    // --- Tap del master y referencia de compas (grabador de samples: fuente RESAMPLE y modo SYNC) ---
+    // Con el tap activo, process() copia la salida final del bloque a una cola SPSC preasignada (131072 frames
+    // estereo, sin reservas ni locks; si se llena descarta y lo cuenta). El consumidor (un hilo de control) lee con
+    // masterTap().read(). barCount() sube cada vez que el cabezal cruza el inicio de un compas con el transporte en
+    // marcha (tambien al acabar la cuenta previa); barTapPos() es la posicion (masterTap().written()) del frame exacto en
+    // que empezo el ultimo compas.
+    void setMasterTap(bool on) { tapOn_.store(on, std::memory_order_relaxed); }
+    bool masterTapOn() const { return tapOn_.load(std::memory_order_relaxed); }
+    StereoRing& masterTap() { return tap_; }
+    uint32_t barCount() const { return barCount_.load(std::memory_order_acquire); }
+    uint64_t barTapPos() const { return barTapPos_.load(std::memory_order_acquire); }
+    int sampleRate() const { return sRate_.load(std::memory_order_relaxed); }
+
     void setHook(Hook hook, void* ctx) {
         hook_ = hook;
         hookCtx_ = ctx;
@@ -260,6 +274,7 @@ private:
         return clickMode_ == ClickMode::Always || (clickMode_ == ClickMode::RecOnly && state_ == Transport::Recording);
     }
     void resyncClick();
+    void resyncBar();
     void mixClick(float* out, int n);
     bool recordEvent(int slot, uint8_t vel, const HitMods& mods, uint32_t tick, uint32_t dur, int* idxOut);
     uint32_t quantizeTick(double rawTick) const;
@@ -416,6 +431,13 @@ private:
     std::shared_ptr<const Sample> prevStuck_[kPrevStuck];  // basura que no cupo en la cola (se reintenta)
     std::atomic<bool> sPreviewActive_{false};
     std::atomic<uint32_t> sPreviewStarts_{0};
+    StereoRing tap_;
+    std::atomic<bool> tapOn_{false};
+    std::atomic<uint32_t> barCount_{0};
+    std::atomic<uint64_t> barTapPos_{0};
+    std::atomic<int> sRate_{48000};
+    double barNext_ = 0.0;  // tick del siguiente inicio de compas (solo hilo de audio)
+    uint64_t tapBase_ = 0;  // tap_.written() al empezar el bloque
     uint32_t seqRev_ = 0;  // solo hilo de audio
     std::atomic<uint32_t> sSeqRev_{0};
 };

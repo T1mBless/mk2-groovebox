@@ -30,6 +30,7 @@
 #include "mk2/audio_device.hpp"
 #include "mk2/engine/sequence.hpp"
 #include "wasapi_device.hpp"
+#include "wasapi_input.hpp"
 #include "winmm_transport.hpp"
 
 using namespace mk2;
@@ -66,12 +67,15 @@ struct Options {
     std::vector<std::string> libraries;  // --library (repetible)
     std::string projects = "./projects";
     bool noRestore = false;
+    int input = 0;            // --input N: indice en la lista de entradas (REC IN)
+    bool listInputs = false;  // --list-inputs
 };
 
 void usage(FILE* f) {
     std::fprintf(f,
         "Uso: mk2play [--kit <carpeta>] [--bpm N] [--exclusive] [--buffer N] [--port <filtro>] [--list] [--verbose]\n"
         "             [--library <carpeta>]... [--projects <carpeta>] [--no-restore]\n"
+        "             [--input N] [--list-inputs]\n"
         "  --kit <carpeta>  banco A = hasta 16 .wav de la carpeta (orden alfabetico);\n"
         "                   el kit sintetizado pasa al banco B\n"
         "  --bpm N          tempo inicial (30..300, def. 90)\n"
@@ -83,6 +87,8 @@ void usage(FILE* f) {
         "  --library <c>    carpeta del BROWSE (se puede repetir; cada una es una raiz)\n"
         "  --projects <c>   carpeta de proyectos y autosave (def. ./projects)\n"
         "  --no-restore     no restaura la sesion anterior (autosave) al arrancar\n"
+        "  --input N        entrada de audio de REC IN (indice de --list-inputs, def. 0)\n"
+        "  --list-inputs    lista las entradas de audio (sin abrirlas) y sale\n"
         "  --help           esta ayuda\n");
     std::fputs(app::controlsHelp(), f);
     std::fputs("  Ctrl+C sale.\n", f);
@@ -95,6 +101,16 @@ bool parseArgs(int argc, char** argv, Options& o) {
             o.help = true;
         } else if (a == "--list") {
             o.list = true;
+        } else if (a == "--list-inputs") {
+            o.listInputs = true;
+        } else if (a == "--input" && i + 1 < argc) {
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > 255) {
+                std::fprintf(stderr, "Error: --input debe ser un indice de --list-inputs (0..255)\n");
+                return false;
+            }
+            o.input = static_cast<int>(v);
         } else if (a == "--exclusive") {
             o.exclusive = true;
         } else if (a == "--verbose") {
@@ -140,6 +156,22 @@ void printPorts(const WinMmTransport::PortList& p) {
     for (std::size_t i = 0; i < p.outputs.size(); ++i) std::printf("  [%zu] %s\n", i, p.outputs[i].c_str());
 }
 
+// Entradas de audio para REC IN: la predeterminada de Windows primero (indice 0) y despues el resto, en el orden de
+// WasapiInput::listDevices. id = el valor de InputConfig::deviceId. No abre ningun stream.
+std::vector<audio::InputDeviceInfo> inputList() {
+    std::vector<audio::InputDeviceInfo> v = audio::WasapiInput::listDevices();
+    std::stable_partition(v.begin(), v.end(), [](const audio::InputDeviceInfo& d) { return d.isDefault; });
+    return v;
+}
+
+void printInputs() {
+    const auto v = inputList();
+    std::printf("Entradas de audio (%zu):\n", v.size());
+    for (std::size_t i = 0; i < v.size(); ++i)
+        std::printf("  [%zu] %s%s  (%d Hz, %d ch)\n", i, v[i].name.c_str(), v[i].isDefault ? "  [predeterminada]" : "",
+                    v[i].sampleRate, v[i].channels);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -153,6 +185,10 @@ int main(int argc, char** argv) {
     }
     if (opt.help) {
         usage(stdout);
+        return 0;
+    }
+    if (opt.listInputs) {
+        printInputs();
         return 0;
     }
     if (opt.list) {
@@ -207,6 +243,30 @@ int main(int argc, char** argv) {
                 1000.0 * audioDev.bufferFrames() / rate);
     std::printf("Latencia   : %.2f ms (estimada, compensada al grabar)\n", audioDev.outputLatencyMs());
     if (!audioDev.lastError().empty()) std::printf("Aviso audio: %s\n", audioDev.lastError().c_str());
+
+    // ---- Entrada de audio (REC IN): solo se abre al entrar en la pagina REC IN o al armar una toma ----
+    {
+        const auto ins = inputList();
+        if (opt.input > 0 && opt.input >= static_cast<int>(ins.size())) {
+            std::fprintf(stderr, "Error: --input %d no existe (hay %zu entradas; ver --list-inputs)\n", opt.input,
+                         ins.size());
+            audioDev.stop();
+            return 1;
+        }
+        std::vector<app::InputDevice> devs;
+        for (const auto& d : ins) devs.push_back({d.id, d.name, d.isDefault ? "default" : "wasapi"});
+        gb.setAudioInput(std::make_shared<audio::WasapiInput>());
+        gb.setInputDevices(devs);
+        if (opt.input > 0) {  // elige la entrada con el campo `dev` de la pagina REC IN
+            gb.setMode(app::Mode::RecIn);
+            const auto pg = gb.page();
+            for (std::size_t i = 0; i < pg.fields.size(); ++i)
+                if (pg.fields[i].id == "dev") gb.adjustField(static_cast<int>(i), opt.input, false);
+            gb.setMode(app::Mode::Main);
+        }
+        std::printf("Entrada    : %s (REC IN)\n",
+                    ins.empty() ? "(ninguna)" : ins[static_cast<std::size_t>(opt.input)].name.c_str());
+    }
 
     // ---- Kit ----
     std::string kitDesc;

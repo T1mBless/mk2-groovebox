@@ -165,6 +165,26 @@ object NativeBridge {
     /** Vuelve a llamar a setMediaLibrary (raices nuevas o quitadas); reinicia el browser. */
     external fun libraryRefresh()
 
+    // --- REC IN (M4: samplear). El estado llega en statusJson().recIn y los campos editables en page.fields de
+    //     "recin" (adjustField). Seguras sin motor iniciado. ---
+    /** Como el boton REC del MK2 en REC IN: arma, empieza o para y guarda segun el estado. */
+    external fun recArm()
+    /** Para y guarda la toma en curso (no hace nada si no hay). */
+    external fun recStop()
+    /** Cancela (armado o grabando) sin guardar. */
+    external fun recCancel()
+    /** Onda 0..1 (picos por bloque) de lo grabado hasta ahora; vacio si no hay toma. */
+    external fun recPeaks(buckets: Int): FloatArray
+    /** Lista de entradas de audio (la llama Kotlin): elementos "id\u001Fname\u001Ftype". El id 0 = por defecto. */
+    external fun setInputDevices(devices: Array<String>)
+    /** Estado del permiso RECORD_AUDIO (lo llama Kotlin). Sin permiso, armar INPUT da "SIN PERMISO DE MICROFONO". */
+    external fun recPermission(granted: Boolean)
+
+    /** Extra: el servicio no pudo ponerse en primer plano con el tipo microphone; cancela la toma INPUT con este error. */
+    external fun recFail(message: String)
+    /** Extra: hay una toma con fuente INPUT armada o grabando (el servicio sube/baja el tipo microphone). Barata. */
+    external fun recInputActive(): Boolean
+
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String
 }

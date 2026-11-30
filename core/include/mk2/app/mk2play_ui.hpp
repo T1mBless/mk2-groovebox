@@ -87,7 +87,13 @@ inline Slot rightAligned(const std::string& text, int y, int scale) {
 // multibyte queda como un único '?').
 inline std::string sanitizeAscii(const std::string& in) {
     std::string out;
-    for (unsigned char c : in) {
+    for (size_t i = 0; i < in.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c == 0xC2 && i + 1 < in.size() && static_cast<unsigned char>(in[i + 1]) == 0xB7) {  // punto medio -> '-'
+            out += '-';
+            ++i;
+            continue;
+        }
         if (c >= 0x80 && c < 0xC0) continue;
         out += (c >= 32 && c <= 126) ? static_cast<char>(c) : '?';
     }

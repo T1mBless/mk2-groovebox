@@ -74,6 +74,13 @@ interface Mk2Backend {
     fun sampleAudition(index: Int)
     /** Picos 0..1 de [fromFrame, toFrame) en [buckets] bloques. */
     fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
+
+    // REC IN (samplear). recArm arma, empieza o para según el estado.
+    fun recArm()
+    fun recStop()
+    fun recCancel()
+    /** Picos 0..1 de lo grabado hasta ahora (o de la toma terminada) en [buckets] bloques. */
+    fun recPeaks(buckets: Int): FloatArray
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -140,6 +147,10 @@ object NativeBackend : Mk2Backend {
     override fun sampleAudition(index: Int) { NativeBridge.sampleAudition(index) }
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
         NativeBridge.slotPeaksRange(slot, fromFrame, toFrame, buckets)
+    override fun recArm() { NativeBridge.recArm() }
+    override fun recStop() { NativeBridge.recStop() }
+    override fun recCancel() { NativeBridge.recCancel() }
+    override fun recPeaks(buckets: Int): FloatArray = NativeBridge.recPeaks(buckets)
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -206,6 +217,10 @@ object FakeBackend : Mk2Backend {
     override fun sampleAudition(index: Int) {}
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
         FakeData.rangePeaks(fromFrame, toFrame, buckets, FakeData.SAMPLE_FRAMES)
+    override fun recArm() {}
+    override fun recStop() {}
+    override fun recCancel() {}
+    override fun recPeaks(buckets: Int): FloatArray = FakeData.recWave(buckets)
 }
 
 object FakeData {
@@ -331,6 +346,54 @@ object FakeData {
          "sampleEdit":{"slot":3,"name":"","frames":0,"rate":44100,"channels":1,"start":0,"end":0,"slices":[],"sel":-1},
          "selectedSlot":3,"stripMode":"focus","levels16":false,"lcdPalette":0}
     """.trimIndent()
+
+    /**
+     * statusJson en REC IN. [state]: idle|armed|recording|processing|done|error. [permission] false = sin permiso de micro;
+     * [src] "input" o "resample". Incluye la página con los campos del modo "recin".
+     */
+    fun recInStatusJson(
+        state: String = "idle",
+        permission: Boolean = true,
+        src: String = "input",
+        mon: Boolean = false,
+        mode: String = "now",
+        error: String = "",
+        dev: Int = 1,
+    ): String {
+        val rec = state == "recording"
+        return """
+        {"initialized":true,"transport":"stopped","bpm":92.0,"bank":1,
+         "page":{"mode":"recin","title":"REC IN","focus":0,"modeMenu":false,"fields":[
+           {"id":"src","label":"Src","value":"${if (src == "resample") "RESAMPLE" else "INPUT"}","editable":true},
+           {"id":"dev","label":"Dev","value":"USB IN 1-2","editable":true},
+           {"id":"gain","label":"Gain","value":"+06dB","editable":true},
+           {"id":"ch","label":"Ch","value":"ST","editable":true},
+           {"id":"mode","label":"Mode","value":"${mode.uppercase()}","editable":true},
+           {"id":"thresh","label":"Thresh","value":"-24dB","editable":true},
+           {"id":"len","label":"Len","value":"2 BARS","editable":true},
+           {"id":"cin","label":"CountIn","value":"OFF","editable":true},
+           {"id":"mon","label":"Monitor","value":"${if (mon) "ON" else "OFF"}","editable":true},
+           {"id":"monvol","label":"MonVol","value":"-12dB","editable":true},
+           {"id":"dest","label":"Dest","value":"B04","editable":true},
+           {"id":"trim","label":"Trim","value":"ON","editable":true},
+           {"id":"norm","label":"Norm","value":"ON","editable":true},
+           {"id":"rec","label":"Rec","value":"${if (rec) "STOP" else "ARM"}","editable":true},
+           {"id":"undo","label":"Undo","value":"--","editable":true}]},
+         "selectedSlot":19,"padMutes":[false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+         "stripMode":"focus","levels16":false,"lcdPalette":0,
+         "recIn":{"state":"$state","src":"$src",
+           "devices":[{"id":1,"name":"Micrófono interno","type":"mic"},{"id":7,"name":"USB IN 1-2","type":"usb"}],
+           "dev":$dev,"gain":6.0,"ch":"st","mode":"$mode","thresh":-24.0,"len":"2","cin":false,"mon":$mon,"monvol":-12.0,
+           "dest":19,"trim":true,"norm":true,"peakL":${if (rec) 0.68 else 0.0},"peakR":${if (rec) 0.55 else 0.0},
+           "seconds":${if (rec) 3.41 else 0.0},"maxSeconds":5.22,"permission":$permission,"error":"$error","lastSlot":19,"note":"","undoAvailable":${state == "done"}}}
+        """.trimIndent()
+    }
+
+    /** Onda falsa de una toma en curso o terminada. */
+    fun recWave(n: Int): FloatArray = FloatArray(n) { i ->
+        val x = i / n.coerceAtLeast(1).toFloat()
+        (0.25f + 0.75f * kotlin.math.abs(kotlin.math.sin(x * 23f) * kotlin.math.sin(x * 5.3f))).coerceIn(0f, 1f) * minOf(1f, x * 12f)
+    }
 
     /** Picos falsos de un tramo [from, to) de un sample de [total] frames: golpes que decaen cada 1/8. */
     fun rangePeaks(from: Int, to: Int, buckets: Int, total: Int): FloatArray = FloatArray(buckets) { i ->

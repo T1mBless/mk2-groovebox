@@ -156,6 +156,7 @@ Los LEDs de botón usan 0 apagado, 1 tenue, 2 encendido.
 | 16 LEVELS | Alterna: los 16 pads tocan el último pad seleccionado variando según el **tipo** (pad k = 0..15; todo se graba con sus modificadores): **VEL** velocity (k+1)·8−1 (7 … 127); **TUNE** el pad k toca el grado k de la **escala** (campos `scale`, `root`, `oct` de MAIN): `tune = root + 12·oct + 12·(k / n) + intervalo[k % n]` (n = notas de la escala; recortado a ±48 st); con CHROM, C y oct 0 queda +k st (pad 1 = tono original; el sample se considera afinado en C de la octava 0, así que el Tune del pad sigue sirviendo para afinarlo); velocity del golpe, o 100; **FILTER** corte 80·2^(k/2) Hz (80 Hz … 14,5 kHz; si el pad tiene el filtro en OFF suena como LP); **DECAY** `length` = (k+1)/16 de la duración del sample (+ release de 10 ms). SHIFT + 16 LEVELS recorre el tipo (`16L: TUNE`); también se cambia con el campo `l16` de MAIN. Escalas (`scale`, el jog da la vuelta): CHROM, MAJ, MIN, HARM (menor armónica), MELM (menor melódica), DORI, PHRY, LYDI, MIXO, LOCR, PMAJ, PMIN (pentatónicas), BLUE, HIRA (hirajoshi), WHOL (tonos enteros); `root` C..B (circular, `ROOT: D`), `oct` −2..+2 (`OCT: +1`), mensaje `SCALE: DORIAN`. Los LEDs de los pads muestran un degradado del tipo (en TUNE, la tónica de cada octava en blanco y el resto en arcoíris atenuado) | Encendido si activo |
 | LOCATE · SEEK << >> | Al inicio sin parar · un compás atrás / adelante (dentro del loop, sin dar la vuelta) | |
 | ZOOM | Abre SAMPLE con el foco en `zoom` (PLUS / MINUS o el jog lo cambian) | |
+| REC · STOP · jog (página REC IN) | Ver "REC IN: samplear": REC arma/empieza/para y guarda, STOP cancela, pulsar el jog en `rec` = REC, el jog en DONE abre SAMPLE | REC: parpadeo ARMED, fijo RECORDING |
 | TRACK SELECT · SAMPLE SELECT | Pendientes: muestran `M5` y `M3` | |
 | Botón del touch strip | Recorre el modo del strip: TUNE (afina el pad seleccionado), VOL (master), FOCO (el campo con foco, de 0 a 1 sobre su rango), FILTER (corte del pad seleccionado, 40 Hz a 18 kHz en escala log; si el filtro estaba en OFF lo pone en LP; aviso `CUT 1.2k`) y PITCH (pitch bend en vivo del pad seleccionado: ±2 st relativos al primer contacto, ±0,5 con SHIFT; al soltar el dedo —nota 78 off— vuelve a 0); mensaje `STRIP: TUNE` | Los LEDs del strip muestran la posición del dedo (en PITCH, también el centro) |
 
@@ -167,7 +168,7 @@ cambia) sigue a la página activa. **MAIN**: título `MAIN` + posición `B002.3`
 `LOOP`/`VOL` y la barra del loop. Con 16 LEVELS activo (o con el foco en `l16`) la fila del pad muestra `16L <tipo>` en lugar del nombre; con 16L TUNE activo o el foco en `scale`/`root`/`oct` muestra `16L TUNE MIN D` (+ octava si no es 0) con el campo con foco en inverso. El campo con foco va en vídeo inverso. **PROGRAM**: `PAD A06` + nombre del sample y la
 lista de campos con desplazamiento. **MODE** (mantenido): rejilla 4x4 con la disposición física de los pads. **PAD MUTE**:
 rejilla 4x4 con los nombres (5 letras) y los silenciados en inverso con una `M`. El resto: `EN CONSTRUCCION` y el hito
-(`M2`..`M6`). Los avisos de ~1,5 s (`LEN 4 BARS`, `UNDO`, `TEMPO 92.0`, `CLICK REC`, `STOP FIRST`, `BANK B`, `GRID 1/8`,
+(`M3`..`M6`; REC IN y SAMPLE ya son reales). Los avisos de ~1,5 s (`LEN 4 BARS`, `UNDO`, `TEMPO 92.0`, `CLICK REC`, `STOP FIRST`, `BANK B`, `GRID 1/8`,
 `TUNE +3 st`, `STRIP: VOL`...) van en una línea inversa abajo. Se quitan VOX, CPU y los medidores (siguen en `status()`).
 Medido: un frame MAIN/PROGRAM/MODE ocupa ~1,8-2,1 KB de PNG en total (un frame en blanco ya son ~0,87 KB con este
 codificador) y cada trozo queda por debajo de 0,5 KB de SysEx.
@@ -190,6 +191,10 @@ Para usar un kit propio: pon los `.wav` en una carpeta (nombres ordenados como q
 los pads 1-16) y ejecuta `mk2play --kit C:\mis\samples`. Los WAV se remuestrean al reproducirse.
 
 Requiere el MK2 conectado y una salida de audio; si falta alguno sale con código 1 y un mensaje.
+
+REC IN (samplear): `mk2play --list-inputs` lista las entradas de audio (solo enumera, no abre ninguna) y `--input N` elige la
+entrada por su índice en esa lista (por defecto 0 = la predeterminada de Windows; equivale al campo `dev` de la página). El
+micrófono solo se abre al entrar en la página REC IN o al armar una toma.
 Ctrl+C: para el transporte, corta las notas, para el audio, apaga pads y LEDs, pone el LCD en negro
 y cierra el MIDI. La latencia de salida estimada del audio se compensa al grabar
 (`setLatencyCompensationMs`).
@@ -243,6 +248,63 @@ La página SAMPLE (MODE + pad 2, `sample`) edita el sample del pad seleccionado.
 Con el pad vacío: `"sampleEdit": {"slot":5,"frames":0}`.
 
 **Proyectos.** Los pads de un apply en modo PADS comparten el `Sample`: `saveProjectDir` escribe UN solo WAV por puntero de `Sample` (los slots que lo comparten apuntan al mismo `file`) y `loadProjectDir` lee cada archivo una vez y reparte el mismo puntero. El formato no cambia (versión 2; los proyectos con un archivo por slot siguen cargando igual).
+
+### REC IN: samplear (M4)
+
+Página `recin` (MODE + pad 3). El anfitrión presta la entrada (`setAudioInput(shared_ptr<AudioInput>)`: `WasapiInput` en
+mk2play, `AAudioInput` en Android) y la lista de entradas (`setInputDevices`, `id` 0 = la de por defecto; `dev` = su id
+real, que va a `InputConfig::deviceId`). La entrada **solo se abre** mientras la página está abierta con fuente INPUT o hay
+una toma armada/grabando, y se cierra después (medidores en vivo sin micrófono abierto el resto del tiempo).
+
+Campos (ids de `page.fields`, todos editables; los deltas grandes se quedan en el extremo, no dan la vuelta):
+
+| id | Valores | Por defecto |
+|---|---|---|
+| `src` | INPUT / RESAMPLE (salida master del Engine) | INPUT |
+| `dev` | índice en la lista de dispositivos (statusJson `recIn.dev` = su id) | 0 |
+| `gain` | -24..+24 dB (se aplica en el callback de captura; los medidores lo incluyen) | 0 |
+| `ch` | MONO / ST | ST |
+| `mode` | NOW (al instante) / THRESH (al superar el umbral, con 10 ms previos) / SYNC | NOW |
+| `thresh` | -60..0 dBFS | -24 |
+| `len` | FREE, 1/2, 1, 2, 4, 8, 16 compases (según el BPM al armar); FREE crece hasta 5 min | FREE |
+| `cin` | cuenta previa ON/OFF (solo SYNC con el transporte parado) | OFF |
+| `mon` / `monvol` | monitor de la entrada en la salida / -60..0 dB | OFF / -12 |
+| `dest` | slot destino (por defecto el primer pad VACÍO del banco actual; si no hay, el seleccionado) | auto |
+| `trim` / `norm` | recorta el silencio inicial y final por debajo de thresh-6 dB / normaliza a -1 dBFS | ON / ON |
+| `rec` | enter = REC | |
+| `undo` | enter = restaura el contenido anterior de `dest` (sin confirmación) | |
+
+En todos los casos se aplica un fade de 2 ms en los bordes. La toma se guarda a la frecuencia de la fuente (la del
+dispositivo de entrada, o la del Engine con RESAMPLE).
+
+- **REC** en esta página: arma o empieza (NOW empieza ya; THRESH y SYNC quedan ARMED); armado = cancela; grabando = para y
+  guarda. **STOP** = cancelar sin guardar. En las demás páginas REC sigue siendo el del secuenciador. **Pulsar el jog en el
+  campo `rec`** = REC. LED de REC: parpadeo en ARMED, fijo en RECORDING.
+- Al terminar (**DONE**) el sample va a `dest` con el nombre `REC_001`... (siguiente número libre), `dest` queda seleccionado
+  y sale el aviso `REC > B04 · JOG=EDIT`; **pulsar el jog en ese estado** abre la página SAMPLE de ese pad para trocearlo
+  (salvo con el foco en `undo`). El respaldo del pad anterior (`undo`) es de un nivel y se descarta si el pad cambió.
+- **Estados**: IDLE, ARMED, RECORDING, PROCESSING, DONE, ERROR (`SIN PERMISO DE MICROFONO`, `SIN ENTRADA DE AUDIO`,
+  `ENTRADA: ...`, `NADA GRABADO`). Sin permiso (`setRecPermission(false)`) INPUT da error y RESAMPLE sigue funcionando.
+- **SYNC**: con el transporte en marcha empieza en el siguiente compás; con el transporte parado y `cin` ON arranca el
+  transporte con su cuenta previa (1 compás de click) y empieza al acabar (después se para el transporte y se restaura el REC
+  del secuenciador); parado y sin `cin` empieza al instante. Dura exactamente `len` compases. Con RESAMPLE el inicio es
+  exacto a la muestra (el Engine marca el frame del compás en el tap del master); con INPUT es el inicio del bloque de captura
+  en que el Engine ya había cruzado el compás (±1 burst + latencia de entrada, sin compensar).
+- **LCD**: título `REC IN` + estado y tiempo (`REC 00:03.4`), medidores L/R (-60..0 dBFS) con la línea del umbral, la onda
+  creciendo y tres filas de campos (`IN D1 +6dB ST NOW` / `T-24 2B CI- MON- V-12` / `>B04 TR+ NM+ REC UNDO`). Medido: 2,4 KB de
+  PNG con una onda real, 2,7 KB con ruido denso (presupuesto < 3,4 KB).
+- **Hilos y memoria** (`app/sample_recorder.*`): el callback de captura y `Engine::process` solo escriben en anillos SPSC
+  preasignados (`mk2/engine/audio_ring.hpp`: captura 131072 frames estéreo ≈ 2,7 s a 48 kHz, tap del master 131072, monitor
+  16384): sin reservas ni locks. Un hilo propio del grabador los vacía, reserva el buffer AL ARMAR (bloques de 65536 frames;
+  con `len` fija se reserva entera, con FREE crece por bloques hasta 5 min), ejecuta la máquina de estados (umbral, compás,
+  duración) y procesa la toma (recorte, normalizado, fades). `recPeaks` sale de una envolvente (un pico por 256 frames)
+  que mantiene el hilo del grabador. El monitor (`mon`) mezcla la entrada en `renderAudio` (interpolación lineal si las
+  frecuencias difieren); por defecto OFF por la realimentación con el micrófono.
+- API: `recArm()` (= REC), `recStop()`, `recCancel()`, `recPeaks(buckets, out)` (solo lo grabado hasta ahora, o la toma
+  terminada), `recFail(msg)`, `recInputActive()`, `recWaitIdle()` (pruebas) y `status().recIn` (`RecInStatus`). El Engine
+  añade `setMasterTap(bool)`, `masterTap()`, `barCount()` y `barTapPos()`.
+- Pruebas: `tests/test_recin.cpp` (`mk2_recin_tests`) con una `AudioInput` FALSA que inyecta señales conocidas (nunca se
+  abre un micrófono real).
 
 ### Contrato browse/proyectos para JNI
 
