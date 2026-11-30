@@ -14,4 +14,14 @@ if(TARGET mk2_aaudio)
     add_executable(aaudio_selftest aaudio_selftest.cpp)
     target_link_libraries(aaudio_selftest PRIVATE mk2_aaudio)
     target_compile_options(aaudio_selftest PRIVATE -Wall -Wextra -Wpedantic)
+
+    # Captura: sin --run no abre el microfono.
+    add_executable(aaudio_input_selftest aaudio_input_selftest.cpp)
+    target_link_libraries(aaudio_input_selftest PRIVATE mk2_aaudio)
+    target_compile_options(aaudio_input_selftest PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# Conversion de formatos de captura (logica pura; se puede ejecutar en el dispositivo).
+add_executable(test_input_convert ../audio/test_input_convert.cpp)
+target_include_directories(test_input_convert PRIVATE ../audio)
+target_compile_options(test_input_convert PRIVATE -Wall -Wextra -Wpedantic)

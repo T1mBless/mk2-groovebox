@@ -12,9 +12,13 @@ if(ANDROID)
     if(ANDROID_PLATFORM_LEVEL AND ANDROID_PLATFORM_LEVEL LESS 26)
         message(STATUS "mk2_aaudio omitido: AAudio requiere ANDROID_PLATFORM >= android-26 (actual ${ANDROID_PLATFORM_LEVEL})")
     else()
-        add_library(mk2_aaudio STATIC aaudio_device.cpp aaudio_device.hpp)
+        add_library(mk2_aaudio STATIC
+            aaudio_device.cpp aaudio_device.hpp
+            aaudio_input.cpp aaudio_input.hpp
+            ../input_convert.hpp)
         target_include_directories(mk2_aaudio PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..
             ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
         target_compile_features(mk2_aaudio PUBLIC cxx_std_17)
         target_compile_options(mk2_aaudio PRIVATE -Wall -Wextra -Wpedantic)
