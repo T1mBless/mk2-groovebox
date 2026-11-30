@@ -144,6 +144,7 @@ struct MachineStatus {
     float drive = 0.0f;            // 0..100 %
     int res = 960;                 // 960 o 96
     bool dither = false;
+    float outq = 0.55f;            // Q del filtro de salida 0,50..1,00
 };
 
 struct GrooveboxStatus {

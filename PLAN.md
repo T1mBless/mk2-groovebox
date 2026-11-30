@@ -118,6 +118,21 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
 - **Redibujado parcial:** confirmado que el LCD acepta rectángulos libres. Se compara cada frame con el anterior y solo se envían los rectángulos que cambiaron (cada SysEx < ~5 KB). Así los medidores y la barra del strip se mueven con fluidez.
 - LEDs y pads reflejan el estado: banco, mute, color por programa y paso actual.
 
+### M1.3 – Hornear / resamplear como proceso creativo (pedido del usuario, estilo SP-202)
+- **BAKE por pad**: renderiza el sample del pad a través de su máquina (frecuencia, bits, interpolación, filtros y drive), su afinación y su filtro, y lo sustituye por el resultado. Así el "cambio de resolución" queda grabado en el sample y se puede encadenar: hornear varias veces degrada cada vez más, como al remuestrear en un SP-202.
+- **Calidades rápidas al estilo SP-202**: HI-FI, STD, LONG y LO-FI, como atajo de conversión.
+- **Deshacer**: el original se guarda hasta guardar el proyecto o hasta un nuevo BAKE.
+- **Resample del master** (grabar la mezcla a un pad) entra en M4 · Samplear.
+
+### M6+ – Efecto VINYL (más adelante, pedido del usuario)
+- Simulación de vinilo tipo SP-202/SP-404: crackle y polvo, ruido de superficie, wow y flutter, compresión y EQ lo-fi. Va como efecto de bus o de master dentro de M6, y también aplicable al hornear.
+
+### M7 – BEAT FX de actuación (idea del usuario, inspirada en "Flex Beat" de la MPC Sample)
+- Un modo de actuación en el que los 16 pads disparan efectos rítmicos sobre la secuencia que suena: repetición o stutter a 1/4…1/32, beat chop, reverse, tape stop, scratch, half-speed y trance gate. El pad 1 es "sin efecto".
+- Arranque cuantizado opcional, modos ONE SHOT o LOOP, y mezcla dry/wet con la barra táctil.
+- Técnica: un búfer circular de los últimos compases de la salida master, que se manipula en el hilo de audio sin reservas de memoria.
+- El nombre de la función será genérico (BEAT FX), no "Flex Beat".
+
 ### F7 – Modo vídeo-performance (idea del usuario, opcional)
 - Cada sample importado de un vídeo guarda la referencia a su origen (archivo, pista, IN/OUT).
 - Al disparar ese pad (a mano o desde la secuencia), una ventana de vídeo reproduce el fragmento correspondiente, sincronizado con el audio (MediaCodec/SurfaceView, varios decodificadores precargados para que la respuesta sea inmediata).

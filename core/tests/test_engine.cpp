@@ -1772,7 +1772,7 @@ TEST(machine_presets_table_and_clamp) {
     CHECK(std::string(machinePreset(0).id) == "clean");
     CHECK(std::string(machinePreset(1).name) == "12/26");
     CHECK(machinePreset(1).p.rate == 26040.0f && machinePreset(1).p.bits == 12 && machinePreset(1).p.interp == MachineInterp::Drop);
-    CHECK(!machinePreset(1).p.aa && machinePreset(1).p.outLpHz == 13000.0f && machinePreset(1).p.drive == 15.0f);
+    CHECK(!machinePreset(1).p.aa && machinePreset(1).p.outLpHz == 14500.0f && machinePreset(1).p.drive == 15.0f);
     CHECK(machinePreset(2).p.aa && machinePreset(2).p.interp == MachineInterp::Lin && machinePreset(2).p.res == 96);
     int nres96 = 0;
     for (int i = 0; i < kMachineCount; ++i) nres96 += machinePreset(i).p.res == 96;
@@ -1790,6 +1790,16 @@ TEST(machine_presets_table_and_clamp) {
     CHECK(m.rate == kMachineMinRate && m.bits == 4 && m.outLpHz == kMachineMinOutLp && m.drive == 100.0f && m.res == 960);
     m.rate = std::nanf("");
     CHECK(machineClamp(m).rate == kMachineMinRate);
+    // outQ: 0,50..1,00, por defecto 0,55 en todos los presets
+    for (int i = 0; i < kMachineCount; ++i) CHECK(machinePreset(i).p.outQ == kMachineDefaultOutQ);
+    m.outQ = 0.1f;
+    CHECK(machineClamp(m).outQ == kMachineMinOutQ);
+    m.outQ = 5.0f;
+    CHECK(machineClamp(m).outQ == kMachineMaxOutQ);
+    m.outQ = std::nanf("");
+    CHECK(machineClamp(m).outQ == kMachineDefaultOutQ);
+    // presets revisados contra el ringing
+    CHECK(machinePreset(1).p.outLpHz == 14500.0f && machinePreset(6).p.outLpHz == 4500.0f);
 }
 
 TEST(machine_clean_is_bit_identical_and_pad_override_works) {
@@ -1904,6 +1914,53 @@ TEST(machine_output_lowpass_attenuates_above_the_cutoff) {
     std::printf("  OutLP 4 kHz: graves %.1f dB, agudos 10-20 kHz %.1f dB\n", dbRatio(loB, loA), dbRatio(hiB, hiA));
     CHECK(std::fabs(dbRatio(loB, loA)) < 1.5);
     CHECK(dbRatio(hiB, hiA) < -15.0);
+}
+
+// Ringing: escalon e impulso a traves de las maquinas 12/40, 16/44W y LOFI16 (con AA y filtro de salida, sin drive ni
+// cuantizacion para aislar los filtros). Medido con el motor a 48 kHz (sobreimpulso del escalon / tiempo del
+// impulso desde el pico hasta quedar por debajo de -40 dB):
+//   antes (AA Butterworth Q 0,54/1,31 a 0,45 R y OutLP Q 0,707):  12/40 9,9 % / 0,27 ms;  16/44W 10,7 % / 0,44 ms
+//   ahora (AA Q 0,50/0,60, corte <= 0,27 * motor, OutLP Q 0,55):   12/40 3,5 % / 0,08 ms;  16/44W 2,2 % / 0,08 ms
+// El resto del sobreimpulso es inherente a filtros discretos con corte cercano a Nyquist (16-18 kHz a 48 kHz).
+// Umbrales: sobreimpulso < 5 % y caida a -40 dB en < 0,5 ms (margen sobre lo medido).
+TEST(machine_has_little_ringing_on_step_and_impulse) {
+    struct Case {
+        const char* name;
+        int preset;
+    };
+    for (const Case c : {Case{"12/40", 2}, Case{"16/44W", 3}, Case{"LOFI16", 5}}) {
+        MachineParams m = machinePreset(c.preset).p;
+        m.preset = kMachineCustom;
+        m.drive = 0.0f;
+        m.bits = 0;
+        // escalon
+        const auto st = renderMach(kSr, makeConst(8000, 0.5f), &m, kMachineGlobal, 6000);
+        double settled = 0.0;
+        for (size_t i = 5000; i < 6000; ++i) settled += static_cast<double>(st[i]);
+        settled /= 1000.0;
+        float peak = 0.0f;
+        for (float x : st) peak = std::max(peak, x);
+        const double over = (static_cast<double>(peak) - settled) / settled * 100.0;
+        // impulso: tiempo desde el pico hasta caer (y quedarse) por debajo de -40 dB
+        auto imp = std::make_shared<Sample>();
+        imp->name = "imp";
+        imp->sampleRate = kSr;
+        imp->channels = 1;
+        imp->data.assign(8000, 0.0f);
+        imp->data[100] = 1.0f;
+        const auto io = renderMach(kSr, imp, &m, kMachineGlobal, 4000);
+        size_t pk = 0;
+        for (size_t i = 0; i < io.size(); ++i)
+            if (std::fabs(io[i]) > std::fabs(io[pk])) pk = i;
+        size_t last = pk;
+        for (size_t i = pk; i < io.size(); ++i)
+            if (std::fabs(io[i]) > std::fabs(io[pk]) * 0.01f) last = i;
+        const double decayMs = static_cast<double>(last - pk) * 1000.0 / kSr;
+        std::printf("  ringing %s: escalon sobreimpulso %.2f %%, impulso a -40 dB en %.3f ms\n", c.name, over, decayMs);
+        CHECK(over < 5.0);
+        CHECK(decayMs < 0.5);
+        CHECK(std::fabs(io[pk]) > 0.0f);
+    }
 }
 
 TEST(machine_drive_is_bounded_finite_and_adds_harmonics) {

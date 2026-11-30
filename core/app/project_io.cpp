@@ -246,7 +246,7 @@ std::string projectToJson(const ProjectData& d) {
         w.key("machine").beginObject();
         w.kv("preset", machinePreset(m.preset).id).kvF("rate", m.rate).kvInt("bits", m.bits);
         w.kv("interp", machineInterpId(m.interp)).kvBool("aa", m.aa).kvF("outlp", m.outLpHz).kvF("drive", m.drive);
-        w.kvInt("res", m.res).kvBool("dither", m.dither);
+        w.kvInt("res", m.res).kvBool("dither", m.dither).kvF("outq", m.outQ);
         w.endObject();
     }
     w.key("slots").beginArray();
@@ -331,6 +331,7 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
             m.drive = static_cast<float>(r.num(*mo, "drive", 0, 0, 100));
             m.res = static_cast<int>(std::lround(r.num(*mo, "res", 960, 96, 960)));
             m.dither = r.boolean(*mo, "dither", false);
+            m.outQ = static_cast<float>(r.num(*mo, "outq", kMachineDefaultOutQ, kMachineMinOutQ, kMachineMaxOutQ));  // falta = defecto
             d.machine = machineClamp(m);
         }
     }

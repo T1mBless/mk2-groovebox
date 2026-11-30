@@ -176,7 +176,13 @@ struct Rig {
         t.inject({0x99, kPadNotes[static_cast<size_t>(pad)], static_cast<std::uint8_t>(vel)});
         t.inject({0x89, kPadNotes[static_cast<size_t>(pad)], 0});
     }
-    void jog(int delta) { t.inject({0xB0, 100, static_cast<std::uint8_t>(delta & 0x7F)}); }
+    // Un giro del jog; avanza 150 ms el reloj falso para que varios giros seguidos no cuenten como "rapidos"
+    // (aceleracion: > 6 pasos en 100 ms). jogRaw no avanza el reloj.
+    void jogRaw(int delta) { t.inject({0xB0, 100, static_cast<std::uint8_t>(delta & 0x7F)}); }
+    void jog(int delta) {
+        jogRaw(delta);
+        advanceMs(150);
+    }
     void strip(int pos14) {
         t.inject({0xB0, 33, static_cast<std::uint8_t>(pos14 >> 7)});
         t.inject({0xB0, 34, static_cast<std::uint8_t>(pos14 & 0x7F)});
@@ -3351,10 +3357,10 @@ TEST(machine_page_fields_presets_and_conversion_to_custom) {
     auto pg = r.gb.page();
     CHECK(pg.mode == Mode::Machine);
     CHECK_EQ(pg.title, std::string("MACHINE"));
-    const char* ids[] = {"mach", "rate", "bits", "interp", "aa", "outlp", "drive", "res", "dither"};
-    const char* defs[] = {"CLEAN", "44100Hz", "OFF", "HERM", "OFF", "OFF", "0%", "960", "OFF"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(9));
-    for (size_t i = 0; i < pg.fields.size() && i < 9; ++i) {
+    const char* ids[] = {"mach", "rate", "bits", "interp", "aa", "outlp", "outq", "drive", "res", "dither"};
+    const char* defs[] = {"CLEAN", "44100Hz", "OFF", "HERM", "OFF", "OFF", "0.55", "0%", "960", "OFF"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(10));
+    for (size_t i = 0; i < pg.fields.size() && i < 10; ++i) {
         CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
         CHECK_EQ(pg.fields[i].value, std::string(defs[i]));
         CHECK(pg.fields[i].editable);
@@ -3369,30 +3375,30 @@ TEST(machine_page_fields_presets_and_conversion_to_custom) {
     CHECK_EQ(fieldValue(r, "bits"), std::string("12"));
     CHECK_EQ(fieldValue(r, "interp"), std::string("DROP"));
     CHECK_EQ(fieldValue(r, "aa"), std::string("OFF"));
-    CHECK_EQ(fieldValue(r, "outlp"), std::string("13000Hz"));
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("14500Hz"));
     CHECK_EQ(fieldValue(r, "drive"), std::string("15%"));
     CHECK_EQ(fieldValue(r, "res"), std::string("960"));
     CHECK_EQ(r.gb.status().message, std::string("MACH: 12/26"));
     st = r.gb.status().machine;
     CHECK_EQ(st.preset, std::string("v1226"));
     CHECK_EQ(st.name, std::string("12/26"));
-    CHECK(st.rate == 26040.0f && st.bits == 12 && st.interp == "drop" && !st.aa && st.outlp == 13000.0f &&
+    CHECK(st.rate == 26040.0f && st.bits == 12 && st.interp == "drop" && !st.aa && st.outlp == 14500.0f &&
           st.drive == 15.0f && st.res == 960 && !st.dither);
-    // Editar rate con un preset fijo -> CUSTOM conservando el resto (paso 10 Hz, fino 1 Hz)
+    // Editar rate con un preset fijo -> CUSTOM conservando el resto (paso 100 Hz, fino 10 Hz, grueso 500 Hz con el jog pulsado)
     r.gb.adjustField(fieldIdx(r, "rate"), 1, true);
     CHECK_EQ(fieldValue(r, "mach"), std::string("CUSTOM"));
-    CHECK_EQ(fieldValue(r, "rate"), std::string("26041Hz"));
+    CHECK_EQ(fieldValue(r, "rate"), std::string("26050Hz"));
     CHECK_EQ(fieldValue(r, "bits"), std::string("12"));
-    CHECK_EQ(fieldValue(r, "outlp"), std::string("13000Hz"));
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("14500Hz"));
     CHECK_EQ(r.gb.status().message, std::string("MACH: CUSTOM"));
     r.gb.adjustField(fieldIdx(r, "rate"), 2, false);
-    CHECK_EQ(fieldValue(r, "rate"), std::string("26061Hz"));
+    CHECK_EQ(fieldValue(r, "rate"), std::string("26250Hz"));
     r.gb.adjustField(fieldIdx(r, "rate"), -100000, false);
     CHECK_EQ(fieldValue(r, "rate"), std::string("4000Hz"));
     r.gb.adjustField(fieldIdx(r, "rate"), 100000, false);
     CHECK_EQ(fieldValue(r, "rate"), std::string("48000Hz"));
     // Cada uno de los campos pasa de un preset fijo a CUSTOM
-    for (const char* id : {"bits", "interp", "aa", "outlp", "drive"}) {
+    for (const char* id : {"bits", "interp", "aa", "outlp", "outq", "drive"}) {
         r.gb.fieldDefault(fieldIdx(r, "mach"));  // CLEAN
         r.gb.adjustField(fieldIdx(r, "mach"), 2, false);  // 12/40
         CHECK_EQ(fieldValue(r, "mach"), std::string("12/40"));
@@ -3586,19 +3592,20 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
     // Maquina global CUSTOM con campos propios, Res 96, dither; y machine por pad
     r.gb.setModeById("machine");
     r.gb.adjustField(fieldIdx(r, "mach"), 100, false);  // CUSTOM
-    r.gb.adjustField(fieldIdx(r, "rate"), -2010, false);  // 44100 - 20100 = 24000 Hz
+    r.gb.adjustField(fieldIdx(r, "rate"), -201, false);  // 44100 - 20100 = 24000 Hz
     r.gb.adjustField(fieldIdx(r, "bits"), 6, false);     // 9 bits
     r.gb.adjustField(fieldIdx(r, "interp"), -5, false);  // DROP
     r.gb.adjustField(fieldIdx(r, "aa"), -1, false);      // ON
     r.gb.adjustField(fieldIdx(r, "outlp"), 1, false);    // OFF -> 1000
     r.gb.adjustField(fieldIdx(r, "outlp"), 11, false);   // 1000 + 11*250 = 3750
+    r.gb.adjustField(fieldIdx(r, "outq"), 3, false);     // 0,55 + 3 * 0,02 = 0,61
     r.gb.adjustField(fieldIdx(r, "drive"), 4, false);    // 20 %
     r.gb.adjustField(fieldIdx(r, "res"), 1, false);
     r.gb.adjustField(fieldIdx(r, "dither"), -1, false);
     const auto m0 = r.gb.status().machine;
     CHECK_EQ(m0.preset, std::string("custom"));
     CHECK(m0.rate == 24000.0f && m0.bits == 9 && m0.interp == "drop" && m0.aa && m0.outlp == 3750.0f &&
-          m0.drive == 20.0f && m0.res == 96 && m0.dither);
+          m0.drive == 20.0f && m0.res == 96 && m0.dither && std::fabs(m0.outq - 0.61f) < 1e-4f);
     r.gb.setMode(Mode::Program);
     r.gb.selectSlot(5);
     r.gb.adjustField(fieldIdx(r, "mach"), 3, false);  // pad 6: 12/40
@@ -3632,6 +3639,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
     CHECK_EQ(m1.preset, std::string("custom"));
     CHECK(m1.rate == m0.rate && m1.bits == m0.bits && m1.interp == m0.interp && m1.aa == m0.aa && m1.outlp == m0.outlp &&
           m1.drive == m0.drive && m1.res == 96 && m1.dither == m0.dither);
+    CHECK(m1.outq == m0.outq);  // outq viaja en el bloque machine
     CHECK(!r.gb.status().project.dirty);
     r.gb.setMode(Mode::Program);
     r.gb.selectSlot(5);
@@ -3655,9 +3663,155 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
     CHECK_EQ(m2.preset, std::string("clean"));
     CHECK(m2.res == 960 && m2.bits == 0 && !m2.dither && m2.drive == 0.0f && m2.outlp == 0.0f);
     CHECK_EQ(r.gb.status().project.name, std::string("viejo"));
+    CHECK(m2.outq == 0.55f);
     r.gb.setMode(Mode::Program);
     r.gb.selectSlot(5);
     CHECK_EQ(fieldValue(r, "mach"), std::string("GLOBAL"));
+    // Un bloque machine sin "outq" (proyecto anterior) usa el valor por defecto, sin cambiar de version
+    const fs::path v2dir = fs::path(l.projDir) / "sinoutq";
+    fs::create_directories(v2dir);
+    {
+        std::ofstream f(v2dir / "project.json", std::ios::binary | std::ios::trunc);
+        f << "{\"version\": 2, \"name\": \"sinoutq\", \"bpm\": 100, \"swing\": 50, \"loopBars\": 2, "
+             "\"machine\": {\"preset\": \"custom\", \"rate\": 20000, \"bits\": 8, \"interp\": \"lin\", \"aa\": true, "
+             "\"outlp\": 5000, \"drive\": 0, \"res\": 960, \"dither\": false}, "
+             "\"slots\": [], \"mutes\": [], \"sequence\": []}";
+    }
+    CHECK(r.gb.loadProject("sinoutq"));
+    settle(r);
+    r.render(4);
+    const auto m3 = r.gb.status().machine;
+    CHECK(m3.preset == "custom" && m3.rate == 20000.0f && m3.outlp == 5000.0f && m3.outq == 0.55f);
+}
+
+// ---------------------------------------------------------------------------
+// Jog pulsado (nota 111): paso grueso al girar, accion de "pulsar" al soltar, aceleracion
+// ---------------------------------------------------------------------------
+namespace {
+void focusOn(Rig& r, const char* id) {
+    for (int i = 0; i < 40 && focusId(r) != id; ++i) r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string(id));
+}
+// Un giro con el jog pulsado (nota 111 on, giro, nota 111 off).
+void heldJog(Rig& r, int delta) {
+    r.down(Button::JOG_PRESS);
+    r.jog(delta);
+    r.up(Button::JOG_PRESS);
+}
+}  // namespace
+
+TEST(held_jog_turn_gives_coarse_steps_per_field) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    // MAIN: tempo +-10 (normal 1, fino 0,1)
+    heldJog(r, 1);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 100.0) < 1e-9);
+    heldJog(r, -1);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 90.0) < 1e-9);
+    // MACHINE: rate 100 / 10 / 500, outlp 250 / 25 / 500, outq 0,02 / 0,01 / 0,10
+    r.gb.setModeById("machine");
+    focusOn(r, "rate");
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("44200Hz"));
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("44700Hz"));
+    r.down(Button::SHIFT);
+    r.jog(1);
+    r.up(Button::SHIFT);
+    CHECK_EQ(fieldValue(r, "rate"), std::string("44710Hz"));
+    focusOn(r, "outlp");
+    r.jog(1);  // OFF -> 1000
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("1000Hz"));
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "outlp"), std::string("1500Hz"));
+    focusOn(r, "outq");
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "outq"), std::string("0.65"));
+    r.jog(-1);
+    CHECK_EQ(fieldValue(r, "outq"), std::string("0.63"));
+    heldJog(r, 40);  // tope 1,00
+    CHECK_EQ(fieldValue(r, "outq"), std::string("1.00"));
+    // enumeracion (bits: OFF, 4..16): el grueso salta 4 opciones
+    focusOn(r, "bits");
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "bits"), std::string("7"));
+    // PROGRAM: tune +-12, cutoff una octava, start 100 ms
+    r.gb.setMode(Mode::Program);
+    focusOn(r, "tune");
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    focusOn(r, "cutoff");
+    const std::string c0 = fieldValue(r, "cutoff");
+    heldJog(r, -1);
+    CHECK_EQ(c0, std::string("20.0kHz"));
+    CHECK_EQ(fieldValue(r, "cutoff"), std::string("10.0kHz"));
+    focusOn(r, "start");
+    heldJog(r, 1);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.100"));
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.110"));
+}
+
+TEST(jog_press_acts_on_release_and_only_if_not_turned) {
+    Rig r;
+    CHECK(r.attach());
+    focusOn(r, "vol");
+    r.jog(5);
+    CHECK_EQ(r.gb.status().volumeDb, 5);
+    // SHIFT + pulsar: el valor por defecto llega al SOLTAR, no al pulsar
+    r.down(Button::SHIFT);
+    r.down(Button::JOG_PRESS);
+    CHECK_EQ(r.gb.status().volumeDb, 5);
+    r.up(Button::JOG_PRESS);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().volumeDb, 0);
+    // si se giro con el jog pulsado, al soltar no pasa nada mas (ni "default")
+    r.jog(2);
+    r.down(Button::SHIFT);
+    r.down(Button::JOG_PRESS);
+    r.jog(1);  // SHIFT + giro = fino (+1 dB en Vol)
+    r.up(Button::JOG_PRESS);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().volumeDb, 3);
+    // soltar sin haber pulsado en la pagina (nota off suelta) tampoco hace nada
+    r.up(Button::JOG_PRESS);
+    CHECK_EQ(r.gb.status().volumeDb, 3);
+}
+
+TEST(jog_acceleration_applies_only_to_fast_numeric_fields) {
+    Rig r;
+    CHECK(r.attach());
+    CHECK_EQ(focusId(r), std::string("tempo"));
+    // 8 pasos en el mismo instante: los 6 primeros normales y los demas x4 (6 + 2 * 4 = 14)
+    for (int i = 0; i < 8; ++i) r.jogRaw(1);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 104.0) < 1e-9);
+    // lentos (un paso cada 150 ms): sin aceleracion
+    r.advanceMs(1000);
+    for (int i = 0; i < 8; ++i) r.jog(1);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 112.0) < 1e-9);
+    // un giro de 7 pasos de golpe tambien cuenta como rapido: el evento entero va x4 (7 * 4 = 28)
+    r.advanceMs(1000);
+    r.jogRaw(7);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 140.0) < 1e-9);
+    // SHIFT (fino) no acelera
+    r.advanceMs(1000);
+    r.down(Button::SHIFT);
+    for (int i = 0; i < 10; ++i) r.jogRaw(1);
+    r.up(Button::SHIFT);
+    r.render(1);
+    CHECK(std::abs(r.gb.status().bpm - 141.0) < 1e-9);
+    // enumeracion (bits): sin aceleracion aunque vaya rapido
+    r.gb.setModeById("machine");
+    focusOn(r, "bits");
+    r.advanceMs(1000);
+    for (int i = 0; i < 8; ++i) r.jogRaw(1);
+    CHECK_EQ(fieldValue(r, "bits"), std::string("11"));
 }
 
 // ---------------------------------------------------------------------------

@@ -497,10 +497,11 @@ void Sampler::updateMachineCtl(Voice& v) {
     v.mBits = m.bits;
     v.mDither = m.dither;
     if (m.aa) {
-        if (!v.mAA || v.mAaRate != m.rate) {  // LP de 4 polos (Butterworth) a 0,45*R
+        if (!v.mAA || v.mAaRate != m.rate) {  // LP de 4 polos, dos secciones de Q baja (sin ringing) a 0,45*R (tope 0,27*motor)
             v.mAaRate = m.rate;
-            v.aaC1 = svfCoef(0.45f * m.rate, 0.5412f, sr);
-            v.aaC2 = svfCoef(0.45f * m.rate, 1.3066f, sr);
+            const float fcAa = std::min(kMachineAaFc * m.rate, kMachineAaMaxRel * static_cast<float>(sr));
+            v.aaC1 = svfCoef(fcAa, kMachineAaQ1, sr);
+            v.aaC2 = svfCoef(fcAa, kMachineAaQ2, sr);
         }
     } else {
         v.aaL1 = v.aaL2 = v.aaR1 = v.aaR2 = SvfState();
@@ -527,9 +528,10 @@ void Sampler::updateMachineCtl(Voice& v) {
             v.oL = v.oR = SvfState();
         }
     }
-    if (v.oRun && v.oLog2 != v.oLastLog2) {
+    if (v.oRun && (v.oLog2 != v.oLastLog2 || m.outQ != v.oLastQ)) {
         v.oLastLog2 = v.oLog2;
-        v.oC = svfCoef(std::exp2(v.oLog2), 0.70710678f, sr);
+        v.oLastQ = m.outQ;
+        v.oC = svfCoef(std::exp2(v.oLog2), m.outQ, sr);
     }
 
     // Drive suavizado: k = 5*d; y = tanh(k x) / sqrt(k tanh(k)) (ganancia de pequena senal -> 1 con d -> 0).

@@ -38,13 +38,14 @@ const char* controlsHelp() {
            "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
            "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 13 MACH .. 16 AJUSTES); el LCD muestra el mapa\n"
            "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
-           "  BROWSE          jog = mueve (SHIFT +-8); pulsar jog = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
+           "  BROWSE          jog = mueve (SHIFT o jog pulsado +-8); pulsar jog (al soltar) = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
            "                  carga el proyecto); SHIFT + pulsar jog = preescucha on/off; < > = carpeta padre / entra;\n"
            "                  PLUS / MINUS = cambia de raiz; golpear un pad = carga el archivo en ESE pad;\n"
            "                  SHIFT + BROWSE = guardar proyecto (jog = OK, cualquier otra tecla cancela)\n"
            "  < >  (NUDGE)    mueven el foco entre los campos de la pagina\n"
-           "  Jog             ajusta el campo con foco; SHIFT + jog = fino; pulsar jog = enter;\n"
-           "                  SHIFT + pulsar jog = valor por defecto; TAP mantenido + jog = BPM +-1\n"
+           "  Jog             ajusta el campo con foco; SHIFT + jog = fino; jog pulsado + girar = paso grueso;\n"
+           "                  pulsar jog (al soltar, si no se giro) = enter; SHIFT + pulsar = valor por defecto;\n"
+           "                  girar rapido (>6 pasos en 100 ms) = x4 en campos numericos; TAP + jog = BPM +-1\n"
            "  PLUS / MINUS    +-1 paso en el campo con foco (Loop solo con el transporte parado)\n"
            "  SAMPLE START/END  pagina PROGRAM con el foco en Start / End\n"
            "  TUNE (mantenido) + jog o strip  afina el pad seleccionado\n"
@@ -272,11 +273,25 @@ std::string fmt(const char* f, double v) {
     return b;
 }
 
+// Granularidad del ajuste con el jog: normal, fina (SHIFT) o gruesa (jog pulsado mientras se gira).
+enum class Gran { Normal, Fine, Coarse };
+// Enumeraciones y listas: el paso grueso salta 4 opciones (en listas cortas llega al extremo).
+inline int enumStep(int d, Gran g) { return g == Gran::Coarse ? d * 4 : d; }
+// Elige el paso segun la granularidad (normal, fino, grueso).
+template <class T>
+inline T pick(Gran g, T normal, T fine, T coarse) { return g == Gran::Fine ? fine : (g == Gran::Coarse ? coarse : normal); }
+
+// Aceleracion del jog: mas de kJogAccelSteps pasos en kJogAccelWindowNs multiplican x kJogAccelMul el paso NORMAL
+// de los campos numericos continuos (no en enumeraciones ni en la navegacion del browser).
+constexpr int kJogAccelSteps = 6;
+constexpr std::int64_t kJogAccelWindowNs = 100000000LL;  // 100 ms
+constexpr int kJogAccelMul = 4;
+
 // Campo de una pagina (vive solo mientras se construye la lista; las funciones capturan `this`).
 struct Field {
     std::string id, label, value;
     bool editable = true;
-    std::function<void(int, bool)> adjust;  // delta, fino
+    std::function<void(int, Gran)> adjust;  // delta, granularidad
     std::function<void()> setDefault;
     std::function<void()> enter;
     std::function<void(double)> norm;  // 0..1 (strip en modo FOCO)
@@ -446,6 +461,10 @@ struct Ctl {
     int lastTuneMsg = 1000;
     std::array<bool, kSlots> muted{};
     ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
+    // Jog pulsado (nota 111): mantenerlo y girar = paso grueso; "pulsar" actua AL SOLTAR y solo si no se giro.
+    bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
+    std::array<std::int64_t, 8> jogT{};  // instantes de los ultimos pasos del jog (anillo) para la aceleracion
+    int jogTN = 0;                       // pasos registrados (acumulado; indice = jogTN % 8)
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -1036,9 +1055,9 @@ struct Groovebox::Impl {
         const std::int64_t t = clock();
         {
             Field x = mk("tempo", "Tempo", fmt("%05.1f", currentBpm(t)));
-            x.adjust = [this](int d, bool fine) {
+            x.adjust = [this](int d, Gran g) {
                 const std::int64_t n = clock();
-                doSetBpm(currentBpm(n) + d * (fine ? 0.1 : 1.0), n, false);
+                doSetBpm(currentBpm(n) + d * pick(g, 1.0, 0.1, 10.0), n, false);
             };
             x.setDefault = [this] { doSetBpm(kDefaultTempo, clock(), false); };
             x.norm = [this](double v) { doSetBpm(50.0 + v * 150.0, clock(), false); };
@@ -1046,7 +1065,7 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("loop", "Loop", std::to_string(ctl.bars));
-            x.adjust = [this](int d, bool) { setLoopBars(nextBars(ctl.bars, d)); };
+            x.adjust = [this](int d, Gran g) { setLoopBars(nextBars(ctl.bars, enumStep(d, g))); };
             x.setDefault = [this] { setLoopBars(kDefaultLengthBars); };
             x.norm = [this](double v) {
                 static const int b[4] = {1, 2, 4, 8};
@@ -1056,7 +1075,7 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("tc", "Tc", ctl.quantOn ? std::string(mk2playui::gridName(ctl.qGrid)) : std::string("OFF"));
-            x.adjust = [this](int d, bool) { setTcIndex(tcIndex() + d); };
+            x.adjust = [this](int d, Gran g) { setTcIndex(tcIndex() + enumStep(d, g)); };
             x.setDefault = [this] { setTcIndex(0); };
             x.norm = [this](double v) { setTcIndex(std::min(kGridCount, static_cast<int>(v * (kGridCount + 1)))); };
             f.push_back(std::move(x));
@@ -1064,7 +1083,7 @@ struct Groovebox::Impl {
         {
             const bool whole = std::fabs(ctl.swing - std::round(ctl.swing)) < 0.01;
             Field x = mk("swing", "Swing", fmt(whole ? "%.0f" : "%.1f", ctl.swing));
-            x.adjust = [this](int d, bool fine) { setSwingValue(ctl.swing + d * (fine ? 0.5 : 1.0)); };
+            x.adjust = [this](int d, Gran g) { setSwingValue(ctl.swing + d * pick(g, 1.0, 0.5, 10.0)); };
             x.setDefault = [this] { setSwingValue(50.0); };
             x.norm = [this](double v) { setSwingValue(std::round(50.0 + v * 25.0)); };
             f.push_back(std::move(x));
@@ -1072,21 +1091,21 @@ struct Groovebox::Impl {
         {
             static const char* const n[3] = {"OFF", "REC", "ON"};
             Field x = mk("click", "Click", n[clickIdx(ctl.click)]);
-            x.adjust = [this](int d, bool) { setClickIdx(clickIdx(ctl.click) + d); };
+            x.adjust = [this](int d, Gran g) { setClickIdx(clickIdx(ctl.click) + enumStep(d, g)); };
             x.setDefault = [this] { setClickIdx(1); };
             x.norm = [this](double v) { setClickIdx(std::min(2, static_cast<int>(v * 3))); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("vol", "Vol", fmt("%+.1fdB", ctl.volDb));
-            x.adjust = [this](int d, bool) { setVolDb(ctl.volDb + d); };
+            x.adjust = [this](int d, Gran g) { setVolDb(ctl.volDb + d * pick(g, 1, 1, 10)); };
             x.setDefault = [this] { setVolDb(0); };
             x.norm = [this](double v) { setVolDb(static_cast<int>(std::lround(-40.0 + v * 46.0))); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("pad", "Pad", slotLabel(ctl.selectedSlot));
-            x.adjust = [this](int d, bool) { selectPadDelta(d); };
+            x.adjust = [this](int d, Gran g) { selectPadDelta(enumStep(d, g)); };
             x.norm = [this](double v) {
                 ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16));
             };
@@ -1094,8 +1113,8 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("l16", "16L", lv16Abbr(ctl.lv16));
-            x.adjust = [this](int d, bool) {
-                const int i = std::min(std::max(static_cast<int>(ctl.lv16) + d, 0), 3);
+            x.adjust = [this](int d, Gran g) {
+                const int i = std::min(std::max(static_cast<int>(ctl.lv16) + enumStep(d, g), 0), 3);
                 ctl.lv16 = static_cast<Levels16Type>(i);
             };
             x.setDefault = [this] { ctl.lv16 = Levels16Type::Vel; };
@@ -1104,21 +1123,21 @@ struct Groovebox::Impl {
         }
         {  // escala de 16 LEVELS TUNE (el jog da la vuelta)
             Field x = mk("scale", "Scale", scaleAbbr(ctl.scale));
-            x.adjust = [this](int d, bool) { setScaleIdx(ctl.scale + d); };
+            x.adjust = [this](int d, Gran g) { setScaleIdx(ctl.scale + enumStep(d, g)); };
             x.setDefault = [this] { setScaleIdx(0); };
             x.norm = [this](double v) { setScaleIdx(std::min(kScaleCount - 1, static_cast<int>(v * kScaleCount))); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("root", "Root", rootName(ctl.root));
-            x.adjust = [this](int d, bool) { setRoot(ctl.root + d); };
+            x.adjust = [this](int d, Gran g) { setRoot(ctl.root + enumStep(d, g)); };
             x.setDefault = [this] { setRoot(0); };
             x.norm = [this](double v) { setRoot(std::min(11, static_cast<int>(v * 12))); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("oct", "Oct", fmt("%+.0f", ctl.oct));
-            x.adjust = [this](int d, bool) { setOct(ctl.oct + d); };
+            x.adjust = [this](int d, Gran g) { setOct(ctl.oct + enumStep(d, g)); };
             x.setDefault = [this] { setOct(0); };
             x.norm = [this](double v) { setOct(std::min(2, static_cast<int>(v * 5)) - 2); };
             f.push_back(std::move(x));
@@ -1130,7 +1149,7 @@ struct Groovebox::Impl {
 
     Field machPresetField() {
         Field x = mk("mach", "Mach", machinePreset(ctl.mach.preset).name);
-        x.adjust = [this](int d, bool) { selectMachinePreset(ctl.mach.preset + d); };
+        x.adjust = [this](int d, Gran g) { selectMachinePreset(ctl.mach.preset + enumStep(d, g)); };
         x.setDefault = [this] { selectMachinePreset(kMachineClean); };
         x.norm = [this](double v) { selectMachinePreset(std::min(kMachineCount - 1, static_cast<int>(v * kMachineCount))); };
         return x;
@@ -1142,9 +1161,9 @@ struct Groovebox::Impl {
         f.push_back(machPresetField());
         {
             Field x = mk("rate", "Rate", fmt("%.0fHz", m.rate));
-            x.adjust = [this](int d, bool fine) {
-                editMachine([&](MachineParams& q) {
-                    q.rate = static_cast<float>(std::round(static_cast<double>(q.rate) + d * (fine ? 1.0 : 10.0)));
+            x.adjust = [this](int d, Gran g) {
+                editMachine([&](MachineParams& q) {  // normal 100 Hz, fino 10, grueso 500
+                    q.rate = static_cast<float>(std::round(static_cast<double>(q.rate) + d * pick(g, 100.0, 10.0, 500.0)));
                 });
             };
             x.setDefault = [this] { editMachine([](MachineParams& q) { q.rate = 44100.0f; }); };
@@ -1158,10 +1177,10 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("bits", "Bits", m.bits == 0 ? std::string("OFF") : std::to_string(m.bits));
-            x.adjust = [this](int d, bool) {
+            x.adjust = [this](int d, Gran g) {
                 editMachine([&](MachineParams& q) {
                     const int idx = q.bits == 0 ? 0 : q.bits - 3;  // 0 = OFF, 1..13 = 4..16 bits
-                    const int n = std::min(std::max(idx + d, 0), 13);
+                    const int n = std::min(std::max(idx + enumStep(d, g), 0), 13);
                     q.bits = n == 0 ? 0 : n + 3;
                 });
             };
@@ -1177,9 +1196,9 @@ struct Groovebox::Impl {
         {
             static const char* const n[3] = {"DROP", "LIN", "HERM"};
             Field x = mk("interp", "Interp", n[std::min(2, static_cast<int>(m.interp))]);
-            x.adjust = [this](int d, bool) {
+            x.adjust = [this](int d, Gran g) {
                 editMachine([&](MachineParams& q) {
-                    q.interp = static_cast<MachineInterp>(std::min(2, std::max(0, static_cast<int>(q.interp) + d)));
+                    q.interp = static_cast<MachineInterp>(std::min(2, std::max(0, static_cast<int>(q.interp) + enumStep(d, g))));
                 });
             };
             x.setDefault = [this] { editMachine([](MachineParams& q) { q.interp = MachineInterp::Herm; }); };
@@ -1190,16 +1209,16 @@ struct Groovebox::Impl {
         }
         {  // lista (ON, OFF): +1 avanza hacia OFF
             Field x = mk("aa", "AA", m.aa ? "ON" : "OFF");
-            x.adjust = [this](int d, bool) { editMachine([&](MachineParams& q) { q.aa = d < 0; }); };
+            x.adjust = [this](int d, Gran) { editMachine([&](MachineParams& q) { q.aa = d < 0; }); };
             x.setDefault = [this] { editMachine([](MachineParams& q) { q.aa = false; }); };
             x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.aa = v < 0.5; }); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("outlp", "OutLP", m.outLpHz <= 0.0f ? std::string("OFF") : fmt("%.0fHz", m.outLpHz));
-            x.adjust = [this](int d, bool fine) {
+            x.adjust = [this](int d, Gran g) {
                 editMachine([&](MachineParams& q) {
-                    const double step = fine ? 25.0 : 250.0;
+                    const double step = pick(g, 250.0, 25.0, 500.0);  // grueso 500 Hz
                     if (q.outLpHz <= 0.0f) {
                         if (d > 0) q.outLpHz = kMachineMinOutLp;
                         return;
@@ -1218,12 +1237,28 @@ struct Groovebox::Impl {
             };
             f.push_back(std::move(x));
         }
+        {  // Q del filtro de salida (0,50..1,00): normal 0,02, fino 0,01, grueso 0,10
+            Field x = mk("outq", "OutQ", fmt("%.2f", m.outQ));
+            x.adjust = [this](int d, Gran g) {
+                editMachine([&](MachineParams& q) {
+                    const double v = std::round((static_cast<double>(q.outQ) + d * pick(g, 0.02, 0.01, 0.10)) * 100.0) / 100.0;
+                    q.outQ = static_cast<float>(std::min(static_cast<double>(kMachineMaxOutQ), std::max(static_cast<double>(kMachineMinOutQ), v)));
+                });
+            };
+            x.setDefault = [this] { editMachine([](MachineParams& q) { q.outQ = kMachineDefaultOutQ; }); };
+            x.norm = [this](double v) {
+                editMachine([&](MachineParams& q) {
+                    q.outQ = static_cast<float>(std::round((kMachineMinOutQ + v * (kMachineMaxOutQ - kMachineMinOutQ)) * 100.0) / 100.0);
+                });
+            };
+            f.push_back(std::move(x));
+        }
         {
             Field x = mk("drive", "Drive", fmt("%.0f%%", m.drive));
-            x.adjust = [this](int d, bool fine) {
+            x.adjust = [this](int d, Gran g) {
                 editMachine([&](MachineParams& q) {
                     q.drive = static_cast<float>(
-                        std::min(100.0, std::max(0.0, std::round(static_cast<double>(q.drive)) + d * (fine ? 1.0 : 5.0))));
+                        std::min(100.0, std::max(0.0, std::round(static_cast<double>(q.drive)) + d * pick(g, 5.0, 1.0, 25.0))));
                 });
             };
             x.setDefault = [this] { editMachine([](MachineParams& q) { q.drive = 0.0f; }); };
@@ -1232,14 +1267,14 @@ struct Groovebox::Impl {
         }
         {  // lista (960, 96); no cambia el preset
             Field x = mk("res", "Res", std::to_string(m.res));
-            x.adjust = [this](int d, bool) { setMachineRes(d > 0 ? 96 : 960); };
+            x.adjust = [this](int d, Gran) { setMachineRes(d > 0 ? 96 : 960); };
             x.setDefault = [this] { setMachineRes(960); };
             x.norm = [this](double v) { setMachineRes(v < 0.5 ? 960 : 96); };
             f.push_back(std::move(x));
         }
         {  // lista (ON, OFF); no cambia el preset
             Field x = mk("dither", "Dither", m.dither ? "ON" : "OFF");
-            x.adjust = [this](int d, bool) { editMachine([&](MachineParams& q) { q.dither = d < 0; }, false); };
+            x.adjust = [this](int d, Gran) { editMachine([&](MachineParams& q) { q.dither = d < 0; }, false); };
             x.setDefault = [this] { editMachine([](MachineParams& q) { q.dither = false; }, false); };
             x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.dither = v < 0.5; }, false); };
             f.push_back(std::move(x));
@@ -1254,7 +1289,7 @@ struct Groovebox::Impl {
         const int sr = smp && smp->sampleRate > 0 ? smp->sampleRate : 1;
         {
             Field x = mk("pad", "Pad", slotLabel(s));
-            x.adjust = [this](int d, bool) { selectPadDelta(d); };
+            x.adjust = [this](int d, Gran g) { selectPadDelta(enumStep(d, g)); };
             x.norm = [this](double v) {
                 ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16));
             };
@@ -1267,10 +1302,10 @@ struct Groovebox::Impl {
         f.push_back(mk("len", "Len", fmt("%.3f", static_cast<double>(frames) / sr), false));
         {
             Field x = mk("tune", "Tune", fmt("%+05.1f", p.tuneSemis));
-            x.adjust = [this, s](int d, bool fine) {
+            x.adjust = [this, s](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
                     q.tuneSemis = static_cast<float>(
-                        std::min(24.0, std::max(-24.0, std::round((q.tuneSemis + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0)));
+                        std::min(24.0, std::max(-24.0, std::round((q.tuneSemis + d * pick(g, 1.0, 0.1, 12.0)) * 10.0) / 10.0)));
                 });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.tuneSemis = 0.0f; }); };
@@ -1281,10 +1316,10 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("vol", "Vol", fmt("%+.1fdB", p.gainDb));
-            x.adjust = [this, s](int d, bool fine) {
+            x.adjust = [this, s](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
                     q.gainDb = static_cast<float>(
-                        std::min(12.0, std::max(-60.0, std::round((q.gainDb + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0)));
+                        std::min(12.0, std::max(-60.0, std::round((q.gainDb + d * pick(g, 1.0, 0.1, 10.0)) * 10.0) / 10.0)));
                 });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.gainDb = 0.0f; }); };
@@ -1296,10 +1331,10 @@ struct Groovebox::Impl {
         {
             const int u = static_cast<int>(std::lround(p.pan * 50.0));
             Field x = mk("pan", "Pan", u == 0 ? std::string("C") : (u < 0 ? "L" : "R") + std::to_string(std::abs(u)));
-            x.adjust = [this, s](int d, bool fine) {
+            x.adjust = [this, s](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
                     const int cu = static_cast<int>(std::lround(q.pan * 50.0));
-                    q.pan = static_cast<float>(std::min(50, std::max(-50, cu + d * (fine ? 1 : 2)))) / 50.0f;
+                    q.pan = static_cast<float>(std::min(50, std::max(-50, cu + d * pick(g, 2, 1, 20)))) / 50.0f;
                 });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.pan = 0.0f; }); };
@@ -1310,7 +1345,7 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("mode", "Mode", p.mode == PadParams::NoteOn ? "NOTEON" : "ONESHOT");
-            x.adjust = [this, s](int d, bool) {
+            x.adjust = [this, s](int d, Gran) {
                 editPad(s, [&](PadParams& q) { q.mode = d > 0 ? PadParams::NoteOn : PadParams::OneShot; });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.mode = PadParams::OneShot; }); };
@@ -1321,15 +1356,15 @@ struct Groovebox::Impl {
         }
         {
             Field x = mk("poly", "Poly", p.poly ? "POLY" : "MONO");
-            x.adjust = [this, s](int d, bool) { editPad(s, [&](PadParams& q) { q.poly = d < 0; }); };
+            x.adjust = [this, s](int d, Gran) { editPad(s, [&](PadParams& q) { q.poly = d < 0; }); };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.poly = true; }); };
             x.norm = [this, s](double v) { editPad(s, [&](PadParams& q) { q.poly = v < 0.5; }); };
             f.push_back(std::move(x));
         }
         {
             Field x = mk("choke", "Choke", p.chokeGroup == 0 ? std::string("OFF") : std::to_string(p.chokeGroup));
-            x.adjust = [this, s](int d, bool) {
-                editPad(s, [&](PadParams& q) { q.chokeGroup = std::min(8, std::max(0, q.chokeGroup + d)); });
+            x.adjust = [this, s](int d, Gran g) {
+                editPad(s, [&](PadParams& q) { q.chokeGroup = std::min(8, std::max(0, q.chokeGroup + enumStep(d, g))); });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.chokeGroup = 0; }); };
             x.norm = [this, s](double v) {
@@ -1350,10 +1385,10 @@ struct Groovebox::Impl {
         auto msField = [&](const EnvDef& ms) {
             Field x = mk(ms.id, ms.label, fmt("%.0fms", p.*ms.m));
             const EnvDef* m = &ms;
-            x.adjust = [this, s, m](int d, bool fine) {
-                editPad(s, [&](PadParams& q) {
+            x.adjust = [this, s, m](int d, Gran g) {
+                editPad(s, [&](PadParams& q) {  // normal 10 ms, fino 1, grueso 100
                     q.*(m->m) = static_cast<float>(
-                        std::min(m->maxv, std::max(0.0, std::round(q.*(m->m) + d * (fine ? 1.0 : m->step)))));
+                        std::min(m->maxv, std::max(0.0, std::round(q.*(m->m) + d * pick(g, m->step, 1.0, m->step * 10.0)))));
                 });
             };
             x.setDefault = [this, s, m] { editPad(s, [&](PadParams& q) { q.*(m->m) = static_cast<float>(m->def); }); };
@@ -1366,9 +1401,9 @@ struct Groovebox::Impl {
         f.push_back(msField(kEnv[1]));
         auto pctField = [&](const char* id, const char* label, float PadParams::*mem, double def) {
             Field x = mk(id, label, fmt("%.0f%%", p.*mem * 100.0f));
-            x.adjust = [this, s, mem](int d, bool fine) {
+            x.adjust = [this, s, mem](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
-                    const double pc = std::round(q.*mem * 100.0) + d * (fine ? 1 : 5);
+                    const double pc = std::round(q.*mem * 100.0) + d * pick(g, 5, 1, 25);
                     q.*mem = static_cast<float>(std::min(100.0, std::max(0.0, pc)) / 100.0);
                 });
             };
@@ -1383,9 +1418,9 @@ struct Groovebox::Impl {
         {
             const std::int64_t en = p.sampleEnd > 0 ? std::min<std::int64_t>(p.sampleEnd, frames) : frames;
             Field x = mk("start", "Start", smp ? fmt("%.3f", static_cast<double>(p.sampleStart) / sr) : std::string("-"));
-            x.adjust = [this, s, frames, sr](int d, bool fine) {
+            x.adjust = [this, s, frames, sr](int d, Gran g) {
                 if (frames <= 0) return;
-                const std::int64_t step = std::max<std::int64_t>(1, fine ? sr / 1000 : sr / 100);
+                const std::int64_t step = std::max<std::int64_t>(1, pick<std::int64_t>(g, sr / 100, sr / 1000, sr / 10));  // 10 ms / 1 ms / 100 ms
                 editPad(s, [&](PadParams& q) {
                     const std::int64_t e = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, frames) : frames;
                     const std::int64_t v = std::min(std::max<std::int64_t>(static_cast<std::int64_t>(q.sampleStart) + d * step, 0),
@@ -1403,9 +1438,9 @@ struct Groovebox::Impl {
             };
             f.push_back(std::move(x));
             Field y = mk("end", "End", smp ? fmt("%.3f", static_cast<double>(en) / sr) : std::string("-"));
-            y.adjust = [this, s, frames, sr](int d, bool fine) {
+            y.adjust = [this, s, frames, sr](int d, Gran g) {
                 if (frames <= 0) return;
-                const std::int64_t step = std::max<std::int64_t>(1, fine ? sr / 1000 : sr / 100);
+                const std::int64_t step = std::max<std::int64_t>(1, pick<std::int64_t>(g, sr / 100, sr / 1000, sr / 10));
                 editPad(s, [&](PadParams& q) {
                     const std::int64_t e = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, frames) : frames;
                     const std::int64_t v = std::min(std::max<std::int64_t>(e + d * step, static_cast<std::int64_t>(q.sampleStart) + 1), frames);
@@ -1428,9 +1463,9 @@ struct Groovebox::Impl {
         {
             static const char* const n[4] = {"OFF", "LP", "HP", "BP"};
             Field x = mk("ftype", "FType", n[std::min(3, static_cast<int>(p.filterType))]);
-            x.adjust = [this, s](int d, bool) {
+            x.adjust = [this, s](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
-                    q.filterType = static_cast<FilterType>(std::min(3, std::max(0, static_cast<int>(q.filterType) + d)));
+                    q.filterType = static_cast<FilterType>(std::min(3, std::max(0, static_cast<int>(q.filterType) + enumStep(d, g))));
                 });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.filterType = FilterType::Off; }); };
@@ -1442,9 +1477,9 @@ struct Groovebox::Impl {
         {
             Field x = mk("cutoff", "Cutoff",
                          p.cutoffHz >= 1000.0f ? fmt("%.1fkHz", p.cutoffHz / 1000.0) : fmt("%.0fHz", p.cutoffHz));
-            x.adjust = [this, s](int d, bool fine) {  // un clic = un tercio de octava (fino: un doceavo)
+            x.adjust = [this, s](int d, Gran g) {  // un clic = un tercio de octava (fino: un doceavo; grueso: una octava)
                 editPad(s, [&](PadParams& q) {
-                    const double hz = static_cast<double>(q.cutoffHz) * std::pow(2.0, d * (fine ? 1.0 : 4.0) / 12.0);
+                    const double hz = static_cast<double>(q.cutoffHz) * std::pow(2.0, d * pick(g, 4.0, 1.0, 12.0) / 12.0);
                     q.cutoffHz = static_cast<float>(std::min(20000.0, std::max(20.0, hz)));
                 });
             };
@@ -1457,10 +1492,10 @@ struct Groovebox::Impl {
         f.push_back(pctField("reso", "Reso", &PadParams::reso, 0.0));
         {
             Field x = mk("fenv", "FEnv", fmt("%+.1foct", p.filterEnvAmt));
-            x.adjust = [this, s](int d, bool fine) {
+            x.adjust = [this, s](int d, Gran g) {
                 editPad(s, [&](PadParams& q) {
                     q.filterEnvAmt = static_cast<float>(
-                        std::min(4.0, std::max(-4.0, std::round((q.filterEnvAmt + d * (fine ? 0.1 : 0.5)) * 10.0) / 10.0)));
+                        std::min(4.0, std::max(-4.0, std::round((q.filterEnvAmt + d * pick(g, 0.5, 0.1, 2.0)) * 10.0) / 10.0)));
                 });
             };
             x.setDefault = [this, s] { editPad(s, [](PadParams& q) { q.filterEnvAmt = 0.0f; }); };
@@ -1480,7 +1515,7 @@ struct Groovebox::Impl {
                 const int m = padParams[static_cast<size_t>(s)].machine;
                 say(std::string("MACH: ") + (m < 0 ? "GLOBAL" : machinePreset(m).name));
             };
-            x.adjust = [this, s, setM](int d, bool) { setM(padParams[static_cast<size_t>(s)].machine + d); };
+            x.adjust = [this, s, setM](int d, Gran g) { setM(padParams[static_cast<size_t>(s)].machine + enumStep(d, g)); };
             x.setDefault = [setM] { setM(kMachineGlobal); };
             x.norm = [setM](double v) { setM(std::min(kMachineCount, static_cast<int>(v * (kMachineCount + 1))) - 1); };
             f.push_back(std::move(x));
@@ -1519,11 +1554,35 @@ struct Groovebox::Impl {
         ctl.focus[static_cast<size_t>(ctl.mode)] = index;
         return true;
     }
-    void adjustAt(int index, int delta, bool fine) {
-        std::vector<Field> f;
-        if (focusIndex(index, f) && f[static_cast<size_t>(index)].adjust) f[static_cast<size_t>(index)].adjust(delta, fine);
+    // Campos numericos continuos: los unicos que aceleran con el jog (no las enumeraciones).
+    static bool accelField(const std::string& id) {
+        static const char* const k[] = {"tempo", "swing", "vol",  "rate",   "outlp", "outq", "drive", "tune",  "pan",
+                                        "atk",   "dec",   "rel",  "sus",    "start", "end",  "velsens", "cutoff", "reso",
+                                        "fenv",  "fdecay"};
+        for (const char* c : k)
+            if (id == c) return true;
+        return false;
     }
-    void adjustFocus(int delta, bool fine) { adjustAt(ctl.focus[static_cast<size_t>(ctl.mode)], delta, fine); }
+    void adjustAt(int index, int delta, Gran g, bool fast = false) {
+        std::vector<Field> f;
+        if (focusIndex(index, f) && f[static_cast<size_t>(index)].adjust) {
+            const Field& x = f[static_cast<size_t>(index)];
+            if (fast && g == Gran::Normal && accelField(x.id)) delta *= kJogAccelMul;
+            x.adjust(delta, g);
+        }
+    }
+    void adjustFocus(int delta, Gran g, bool fast = false) {
+        adjustAt(ctl.focus[static_cast<size_t>(ctl.mode)], delta, g, fast);
+    }
+    // Registra los pasos del jog y dice si van rapido: mas de kJogAccelSteps pasos en kJogAccelWindowNs.
+    bool jogFast(int delta, std::int64_t now) {
+        const int n = std::min(std::abs(delta), 16);
+        for (int k = 0; k < n; ++k) ctl.jogT[static_cast<size_t>(ctl.jogTN++ % 8)] = now;
+        if (ctl.jogTN <= kJogAccelSteps) return false;
+        // el paso (kJogAccelSteps + 1)-esimo mas reciente: si cae dentro de la ventana, hay > kJogAccelSteps pasos
+        const std::int64_t old = ctl.jogT[static_cast<size_t>((ctl.jogTN - 1 - kJogAccelSteps) % 8)];
+        return now - old <= kJogAccelWindowNs;
+    }
     void defaultAt(int index) {
         std::vector<Field> f;
         if (focusIndex(index, f) && f[static_cast<size_t>(index)].setDefault) f[static_cast<size_t>(index)].setDefault();
@@ -1590,10 +1649,10 @@ struct Groovebox::Impl {
         engine.sampler().setPadParams(slot, p);
         tuneShowUntil = clock() + kSec;
     }
-    void tuneJog(int d, bool fine) {
+    void tuneJog(int d, Gran g) {
         const int s = ctl.selectedSlot;
         const double cur = padParams[static_cast<size_t>(s)].tuneSemis;
-        const double v = std::min(24.0, std::max(-24.0, std::round((cur + d * (fine ? 0.1 : 1.0)) * 10.0) / 10.0));
+        const double v = std::min(24.0, std::max(-24.0, std::round((cur + d * pick(g, 1.0, 0.1, 12.0)) * 10.0) / 10.0));
         setTune(s, static_cast<float>(v));
         char b[32];
         if (std::fabs(v - std::round(v)) < 0.05) std::snprintf(b, sizeof b, "TUNE %+d st", static_cast<int>(std::lround(v)));
@@ -1725,6 +1784,11 @@ struct Groovebox::Impl {
 
     // Devuelve true si el evento debe pasar al hilo de UI (ver QItem).
     bool handle(const Event& e, QItem& it) {
+        if (e.kind == EventKind::Button && e.button == Button::JOG_PRESS && e.pressed) {
+            ctl.jogHeld = true;  // la accion de "pulsar" se ejecuta al soltar (y solo si no se giro)
+            ctl.jogTurned = false;
+            ctl.jogShift = shift.load();
+        }
         if (ctl.confirm.kind != 0 && confirmIntercept(e)) return false;
         switch (e.kind) {
             case EventKind::Pad:
@@ -1758,18 +1822,23 @@ struct Groovebox::Impl {
                 }
                 return false;
             }
-            case EventKind::Jog:
-                if (ctl.tapHeld) {  // TAP + jog = BPM en cualquier pagina (con SHIFT, +-0,1)
-                    const std::int64_t t = clock();
-                    doSetBpm(currentBpm(t) + static_cast<double>(e.delta) * (shift.load() ? 0.1 : 1.0), t);
+            case EventKind::Jog: {
+                if (e.delta != 0 && ctl.jogHeld) ctl.jogTurned = true;  // girar con el jog pulsado: no es una pulsacion
+                const bool sh = shift.load();
+                const Gran g = sh ? Gran::Fine : (ctl.jogHeld ? Gran::Coarse : Gran::Normal);
+                const std::int64_t t = clock();
+                const bool fast = jogFast(e.delta, t);
+                if (ctl.tapHeld) {  // TAP + jog = BPM en cualquier pagina (SHIFT +-0,1; jog pulsado +-10)
+                    doSetBpm(currentBpm(t) + static_cast<double>(e.delta) * pick(g, 1.0, 0.1, 10.0), t);
                 } else if (ctl.tuneHeld) {
-                    tuneJog(e.delta, shift.load());
+                    tuneJog(e.delta, g);
                 } else if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
-                    brJogLocked(e.delta, shift.load());
+                    brJogLocked(e.delta, sh || ctl.jogHeld);  // SHIFT o jog pulsado: de 8 en 8
                 } else {
-                    adjustFocus(e.delta, shift.load());
+                    adjustFocus(e.delta, g, fast);
                 }
                 return false;
+            }
             case EventKind::Strip:
                 if (ctl.quantHeld || ctl.repeatHeld) {  // elegir grid, no afinar
                     if (ctl.quantHeld) ctl.quantStripTouched = true;
@@ -1879,6 +1948,20 @@ struct Groovebox::Impl {
             repeatHeld = ctl.repeatHeld;
             return false;
         }
+        if (b == Button::JOG_PRESS) {  // pulsar el jog actua AL SOLTAR, y solo si no se giro mientras estaba pulsado
+            if (e.pressed || !ctl.jogHeld) return false;
+            ctl.jogHeld = false;
+            if (ctl.jogTurned) return false;
+            if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
+                if (ctl.jogShift) brTogglePreviewLocked();
+                else brPressLocked();
+            } else if (ctl.jogShift) {
+                defaultAt(ctl.focus[static_cast<size_t>(ctl.mode)]);
+            } else {
+                enterFocus();
+            }
+            return false;
+        }
         if (!e.pressed) return false;
         switch (b) {
             case Button::PLAY:
@@ -1910,7 +1993,7 @@ struct Groovebox::Impl {
             case Button::PLUS:
             case Button::MINUS:  // +-1 paso sobre el campo con foco (Loop solo parado: lo comprueba el campo)
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brSetRootLocked(br.rootIdx + (b == Button::PLUS ? 1 : -1));
-                else adjustFocus(b == Button::PLUS ? 1 : -1, sh);
+                else adjustFocus(b == Button::PLUS ? 1 : -1, sh ? Gran::Fine : Gran::Normal);
                 break;
             case Button::NUDGE_LEFT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brUpLocked();
@@ -1919,16 +2002,6 @@ struct Groovebox::Impl {
             case Button::NUDGE_RIGHT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brEnterLocked();
                 else moveFocus(1);
-                break;
-            case Button::JOG_PRESS:
-                if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
-                    if (sh) brTogglePreviewLocked();
-                    else brPressLocked();
-                } else if (sh) {
-                    defaultAt(ctl.focus[static_cast<size_t>(ctl.mode)]);
-                } else {
-                    enterFocus();
-                }
                 break;
             case Button::MAIN:
                 if (sh) askSaveLocked();  // SHIFT + MAIN: guardar en cualquier pagina (confirmacion con el jog)
@@ -2558,6 +2631,7 @@ struct Groovebox::Impl {
                 s.machine.drive = m.drive;
                 s.machine.res = m.res;
                 s.machine.dither = m.dither;
+                s.machine.outq = m.outQ;
             }
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             fillBrowseStatusLocked(s.browse);
@@ -2994,11 +3068,20 @@ struct Groovebox::Impl {
         }
         switch (e.kind) {
             case EventKind::Button:
-                if (e.button == Button::SHIFT || e.button == Button::TOUCH_STRIP_TOUCH || !e.pressed) return false;
-                if (e.button == Button::JOG_PRESS && !shift.load()) {
-                    runConfirmLocked();
-                    return true;
+                if (e.button == Button::SHIFT || e.button == Button::TOUCH_STRIP_TOUCH) return false;
+                if (e.button == Button::JOG_PRESS) {  // el "OK" es soltar el jog sin haberlo girado
+                    if (e.pressed) return false;
+                    if (ctl.jogHeld && !ctl.jogTurned) {
+                        if (!ctl.jogShift) {
+                            ctl.jogHeld = false;
+                            runConfirmLocked();
+                            return true;
+                        }
+                        cancelConfirmLocked();  // SHIFT + jog: cancela y sigue como "valor por defecto"
+                    }
+                    return false;
                 }
+                if (!e.pressed) return false;
                 cancelConfirmLocked();
                 return false;
             case EventKind::Jog:
@@ -3031,6 +3114,7 @@ struct Groovebox::Impl {
         f.d(ctl.mach.drive);
         f.u(static_cast<std::uint64_t>(ctl.mach.res));
         f.u(ctl.mach.dither ? 1 : 0);
+        f.d(ctl.mach.outQ);
         for (size_t i = 0; i < ctl.muted.size(); ++i) f.u(ctl.muted[i] ? i + 1 : 0);
         f.u(est.seqRevision);
         f.u(est.eventCount);
@@ -3498,7 +3582,7 @@ void Groovebox::focusField(int index) {
 }
 void Groovebox::adjustField(int index, int delta, bool fine) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
-    p_->adjustAt(index, delta, fine);
+    p_->adjustAt(index, delta, fine ? Gran::Fine : Gran::Normal);
 }
 void Groovebox::fieldDefault(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

@@ -208,7 +208,7 @@ private:
         SvfCoef aaC1, aaC2;
         SvfState aaL1, aaL2, aaR1, aaR2;
         bool oRun = false;           // filtro de salida en marcha
-        float oLog2 = 0.0f, oLastLog2 = -1.0f;
+        float oLog2 = 0.0f, oLastLog2 = -1.0f, oLastQ = 0.0f;
         SvfCoef oC;
         SvfState oL, oR;
         bool dRun = false;

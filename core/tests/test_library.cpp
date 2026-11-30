@@ -358,7 +358,7 @@ TEST(project_save_load_roundtrip_exact) {
     CHECK_EQ(o.version, kProjectVersion);
     CHECK_EQ(o.version, 2);
     CHECK(o.machine.preset == 1 && o.machine.rate == 26040.0f && o.machine.bits == 12 &&
-          o.machine.interp == MachineInterp::Drop && !o.machine.aa && o.machine.outLpHz == 13000.0f &&
+          o.machine.interp == MachineInterp::Drop && !o.machine.aa && o.machine.outLpHz == 14500.0f &&
           o.machine.drive == 15.0f && o.machine.res == 96 && o.machine.dither);
     CHECK_EQ(o.events.size(), d.events.size());
     for (size_t i = 0; i < o.events.size() && i < d.events.size(); ++i) {
