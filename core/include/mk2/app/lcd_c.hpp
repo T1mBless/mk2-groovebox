@@ -78,6 +78,17 @@ struct Model {
     int riL = 0, riR = 0, riThr = 0;       // medidores y linea del umbral, 0..100 (-60..0 dBFS)
     int riDev = 1;                         // dispositivo (1-based)
     std::vector<std::uint8_t> riWave;      // 0..255 por columna (onda de lo grabado)
+    // Paginas SEQ / STEP / NEXT SEQ / SONG (M5-A)
+    std::array<std::array<std::uint8_t, 16>, 6> sqGrid{};  // SEQ: 6 pistas x 16 pasos (0 vacio, 1 evento, 2 acento)
+    std::array<std::string, 6> sqNames{};                  // etiqueta de cada pista ("A06")
+    int sqHead = -1;                                       // celda del cabezal (SEQ y STEP), -1 = ninguna
+    std::array<std::uint8_t, 16> stSteps{};                // STEP: los 16 pasos del pad en edicion (0, 1, 2)
+    int nsCur = -1, nsNext = -1;                           // NEXT SEQ: actual y en cola (0..15)
+    std::array<bool, 16> nsUsed{};                         // NEXT SEQ: secuencias con eventos
+    int nsPx = 0;                                          // posicion en el loop, 0..154
+    std::string nsCurName, nsNextName;
+    std::vector<std::string> sgLines;                      // SONG: hasta 5 lineas
+    int sgSel = -1, sgPlay = -1;                           // fila del paso en edicion (inverso) y del que suena
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -97,7 +108,10 @@ struct Model {
                seStartLeft == o.seStartLeft && seEndRight == o.seEndRight && seMarkPx == o.seMarkPx &&
                seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt &&
                riState == o.riState && riTime == o.riTime && riL == o.riL && riR == o.riR && riThr == o.riThr &&
-               riDev == o.riDev && riWave == o.riWave;
+               riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
+               stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
+               nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
+               sgPlay == o.sgPlay;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -277,6 +291,7 @@ inline void drawMain(Ctx& c, const Model& m) {
         const std::string v = "VOL " + val(m, "vol");
         if (focused(m, "loop")) inv(c, 2, 62, l);
         else c.fb.drawText(2, 62, l, c.ink, 1);
+        if (find(m, "seq")) seg(c, 50, 62, "S" + val(m, "seq"), focused(m, "seq"));
         const int vx = 158 - Framebuffer::textWidth(v, 1);
         if (focused(m, "vol")) inv(c, vx, 62, v);
         else c.fb.drawText(vx, 62, v, c.ink, 1);
@@ -510,6 +525,112 @@ inline void drawRecIn(Ctx& c, const Model& m) {
     }
 }
 
+// Pagina SEQ: minirejilla de 6 pistas x 16 pasos con el cabezal y dos filas de campos.
+inline void drawSeq(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    for (int row = 0; row < 6; ++row) {
+        const int y = 12 + row * 7;
+        c.fb.drawText(2, y, mk2playui::fitText(m.sqNames[static_cast<size_t>(row)], 1, 24), c.ink, 1);
+        for (int k = 0; k < 16; ++k) {
+            const int x = 28 + k * 8;
+            const std::uint8_t v = m.sqGrid[static_cast<size_t>(row)][static_cast<size_t>(k)];
+            if (v) c.fb.fillRect(x, y, 6, 5, c.ink);
+            else c.fb.hline(x + 2, y + 2, 2, c.ink);
+            if (v == 2) c.fb.setPixel(x + 3, y + 2, c.bg);
+        }
+    }
+    if (m.sqHead >= 0 && m.sqHead < 16) c.fb.fillRect(28 + m.sqHead * 8, 54, 6, 2, c.ink);
+    {
+        int x = 2;
+        x += seg(c, x, 58, "S" + val(m, "seq"), focused(m, "seq"));
+        x += seg(c, x, 58, "L" + val(m, "len"), focused(m, "len"));
+        x += seg(c, x, 58, "B" + val(m, "bar"), focused(m, "bar"));
+        seg(c, x, 58, "G" + val(m, "grid"), focused(m, "grid"));
+    }
+    {
+        int x = 2;
+        x += seg(c, x, 64, "CP" + val(m, "copy"), focused(m, "copy"));
+        x += seg(c, x, 64, "CLR", focused(m, "clear"));
+        x += seg(c, x, 64, "EXP", focused(m, "export"));
+        seg(c, x, 64, "X" + val(m, "exloops"), focused(m, "exloops"));
+    }
+}
+
+// Pagina STEP: la fila de 16 pasos del pad en edicion (alto = acento, bajo = paso, linea = vacio) con el cabezal.
+inline void drawStep(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    for (int k = 0; k < 16; ++k) {
+        const int x = 8 + k * 9;
+        const std::uint8_t v = m.stSteps[static_cast<size_t>(k)];
+        if (v == 2) c.fb.fillRect(x, 14, 8, 16, c.ink);
+        else if (v == 1) c.fb.fillRect(x, 20, 8, 10, c.ink);
+        else c.fb.hline(x, 29, 8, c.ink);
+        if (k % 4 == 0) c.fb.drawText(x, 33, std::to_string(k + 1), c.ink, 1);
+    }
+    if (m.sqHead >= 0 && m.sqHead < 16) c.fb.fillRect(8 + m.sqHead * 9, 42, 8, 2, c.ink);
+    {
+        int x = 2;
+        x += seg(c, x, 49, "PAD " + val(m, "stepPad"), focused(m, "stepPad"));
+        x += seg(c, x, 49, "B" + val(m, "bar"), focused(m, "bar"));
+        seg(c, x, 49, "G" + val(m, "grid"), focused(m, "grid"));
+    }
+    {
+        int x = 2;
+        x += seg(c, x, 59, "V" + val(m, "svel"), focused(m, "svel"));
+        x += seg(c, x, 59, val(m, "svelmode"), focused(m, "svelmode"));
+        seg(c, x, 59, "LEN" + val(m, "len"), focused(m, "len"));
+    }
+}
+
+// Pagina NEXT SEQ: actual, siguiente, posicion en el loop y las 16 secuencias.
+inline void drawNextSeq(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    char b[48];
+    std::snprintf(b, sizeof b, "NOW %02d %s", m.nsCur + 1, m.nsCurName.c_str());
+    c.fb.drawText(2, 14, mk2playui::fitText(b, 1, 154), c.ink, 1);
+    if (m.nsNext >= 0) std::snprintf(b, sizeof b, "NEXT %02d %s", m.nsNext + 1, m.nsNextName.c_str());
+    else std::snprintf(b, sizeof b, "NEXT --");
+    c.fb.drawText(2, 24, mk2playui::fitText(b, 1, 154), c.ink, 1);
+    c.fb.drawRect(2, 34, 156, 6, c.ink);
+    if (m.nsPx > 0) c.fb.fillRect(3, 35, std::min(m.nsPx, 154), 4, c.ink);
+    for (int i = 0; i < 16; ++i) {
+        const int x = 2 + (i % 8) * 19, y = 45 + (i / 8) * 13;
+        const bool cur = i == m.nsCur, nxt = i == m.nsNext;
+        std::snprintf(b, sizeof b, "%02d", i + 1);
+        if (cur) c.fb.fillRect(x, y, 18, 11, c.ink);
+        else if (m.nsUsed[static_cast<size_t>(i)] || nxt) c.fb.drawRect(x, y, 18, 11, c.ink);
+        if (nxt && !cur) c.fb.drawRect(x + 1, y + 1, 16, 9, c.ink);
+        c.fb.drawText(x + 3, y + 2, b, cur ? c.bg : c.ink, 1);
+    }
+}
+
+// Pagina SONG: lista de pasos (5 lineas), el paso en edicion en inverso y el que suena con ">".
+inline void drawSong(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    for (int i = 0; i < 5 && i < static_cast<int>(m.sgLines.size()); ++i) {
+        const int y = 12 + i * 8;
+        const bool sel = i == m.sgSel;
+        if (sel) c.fb.fillRect(0, y - 1, 160, 9, c.ink);
+        const Rgb col = sel ? c.bg : c.ink;
+        if (i == m.sgPlay) c.fb.drawText(2, y, ">", col, 1);
+        c.fb.drawText(10, y, mk2playui::fitText(m.sgLines[static_cast<size_t>(i)], 1, 146), col, 1);
+    }
+    {
+        int x = 2;
+        x += seg(c, x, 54, "ST" + val(m, "step"), focused(m, "step"));
+        x += seg(c, x, 54, "SQ" + val(m, "sseq"), focused(m, "sseq"));
+        seg(c, x, 54, "R" + val(m, "reps"), focused(m, "reps"));
+    }
+    {
+        int x = 2;
+        x += seg(c, x, 63, "INS", focused(m, "insert"));
+        x += seg(c, x, 63, "DEL", focused(m, "delete"));
+        x += seg(c, x, 63, val(m, "songmode") == "ON" ? "SNG+" : "SNG-", focused(m, "songmode"));
+        x += seg(c, x, 63, val(m, "songloop") == "ON" ? "LP+" : "LP-", focused(m, "songloop"));
+        seg(c, x, 63, "EXP", focused(m, "export"));
+    }
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -530,6 +651,10 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (m.mode == Mode::Browse) detail::drawBrowse(c, m);
     else if (m.mode == Mode::SampleEdit && !m.fields.empty()) detail::drawSample(c, m);
     else if (m.mode == Mode::RecIn && !m.fields.empty()) detail::drawRecIn(c, m);
+    else if (m.mode == Mode::SeqEdit && !m.fields.empty()) detail::drawSeq(c, m);
+    else if (m.mode == Mode::StepSeq && !m.fields.empty()) detail::drawStep(c, m);
+    else if (m.mode == Mode::NextSeq && !m.fields.empty()) detail::drawNextSeq(c, m);
+    else if (m.mode == Mode::Song && !m.fields.empty()) detail::drawSong(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

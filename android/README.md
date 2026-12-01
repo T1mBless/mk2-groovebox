@@ -254,6 +254,25 @@ Decisiones:
   cuenta previa, monitor (con micrófono interno avisa de realimentación y sugiere auriculares), TRIM, NORM y minirejilla de destino
   con bancos A–H (`dest` por delta). Suposiciones: `gain` en dB (-24..+24), `thresh` en dB, `monvol` en dB (-40..+6) y `dest`/`lastSlot` slots
   absolutos; `recPeaks` devuelve solo lo grabado hasta ahora (la onda ocupa `seconds/maxSeconds` del ancho).
+- **Secuenciador (M5-B)**: `statusJson.seq` -> `SeqInfo` (current, next, used/lengths/names x16, ppq, loopTicks, revision, song, songPos/songRep,
+  stepPad/stepBar/stepGrid, export*; índices de secuencia 0..15, `stepPad` = slot absoluto). El cabezal `seq.tick` va aparte en `Mk2Ui.seqTick`
+  (se lee al dibujar). Los eventos (`seqEvents`, bloques de 7) se piden a todo el loop solo cuando cambia `current|revision|loopTicks` y se
+  guardan en `Mk2Ui.seqEvents` (`SeqEventsEffect`). Piezas comunes en `ui/components/SeqWidgets.kt` (chips de secuencia, modal dentro del LCD,
+  diálogos COPIAR A… / LIMPIAR / EXPORTAR con progreso y ruta).
+  - **SEQ EDIT** (`SequenceScreen.kt`, modo `seq`): rejilla de pads x pasos en dos Canvas (celdas + cabezal), regla con el paso actual, barra superior con
+    Seq 01..16 (actual inversa, siguiente parpadeando, `*` = con contenido), LEN -/+ (`seqSetLength`), GRID < > (local, 1/4..1/32T), + PISTA, COPIAR A…,
+    LIMPIAR, EXPORTAR y selector de compás 1..N + LOOP (zoom). Filas = pads con eventos + el seleccionado + los añadidos; nombre (tocar = seleccionar) y M
+    (`toggleSlotMute`). Golpe en el color de la familia, velocity = altura. Gestos: tocar vacía = `eventAdd` (vel 100, dur 1 paso); tocar llena =
+    `eventRemove`; arrastre vertical en llena = `eventSetVel` en vivo (cada 80 ms y al soltar); pulsación larga + arrastre horizontal = `eventMove` al soltar;
+    arrastre horizontal en vacías = pinta (un `eventAdd` por celda, un solo gesto); arrastre vertical en vacías desplaza las pistas. Lo tocado se ve al instante
+    (`pending`) hasta que llegan los eventos nuevos.
+  - **NEXT SEQ** (`NextSeqScreen.kt`, modo `nextseq`): LCD "ACTUAL 02 · NEXT 05" + barra de posición; 16 botones 4x4 (disposición de pads del MK2) con número,
+    nombre y estado (ACTUAL verde, EN COLA ámbar parpadeando, con contenido, VACÍA); tocar = `seqSelect`.
+  - **SONG** (`SongScreen.kt`, modo `song`): lista de pasos con el que suena en vídeo inverso (`songPos`, "REP r/n"), SONG ON/OFF y LOOP ON/OFF
+    (`songSetMode/Loop`), SEQ y REPS -/+ (`songSet`), AÑADIR / INSERTAR / BORRAR PASO (`songInsert/songRemove`), duración estimada (sum(compases x 4 x reps) a
+    BPM actual) y EXPORTAR SONG (`exportWav("song", 1)`).
+  - **STEP** (modo `step`): `PageScreen` genérica + `StepRow.kt` bajo el LCD: 16 pasos del pad `stepPad` en la página `stepBar` (16 pasos de `stepGrid`);
+    tocar = `eventAdd`/`eventRemove` en `stepBar*16*paso + i*paso`.
 - Pendiente: OVER DUB real (ahora llama a `toggleRecord`), nombre de kit en "Pgm" (se muestra "A kit").
 
 Fuentes (licencia SIL OFL 1.1, textos en `app/src/main/assets/licenses/`): VT323 (The VT323 Project Authors) e

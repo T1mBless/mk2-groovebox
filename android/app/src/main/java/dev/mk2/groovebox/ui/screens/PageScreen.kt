@@ -72,6 +72,7 @@ fun PageScreen(ui: Mk2Ui, page: PageState, modifier: Modifier = Modifier) {
                     }
                     LcdConfirmBand(ui)
                 }
+                if (page.mode == "step") StepRow(ui, Modifier.fillMaxWidth().padding(horizontal = 14.dp))
                 PageFKeys(ui, page)
             }
             if (program) ProgramSide(ui, page, Modifier.width(430.dp).fillMaxHeight())
@@ -316,4 +317,11 @@ private fun PageScreenMachinePreview() {
 private fun PageScreenEmptyPreview() {
     val ui = remember { Mk2Ui(FakeBackend) }
     PreviewChassis { PageScreen(ui, PageState("mixer", "MIXER"), Modifier.fillMaxSize()) }
+}
+
+@Preview(widthDp = 1280, heightDp = 800)
+@Composable
+private fun PageScreenStepPreview() {
+    val ui = remember { previewSeqUi(FakeData.seqStatusJson("step", tick = 960)) }
+    PreviewChassis { PageScreen(ui, ui.core.page!!, Modifier.fillMaxSize()) }
 }

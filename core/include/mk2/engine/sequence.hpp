@@ -17,7 +17,10 @@ constexpr uint32_t kTicksPerBar = kPpq * kBeatsPerBar;  // 3840
 constexpr uint32_t kMaxSeqEvents = 8192;
 
 constexpr int kMinLengthBars = 1;
-constexpr int kMaxLengthBars = 8;
+constexpr int kMaxLengthBars = 32;  // longitudes validas: 1, 2, 4, 8, 16 y 32 compases
+constexpr int kSequenceCount = 16;  // secuencias del Engine (memoria preasignada para todas)
+constexpr int kMaxSongSteps = 64;   // pasos de la song
+constexpr int kMaxSongReps = 16;    // repeticiones por paso
 constexpr int kDefaultLengthBars = 2;
 constexpr double kMinTempo = 30.0;
 constexpr double kMaxTempo = 300.0;
@@ -85,6 +88,8 @@ public:
     // Copias sin reservar (solo mueven los `size()` eventos usados).
     void copyFrom(const Sequence& o);
     uint32_t copyTo(SeqEvent* dst, uint32_t capacity) const;  // devuelve cuántos copió
+    // Copia los eventos con from <= tick < to (la secuencia está ordenada: un tramo contiguo).
+    uint32_t copyRangeTo(SeqEvent* dst, uint32_t capacity, uint32_t from, uint32_t to) const;
     // Sustituye el contenido; ordena (estable) si hace falta y descarta lo que exceda la capacidad.
     // Devuelve cuántos eventos quedaron.
     uint32_t assign(const SeqEvent* src, uint32_t n);

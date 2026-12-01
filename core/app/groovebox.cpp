@@ -12,6 +12,9 @@
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <ctime>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -64,6 +67,8 @@ const char* controlsHelp() {
            "  FULL LEVEL      velocity fija 127\n"
            "  PLAY / PLAY START / STOP / RECORD / OVERDUB  transporte (como siempre)\n"
            "  UNDO            deshace (hasta 16 niveles); SHIFT + UNDO = rehace; SHIFT + ERASE = borra la secuencia\n"
+           "  SEQ/STEP/NEXT SEQ/SONG  (MODE + pad 6 / 7 / 12 / 8) secuencias, pasos (pads = pasos, SHIFT + pad = acento,\n"
+           "                  < > = pagina, SHIFT + < > = foco), cola de secuencias con los pads y song; el jog en `seq` cambia de secuencia\n"
            "  TAP TEMPO       marca el tempo; SHIFT + TAP = click Off -> Rec -> On\n"
            "  QUANTIZE        activa/desactiva el quantize de grabacion\n"
            "  NOTE REPEAT     mantenido = repeat; SHIFT + NOTE REPEAT = fijo/libre\n"
@@ -259,11 +264,11 @@ Grid stripToGrid(int pos14) {
 }
 
 int nextBars(int cur, int dir) {
-    static const int v[4] = {1, 2, 4, 8};
+    static const int v[6] = {1, 2, 4, 8, 16, 32};
     int i = 0;
-    for (int k = 0; k < 4; ++k)
+    for (int k = 0; k < 6; ++k)
         if (v[k] == cur) i = k;
-    return v[std::min(std::max(i + dir, 0), 3)];
+    return v[std::min(std::max(i + dir, 0), 5)];
 }
 
 std::string slotLabel(int slot) {
@@ -468,7 +473,7 @@ struct RecUndo {
     Rgb hue;
 };
 
-enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop };
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop, Export };
 struct Job {
     JobKind kind = JobKind::List;
     std::string id, name;
@@ -506,7 +511,6 @@ struct Ctl {
     Grid qGrid = Grid::Q16;  // grid de quantize
     Grid rGrid = Grid::Q16;  // grid de note repeat (el strip del MK2 fija ambos)
     ClickMode click = ClickMode::RecOnly;
-    int bars = kDefaultLengthBars;
     double bpm = kDefaultTempo;
     std::int64_t bpmAt = 0;  // reloj de la última edición de BPM
     std::array<int, 16> lastPressure{};
@@ -543,6 +547,23 @@ struct Ctl {
     bool bakeNorm = false;
     int bakeQual = 0;
     RecParams rp;  // pagina REC IN
+    // Varias secuencias, STEP, SONG y exportar (M5-A)
+    std::array<std::string, kSequenceCount> seqNames;  // nombres ("SEQ01"...)
+    std::array<int, kSequenceCount> seqBars{};         // espejo de las longitudes (el Engine las aplica por la cola)
+    int seqWant = -1;                                  // ultima secuencia pedida que el Engine aun no ha publicado
+    int viewPage = 0;                                  // pagina de 16 pasos visible (SEQ y STEP)
+    Grid viewGrid = Grid::Q16;
+    std::uint32_t viewGen = 0;                         // generacion pedida de la vista del Engine
+    int stepSlot = -1;                                 // pad en edicion de STEP (-1 = el seleccionado)
+    int svel = 100;
+    bool svelHit = false;
+    int copyDst = -1;                                  // destino del COPY de SEQ (-1 = la siguiente)
+    int exLoops = 1;
+    std::vector<SongStep> song;                        // espejo de la song del Engine
+    bool songMode = false, songLoop = false;
+    int songCur = 0;                                   // paso en edicion
+    std::array<int, 6> recent{{-1, -1, -1, -1, -1, -1}};  // ultimos slots tocados, el mas reciente primero
+    std::string exportPath;
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -590,6 +611,9 @@ struct PageSnap {
     int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
     std::array<bool, kSlots> muted{}, noteOn{};
     PadParams selParams;
+    lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
+    bool blink = false;
+    Rgb stepHue;          // color del pad en edicion de STEP
     std::string confirm;  // texto de la confirmacion pendiente ("" = ninguna)
     BrowseLcd bl;
     // Pagina SAMPLE
@@ -660,6 +684,12 @@ struct Groovebox::Impl {
         ctl = Ctl{};
         ctl.bpm = opt.bpm > 0.0 ? opt.bpm : kDefaultTempo;
         ctl.lastPressure.fill(-1);
+        for (int i = 0; i < kSequenceCount; ++i) {
+            char nm[16];
+            std::snprintf(nm, sizeof nm, "SEQ%02d", i + 1);
+            ctl.seqNames[static_cast<size_t>(i)] = nm;
+            ctl.seqBars[static_cast<size_t>(i)] = kDefaultLengthBars;
+        }
     }
 
     void applyEngineDefaults() {
@@ -784,6 +814,7 @@ struct Groovebox::Impl {
 
     // Golpe desde la UI anfitriona (ctlMu tomado): `padIdx` es el pad 0..15 que destella.
     void hostHit(int target, int padIdx, int v, const HitMods& mods) {
+        noteRecentLocked(target);
         engine.padDown(target, static_cast<std::uint8_t>(v), mods, clock());
         noteHit(target, v);
         QItem it;
@@ -1127,13 +1158,15 @@ struct Groovebox::Impl {
     }
 
     void setLoopBars(int bars) {
-        if (bars == ctl.bars) return;
-        if (isRunning()) {
+        const EngineStatus st = engine.snapshotStatus();
+        const int idx = seqBelievedLocked(st);
+        if (bars == ctl.seqBars[static_cast<size_t>(idx)]) return;
+        if (st.transport != Transport::Stopped) {
             say("STOP FIRST");
             return;
         }
-        ctl.bars = bars;
-        engine.setLengthBars(bars);
+        ctl.seqBars[static_cast<size_t>(idx)] = bars;
+        engine.setSequenceLength(idx, bars);
         say("LEN " + std::to_string(bars) + (bars == 1 ? " BAR" : " BARS"));
     }
     void selectSlotLocked(int slot) {
@@ -1173,12 +1206,16 @@ struct Groovebox::Impl {
             f.push_back(std::move(x));
         }
         {
-            Field x = mk("loop", "Loop", std::to_string(ctl.bars));
-            x.adjust = [this](int d, Gran g) { setLoopBars(nextBars(ctl.bars, enumStep(d, g))); };
+            const int curBars = ctl.seqBars[static_cast<size_t>(seqBelievedLocked(engine.snapshotStatus()))];
+            Field x = mk("loop", "Loop", std::to_string(curBars));
+            x.adjust = [this](int d, Gran g) {
+                const int cb = ctl.seqBars[static_cast<size_t>(seqBelievedLocked(engine.snapshotStatus()))];
+                setLoopBars(nextBars(cb, enumStep(d, g)));
+            };
             x.setDefault = [this] { setLoopBars(kDefaultLengthBars); };
             x.norm = [this](double v) {
-                static const int b[4] = {1, 2, 4, 8};
-                setLoopBars(b[std::min(3, static_cast<int>(v * 4))]);
+                static const int b[6] = {1, 2, 4, 8, 16, 32};
+                setLoopBars(b[std::min(5, static_cast<int>(v * 6))]);
             };
             f.push_back(std::move(x));
         }
@@ -1254,6 +1291,7 @@ struct Groovebox::Impl {
         {  // maquina de muestreo global
             f.push_back(machPresetField());
         }
+        f.push_back(seqSelectField());  // al final: no mueve los indices anteriores
     }
 
     Field machPresetField() {
@@ -1388,6 +1426,695 @@ struct Groovebox::Impl {
             x.norm = [this](double v) { editMachine([&](MachineParams& q) { q.dither = v < 0.5; }, false); };
             f.push_back(std::move(x));
         }
+    }
+
+    // =========================================================================
+    // Varias secuencias, STEP, NEXT SEQ, SONG y exportar (M5-A). Todo con ctlMu tomado salvo jobExport.
+    // =========================================================================
+    static std::string seqNum(int i) {
+        char b[8];
+        std::snprintf(b, sizeof b, "%02d", i + 1);
+        return b;
+    }
+    void noteRecentLocked(int slot) {
+        if (slot < 0 || slot >= kSlots) return;
+        int pos = static_cast<int>(ctl.recent.size()) - 1;
+        for (size_t i = 0; i < ctl.recent.size(); ++i)
+            if (ctl.recent[i] == slot) pos = static_cast<int>(i);
+        for (int i = pos; i > 0; --i) ctl.recent[static_cast<size_t>(i)] = ctl.recent[static_cast<size_t>(i - 1)];
+        ctl.recent[0] = slot;
+    }
+
+    // Secuencia pedida pero aun no publicada por el Engine: se descarta cuando ya la ha alcanzado o puesto en cola.
+    void seqReconcileLocked(const EngineStatus& st) {
+        if (ctl.seqWant < 0) return;
+        if ((st.curSeq == ctl.seqWant && st.nextSeq < 0) || st.nextSeq == ctl.seqWant) ctl.seqWant = -1;
+    }
+    static bool seqRunning(const EngineStatus& st) {
+        return st.transport == Transport::Playing || st.transport == Transport::Recording;
+    }
+    // Secuencia activa (cur) y en cola (next) tal como las ve el usuario, adelantando lo que el Engine aun no ha publicado.
+    void seqShownLocked(const EngineStatus& st, int& cur, int& next) {
+        seqReconcileLocked(st);
+        cur = st.curSeq;
+        next = st.nextSeq;
+        if (ctl.seqWant >= 0) {
+            if (seqRunning(st)) next = ctl.seqWant != st.curSeq ? ctl.seqWant : -1;
+            else {
+                cur = ctl.seqWant;
+                next = -1;
+            }
+        }
+    }
+    // Indice de la secuencia sobre la que actuan las ediciones de longitud.
+    int seqBelievedLocked(const EngineStatus& st) {
+        int cur, next;
+        seqShownLocked(st, cur, next);
+        return cur;
+    }
+    void selectSeqLocked(int idx) {
+        idx = std::min(std::max(idx, 0), kSequenceCount - 1);
+        const EngineStatus st = engine.snapshotStatus();
+        seqReconcileLocked(st);
+        engine.selectSequence(idx);
+        ctl.seqWant = idx;
+        say((seqRunning(st) && idx != st.curSeq ? "NEXT " : "SEQ ") + seqNum(idx));
+    }
+    void seqAdjustLocked(int d) {
+        const EngineStatus st = engine.snapshotStatus();
+        seqReconcileLocked(st);
+        const int base = ctl.seqWant >= 0 ? ctl.seqWant : (st.nextSeq >= 0 ? st.nextSeq : st.curSeq);
+        selectSeqLocked(base + d);
+    }
+    std::string seqFieldValueLocked() {
+        const EngineStatus st = engine.snapshotStatus();
+        int cur, next;
+        seqShownLocked(st, cur, next);
+        std::string v = seqNum(cur) + (st.seqEventCount[static_cast<size_t>(cur)] > 0 ? "*" : "");
+        if (next >= 0) v += ">" + seqNum(next);
+        return v;
+    }
+    void seqCopyLocked(int src, int dst) {
+        if (src < 0 || src >= kSequenceCount || dst < 0 || dst >= kSequenceCount) return;
+        if (src == dst) {
+            say("COPY SAME SEQ");
+            return;
+        }
+        engine.copySequence(src, dst);
+        ctl.seqBars[static_cast<size_t>(dst)] = ctl.seqBars[static_cast<size_t>(src)];
+        ctl.seqNames[static_cast<size_t>(dst)] = ctl.seqNames[static_cast<size_t>(src)];
+        say("COPIED " + seqNum(src) + ">" + seqNum(dst));
+    }
+    void seqClearLocked(int idx) {
+        if (idx < 0 || idx >= kSequenceCount) return;
+        engine.clearSequence(idx);
+        say("CLEARED " + seqNum(idx));
+    }
+    int copyDstLocked(int src) const { return ctl.copyDst >= 0 ? ctl.copyDst : (src + 1) % kSequenceCount; }
+
+    // ---- Vista de pasos (SEQ y STEP): pagina de 16 pasos del grid ----
+    std::uint32_t pageTicksLocked() const { return 16u * gridTicks(ctl.viewGrid); }
+    int pageCountLocked(std::uint32_t loopTicks) const {
+        const std::uint32_t pt = pageTicksLocked();
+        return static_cast<int>(std::max<std::uint32_t>(1, (loopTicks + pt - 1) / pt));
+    }
+    void applyViewLocked(const EngineStatus& st) {
+        ctl.viewPage = std::min(std::max(ctl.viewPage, 0), pageCountLocked(st.loopTicks) - 1);
+        ctl.viewGen = engine.setView(static_cast<std::uint32_t>(ctl.viewPage) * pageTicksLocked(), gridTicks(ctl.viewGrid));
+    }
+    void setViewPageLocked(int p) {
+        ctl.viewPage = std::max(p, 0);
+        applyViewLocked(engine.snapshotStatus());
+    }
+    void setViewGridLocked(int g) {
+        g = std::min(std::max(g, 0), kGridCount - 1);
+        const std::uint32_t startTick = static_cast<std::uint32_t>(ctl.viewPage) * pageTicksLocked();
+        ctl.viewGrid = static_cast<Grid>(g);
+        ctl.viewPage = static_cast<int>(startTick / pageTicksLocked());
+        applyViewLocked(engine.snapshotStatus());
+    }
+    int stepSlotLocked() const { return ctl.stepSlot >= 0 ? ctl.stepSlot : ctl.selectedSlot; }
+
+    // Golpe de un pad en la pagina STEP: alterna el paso k de la pagina visible para el pad en edicion (o su acento).
+    void stepHitLocked(int k, int hitVel, bool accent) {
+        const EngineStatus st = engine.snapshotStatus();
+        applyViewLocked(st);
+        const std::uint32_t g = gridTicks(ctl.viewGrid);
+        const std::uint32_t tick = static_cast<std::uint32_t>(ctl.viewPage) * 16u * g + static_cast<std::uint32_t>(k) * g;
+        if (tick >= st.loopTicks) {
+            say("OUT OF LOOP");
+            return;
+        }
+        const int slot = stepSlotLocked();
+        const auto v = static_cast<std::uint8_t>(ctl.svelHit ? std::min(std::max(hitVel, 1), 127) : ctl.svel);
+        const std::uint32_t tol = std::max<std::uint32_t>(1, g / 2);
+        if (accent) engine.stepAccent(slot, tick, tol, 127, v);
+        else engine.stepToggle(slot, tick, tol, v);
+    }
+    void stepPageDeltaLocked(int d) {
+        const int before = ctl.viewPage;
+        setViewPageLocked(ctl.viewPage + d);
+        say("PAGE " + std::to_string(ctl.viewPage + 1) + (before == ctl.viewPage ? " (END)" : ""));
+    }
+
+    // ---- Song (espejo en Groovebox + comandos al Engine) ----
+    void songInsertLocked(int pos, int seq, int reps) {
+        if (ctl.song.size() >= static_cast<size_t>(kMaxSongSteps)) {
+            say("SONG FULL");
+            return;
+        }
+        pos = std::min(std::max(pos, 0), static_cast<int>(ctl.song.size()));
+        SongStep st;
+        st.seq = static_cast<std::uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
+        st.reps = static_cast<std::uint8_t>(std::min(std::max(reps, 1), kMaxSongReps));
+        ctl.song.insert(ctl.song.begin() + pos, st);
+        engine.songInsert(pos, seq, reps);
+    }
+    void songRemoveLocked(int pos) {
+        if (pos < 0 || pos >= static_cast<int>(ctl.song.size())) return;
+        ctl.song.erase(ctl.song.begin() + pos);
+        engine.songRemove(pos);
+        ctl.songCur = std::min(std::max(ctl.songCur, 0), std::max(0, static_cast<int>(ctl.song.size()) - 1));
+    }
+    void songSetLocked(int pos, int seq, int reps) {
+        if (pos < 0 || pos >= static_cast<int>(ctl.song.size())) return;
+        SongStep& st = ctl.song[static_cast<size_t>(pos)];
+        st.seq = static_cast<std::uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
+        st.reps = static_cast<std::uint8_t>(std::min(std::max(reps, 1), kMaxSongReps));
+        engine.songSet(pos, seq, reps);
+    }
+    void songModeLocked(bool on) {
+        ctl.songMode = on;
+        engine.setSongMode(on);
+        say(on ? "SONG ON" : "SONG OFF");
+    }
+    void songLoopLocked(bool on) {
+        ctl.songLoop = on;
+        engine.setSongLoop(on);
+        say(on ? "SONG LOOP ON" : "SONG LOOP OFF");
+    }
+
+    // ---- Confirmaciones de estas paginas: 7 copiar secuencia, 8 borrar secuencia, 9 exportar secuencia, 10 exportar song ----
+    void askConfirmLocked(int kind, int slot, int arg, const std::string& text) {
+        if (ctl.confirm.kind == kind && ctl.confirm.slot == slot && ctl.confirm.arg == arg && clock() <= ctl.confirm.until) {
+            runConfirmLocked();  // tablet: el segundo ENTER en el mismo campo confirma
+            return;
+        }
+        ctl.confirm = ConfirmState();
+        ctl.confirm.kind = kind;
+        ctl.confirm.slot = slot;
+        ctl.confirm.arg = arg;
+        ctl.confirm.text = text;
+        ctl.confirm.until = clock() + kConfirmNs;
+        say(text);
+    }
+    void exportLocked(const std::string& what, int loops) {
+        if (what != "seq" && what != "song") return;
+        if (exporting.load()) {
+            say("EXPORTING...");
+            return;
+        }
+        if (!lib || projDir.empty()) {
+            say("SIN BIBLIOTECA");
+            return;
+        }
+        if (what == "song" && ctl.song.empty()) {
+            say("SONG EMPTY");
+            return;
+        }
+        exporting = true;
+        exportProgress = 0.0f;
+        Job j;
+        j.kind = JobKind::Export;
+        j.id = what;
+        j.slot = std::min(std::max(loops, 1), 16);
+        say("EXPORT 0%");
+        post(std::move(j));
+    }
+
+    // ---- Campos ----
+    Field seqSelectField() {
+        Field x = mk("seq", "Seq", seqFieldValueLocked());
+        x.adjust = [this](int d, Gran g) { seqAdjustLocked(enumStep(d, g)); };
+        x.setDefault = [this] { selectSeqLocked(0); };
+        x.norm = [this](double v) { selectSeqLocked(std::min(15, static_cast<int>(v * 16))); };
+        return x;
+    }
+    Field lenField() {
+        const EngineStatus st = engine.snapshotStatus();
+        const int idx = seqBelievedLocked(st);
+        Field x = mk("len", "Len", std::to_string(ctl.seqBars[static_cast<size_t>(idx)]));
+        x.adjust = [this](int d, Gran g) {
+            const int i = seqBelievedLocked(engine.snapshotStatus());
+            setLoopBars(nextBars(ctl.seqBars[static_cast<size_t>(i)], enumStep(d, g)));
+        };
+        x.setDefault = [this] { setLoopBars(kDefaultLengthBars); };
+        x.norm = [this](double v) {
+            static const int b[6] = {1, 2, 4, 8, 16, 32};
+            setLoopBars(b[std::min(5, static_cast<int>(v * 6))]);
+        };
+        return x;
+    }
+    Field viewBarField() {
+        const EngineStatus st = engine.snapshotStatus();
+        const int pages = pageCountLocked(st.loopTicks);
+        Field x = mk("bar", "Bar", std::to_string(std::min(ctl.viewPage, pages - 1) + 1) + "/" + std::to_string(pages));
+        x.adjust = [this](int d, Gran g) { setViewPageLocked(ctl.viewPage + enumStep(d, g)); };
+        x.setDefault = [this] { setViewPageLocked(0); };
+        x.norm = [this](double v) {
+            const int n = pageCountLocked(engine.snapshotStatus().loopTicks);
+            setViewPageLocked(std::min(n - 1, static_cast<int>(v * n)));
+        };
+        return x;
+    }
+    Field viewGridField() {
+        Field x = mk("grid", "Grid", mk2playui::gridName(ctl.viewGrid));
+        x.adjust = [this](int d, Gran g) { setViewGridLocked(static_cast<int>(ctl.viewGrid) + enumStep(d, g)); };
+        x.setDefault = [this] { setViewGridLocked(static_cast<int>(Grid::Q16)); };
+        x.norm = [this](double v) { setViewGridLocked(std::min(kGridCount - 1, static_cast<int>(v * kGridCount))); };
+        return x;
+    }
+
+    void seqFields(std::vector<Field>& f) {
+        f.push_back(seqSelectField());
+        f.push_back(lenField());
+        f.push_back(viewBarField());
+        f.push_back(viewGridField());
+        const int src = seqBelievedLocked(engine.snapshotStatus());
+        {
+            Field x = mk("copy", "Copy", seqNum(src) + ">" + seqNum(copyDstLocked(src)));
+            x.adjust = [this](int d, Gran g) {
+                const int s = seqBelievedLocked(engine.snapshotStatus());
+                ctl.copyDst = std::min(std::max(copyDstLocked(s) + enumStep(d, g), 0), kSequenceCount - 1);
+            };
+            x.setDefault = [this] { ctl.copyDst = -1; };
+            x.enter = [this] {
+                const int s = seqBelievedLocked(engine.snapshotStatus());
+                const int dst = copyDstLocked(s);
+                askConfirmLocked(7, s, dst, "COPY " + seqNum(s) + ">" + seqNum(dst) + "? JOG=OK");
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("clear", "Clear", "JOG=CLR");
+            x.enter = [this] {
+                const int s = seqBelievedLocked(engine.snapshotStatus());
+                askConfirmLocked(8, s, 0, "CLEAR " + seqNum(s) + "? JOG=OK");
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("export", "Export", exporting.load() ? "EXPORTING" : "JOG=EXP");
+            x.enter = [this] { askConfirmLocked(9, 0, ctl.exLoops, "EXPORT SEQ x" + std::to_string(ctl.exLoops) + "? JOG=OK"); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("exloops", "ExLoops", std::to_string(ctl.exLoops));
+            x.adjust = [this](int d, Gran g) { ctl.exLoops = std::min(std::max(ctl.exLoops + d * pick(g, 1, 1, 4), 1), 16); };
+            x.setDefault = [this] { ctl.exLoops = 1; };
+            x.norm = [this](double v) { ctl.exLoops = 1 + std::min(15, static_cast<int>(v * 16)); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    void stepFields(std::vector<Field>& f) {
+        {
+            Field x = mk("stepPad", "Pad", slotLabel(stepSlotLocked()));
+            x.adjust = [this](int d, Gran g) {
+                ctl.stepSlot = std::min(std::max(stepSlotLocked() + enumStep(d, g), 0), kSlots - 1);
+            };
+            x.setDefault = [this] { ctl.stepSlot = -1; };
+            x.norm = [this](double v) { ctl.stepSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16)); };
+            f.push_back(std::move(x));
+        }
+        f.push_back(viewBarField());
+        f.push_back(viewGridField());
+        {
+            Field x = mk("svel", "SVel", std::to_string(ctl.svel));
+            x.adjust = [this](int d, Gran g) { ctl.svel = std::min(std::max(ctl.svel + d * pick(g, 1, 1, 10), 1), 127); };
+            x.setDefault = [this] { ctl.svel = 100; };
+            x.norm = [this](double v) { ctl.svel = 1 + static_cast<int>(std::lround(v * 126.0)); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("svelmode", "SVMode", ctl.svelHit ? "HIT" : "FIX");
+            x.adjust = [this](int d, Gran) { ctl.svelHit = d > 0; };
+            x.setDefault = [this] { ctl.svelHit = false; };
+            x.enter = [this] { ctl.svelHit = !ctl.svelHit; };
+            x.norm = [this](double v) { ctl.svelHit = v >= 0.5; };
+            f.push_back(std::move(x));
+        }
+        f.push_back(lenField());
+    }
+
+    void nextSeqFields(std::vector<Field>& f) { f.push_back(seqSelectField()); }
+
+    void songFields(std::vector<Field>& f) {
+        const int n = static_cast<int>(ctl.song.size());
+        ctl.songCur = std::min(std::max(ctl.songCur, 0), std::max(0, n - 1));
+        const int pos = ctl.songCur;
+        {
+            char b[24];
+            if (n > 0) std::snprintf(b, sizeof b, "%02d/%02d", pos + 1, n);
+            else std::snprintf(b, sizeof b, "--");
+            Field x = mk("step", "Step", b);
+            x.adjust = [this](int d, Gran g) {
+                const int m = static_cast<int>(ctl.song.size());
+                ctl.songCur = std::min(std::max(ctl.songCur + enumStep(d, g), 0), std::max(0, m - 1));
+            };
+            x.setDefault = [this] { ctl.songCur = 0; };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("sseq", "SSeq", n > 0 ? seqNum(ctl.song[static_cast<size_t>(pos)].seq) : std::string("--"));
+            x.adjust = [this](int d, Gran g) {
+                if (ctl.song.empty()) return;
+                const SongStep& s = ctl.song[static_cast<size_t>(ctl.songCur)];
+                songSetLocked(ctl.songCur, std::min(std::max(s.seq + enumStep(d, g), 0), kSequenceCount - 1), s.reps);
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("reps", "Reps", n > 0 ? std::to_string(ctl.song[static_cast<size_t>(pos)].reps) : std::string("--"));
+            x.adjust = [this](int d, Gran g) {
+                if (ctl.song.empty()) return;
+                const SongStep& s = ctl.song[static_cast<size_t>(ctl.songCur)];
+                songSetLocked(ctl.songCur, s.seq, std::min(std::max(static_cast<int>(s.reps) + d * pick(g, 1, 1, 4), 1), kMaxSongReps));
+            };
+            x.setDefault = [this] {
+                if (!ctl.song.empty()) songSetLocked(ctl.songCur, ctl.song[static_cast<size_t>(ctl.songCur)].seq, 1);
+            };
+            f.push_back(std::move(x));
+        }
+        {  // inserta DESPUES del paso en edicion (en una lista vacia, el primero) con su secuencia (o la activa) y reps
+            Field x = mk("insert", "Insert", "JOG=INS");
+            x.enter = [this] {
+                const EngineStatus st = engine.snapshotStatus();
+                int seq = seqBelievedLocked(st), reps = 1, at = 0;
+                if (!ctl.song.empty()) {
+                    seq = ctl.song[static_cast<size_t>(ctl.songCur)].seq;
+                    reps = ctl.song[static_cast<size_t>(ctl.songCur)].reps;
+                    at = ctl.songCur + 1;
+                }
+                const size_t before = ctl.song.size();
+                songInsertLocked(at, seq, reps);
+                if (ctl.song.size() > before) {
+                    ctl.songCur = at;
+                    say("STEP " + std::to_string(at + 1) + " ADDED");
+                }
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("delete", "Delete", "JOG=DEL");
+            x.enter = [this] {
+                if (ctl.song.empty()) return;
+                const int at = ctl.songCur;
+                songRemoveLocked(at);
+                say("STEP " + std::to_string(at + 1) + " DELETED");
+            };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("songmode", "SongMode", ctl.songMode ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { songModeLocked(d > 0); };
+            x.setDefault = [this] { songModeLocked(false); };
+            x.enter = [this] { songModeLocked(!ctl.songMode); };
+            x.norm = [this](double v) { songModeLocked(v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("songloop", "SongLoop", ctl.songLoop ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { songLoopLocked(d > 0); };
+            x.setDefault = [this] { songLoopLocked(false); };
+            x.enter = [this] { songLoopLocked(!ctl.songLoop); };
+            x.norm = [this](double v) { songLoopLocked(v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("export", "Export", exporting.load() ? "EXPORTING" : "JOG=EXP");
+            x.enter = [this] { askConfirmLocked(10, 0, 0, "EXPORT SONG? JOG=OK"); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    // Datos de las paginas SEQ / STEP / NEXT SEQ / SONG para el LCD y los LEDs de los pads (ctlMu).
+    void fillSeqPageLocked(PageSnap& ps) {
+        lcdc::Model& m = ps.sm;
+        const EngineStatus st = engine.snapshotStatus();
+        int cur, next;
+        seqShownLocked(st, cur, next);
+        const bool running = seqRunning(st);
+        const std::uint32_t g = gridTicks(ctl.viewGrid), pt = 16u * g;
+        const std::string curName = ctl.seqNames[static_cast<size_t>(cur)];
+        ps.blink = (clock() / (125 * kMs)) % 2 == 0;
+        if (ctl.mode == Mode::SeqEdit || ctl.mode == Mode::StepSeq) {
+            applyViewLocked(st);
+            const bool ok = engine.viewGeneration() >= ctl.viewGen;
+            const int pages = pageCountLocked(st.loopTicks);
+            if (running && st.loopTicks > 0) {
+                const std::int64_t rel = static_cast<std::int64_t>(st.tick) - static_cast<std::int64_t>(ctl.viewPage) * pt;
+                if (rel >= 0 && rel < static_cast<std::int64_t>(pt)) m.sqHead = static_cast<int>(rel / g);
+            }
+            auto cells = [&](int slot, std::array<std::uint8_t, 16>& out) {
+                const std::uint16_t on = engine.viewMask(slot), acc = engine.viewAccent(slot);
+                for (int k = 0; k < 16; ++k)
+                    out[static_cast<size_t>(k)] = ((on >> k) & 1u) ? (((acc >> k) & 1u) ? 2 : 1) : 0;
+            };
+            if (ctl.mode == Mode::SeqEdit) {
+                std::array<int, 6> pick6{{-1, -1, -1, -1, -1, -1}};
+                int n = 0;
+                if (ok) {
+                    std::vector<std::pair<int, int>> byCount;  // (-cuenta, slot)
+                    for (int s = 0; s < kSlots; ++s)
+                        if (engine.viewCount(s) > 0) byCount.emplace_back(-static_cast<int>(engine.viewCount(s)), s);
+                    std::sort(byCount.begin(), byCount.end());
+                    for (size_t i = 0; i < byCount.size() && n < 6; ++i) pick6[static_cast<size_t>(n++)] = byCount[i].second;
+                    for (int r : ctl.recent) {  // y, si faltan, los ultimos tocados
+                        if (n >= 6 || r < 0) continue;
+                        if (std::find(pick6.begin(), pick6.begin() + n, r) == pick6.begin() + n) pick6[static_cast<size_t>(n++)] = r;
+                    }
+                }
+                for (int row = 0; row < n; ++row) {
+                    m.sqNames[static_cast<size_t>(row)] = slotLabel(pick6[static_cast<size_t>(row)]);
+                    cells(pick6[static_cast<size_t>(row)], m.sqGrid[static_cast<size_t>(row)]);
+                }
+                m.titleLeft = "SEQ " + seqNum(cur) + " " + curName;
+                m.titleRight = "BAR " + std::to_string(std::min(ctl.viewPage, pages - 1) + 1) + "/" + std::to_string(pages);
+            } else {
+                const int slot = stepSlotLocked();
+                if (ok) cells(slot, m.stSteps);
+                ps.stepHue = hueAt(slot);
+                const std::string nm = nameAt(slot);
+                m.titleLeft = "STEP " + slotLabel(slot) + (nm.empty() ? std::string() : " " + nm);
+                m.titleRight = "B" + std::to_string(std::min(ctl.viewPage, pages - 1) + 1) + " " + mk2playui::gridName(ctl.viewGrid);
+            }
+        } else if (ctl.mode == Mode::NextSeq) {
+            m.nsCur = cur;
+            m.nsNext = next;
+            for (int i = 0; i < kSequenceCount; ++i) m.nsUsed[static_cast<size_t>(i)] = st.seqEventCount[static_cast<size_t>(i)] > 0;
+            m.nsCurName = curName;
+            m.nsNextName = next >= 0 ? ctl.seqNames[static_cast<size_t>(next)] : std::string();
+            m.nsPx = st.loopTicks > 0 ? static_cast<int>(static_cast<std::uint64_t>(st.tick) * 154 / st.loopTicks) : 0;
+            char b[24];
+            std::snprintf(b, sizeof b, "B%03d.%d", std::min(static_cast<int>(st.bar), 999), std::min(static_cast<int>(st.beat), 4));
+            m.titleLeft = "NEXT SEQ";
+            m.titleRight = b;
+        } else if (ctl.mode == Mode::Song) {
+            const int n = static_cast<int>(ctl.song.size());
+            const int curStep = std::min(std::max(ctl.songCur, 0), std::max(0, n - 1));
+            const int top = std::min(std::max(curStep - 2, 0), std::max(0, n - 5));
+            for (int i = 0; i < 5 && top + i < n; ++i) {
+                const SongStep& s = ctl.song[static_cast<size_t>(top + i)];
+                char b[48];
+                std::snprintf(b, sizeof b, "%02d SEQ%02d %s x%d", top + i + 1, s.seq + 1, ctl.seqNames[s.seq].c_str(), s.reps);
+                m.sgLines.push_back(b);
+            }
+            if (n == 0) m.sgLines.push_back("(SONG VACIA)");
+            m.sgSel = n > 0 ? curStep - top : -1;
+            m.sgPlay = (running && st.songMode && n > 0 && st.songPos >= top && st.songPos < top + 5) ? st.songPos - top : -1;
+            m.titleLeft = "SONG";
+            m.titleRight = ctl.songMode ? (ctl.songLoop ? "ON LOOP" : "ON") : "OFF";
+        }
+    }
+
+    // Exportacion offline (trabajador): ver "Exportar" en core/README.md.
+    static std::string stampNow() {
+        const std::time_t t = std::time(nullptr);
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &t);
+#else
+        localtime_r(&t, &tmv);
+#endif
+        char b[32];
+        std::strftime(b, sizeof b, "%Y%m%d-%H%M%S", &tmv);
+        return b;
+    }
+    // <projectsDir>/../exports; si no se puede crear, <projectsDir>/exports. "" si no hay forma.
+    static std::string exportsDirFor(std::string projDir) {
+        namespace fs = std::filesystem;
+        while (projDir.size() > 1 && (projDir.back() == '/' || projDir.back() == '\\')) projDir.pop_back();
+        std::error_code ec;
+        const fs::path base = fs::u8path(projDir);
+        const fs::path parent = base.parent_path();
+        if (!parent.empty()) {
+            const fs::path p = parent / "exports";
+            fs::create_directories(p, ec);
+            if (!ec && fs::is_directory(p, ec)) return p.u8string();
+        }
+        ec.clear();
+        const fs::path p = base / "exports";
+        fs::create_directories(p, ec);
+        return !ec && fs::is_directory(p, ec) ? p.u8string() : std::string();
+    }
+    void exportFail(const std::string& why) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        say("EXPORT FAILED: " + why);
+    }
+    void jobExport(const Job& j) {
+        namespace fs = std::filesystem;
+        struct Done {  // exporting = false pase lo que pase
+            std::atomic<bool>& b;
+            ~Done() { b.store(false); }
+        } done{exporting};
+        const bool isSong = j.id == "song";
+        const int loops = std::min(std::max(j.slot, 1), 16);
+        std::array<PadParams, kSlots> pads;
+        std::array<std::shared_ptr<const Sample>, kSlots> smps;
+        MachineParams gm;
+        std::array<bool, kSlots> mut{};
+        int volDb = 0;
+        std::string proj, dir;
+        std::vector<SongStep> song;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            pads = padParams;
+            gm = ctl.mach;
+            mut = ctl.muted;
+            volDb = ctl.volDb;
+            song = ctl.song;
+            dir = projDir;
+            proj = sanitizeProjectName(!curProject.empty() ? curProject : (autoName.empty() ? std::string("PROJ") : autoName));
+            if (proj.empty()) proj = "PROJ";
+            std::lock_guard<std::mutex> sl(smpMu);
+            smps = samples;
+        }
+        const EngineStatus st = engine.snapshotStatus();
+        SequenceBank sbank;
+        std::array<bool, kSequenceCount> need{};
+        if (isSong) {
+            if (song.empty()) {
+                exportFail("SONG EMPTY");
+                return;
+            }
+            for (const SongStep& s : song) need[s.seq] = true;
+            sbank.song = song;
+            sbank.songMode = true;
+            sbank.songLoop = false;
+            sbank.current = song[0].seq;
+        } else {
+            need[static_cast<size_t>(st.curSeq)] = true;
+            sbank.current = st.curSeq;
+        }
+        for (int i = 0; i < kSequenceCount; ++i) {
+            sbank.bars[static_cast<size_t>(i)] = st.seqBars[static_cast<size_t>(i)];
+            if (need[static_cast<size_t>(i)] && !engine.copySequenceRange(i, 0, 0xFFFFFFFFu, sbank.events[static_cast<size_t>(i)], 3000)) {
+                exportFail("NO SE PUDO LEER LA SECUENCIA");
+                return;
+            }
+        }
+        const int sr = rate.load() > 0 ? rate.load() : 48000;
+        const double tps = st.tempo * static_cast<double>(kPpq) / (60.0 * static_cast<double>(sr));
+        double totalTicks = 0.0;
+        if (isSong) {
+            for (const SongStep& s : song)
+                totalTicks += static_cast<double>(s.reps) * sbank.bars[s.seq] * static_cast<double>(kTicksPerBar);
+        } else {
+            totalTicks = static_cast<double>(loops) * sbank.bars[static_cast<size_t>(st.curSeq)] * static_cast<double>(kTicksPerBar);
+        }
+        const std::int64_t endFrame = static_cast<std::int64_t>(std::ceil(totalTicks / tps - 2e-3));
+        const std::int64_t totalFrames = endFrame + 2LL * sr;  // + 2 s de cola
+        if (totalFrames > 1200LL * sr) {
+            exportFail("MAS DE 20 MIN");
+            return;
+        }
+        const std::string xdir = exportsDirFor(dir);
+        if (xdir.empty()) {
+            exportFail("SIN CARPETA EXPORTS");
+            return;
+        }
+        std::string name = proj + "_" + (isSong ? "song" : "seq") + "_" + stampNow();
+        fs::path path = fs::u8path(xdir) / fs::u8path(name + ".wav");
+        for (int k = 2; fs::exists(path) && k < 1000; ++k) path = fs::u8path(xdir) / fs::u8path(name + "_" + std::to_string(k) + ".wav");
+        // Motor offline PROPIO (no toca el del audio): mismos samples, PadParams, mutes y maquina.
+        constexpr int kExBlock = 512;
+        auto eng = std::make_unique<Engine>();
+        eng->prepare(sr, kExBlock);
+        {
+            Sampler& sm = eng->sampler();
+            for (int i = 0; i < kSlots; ++i) {
+                if (smps[static_cast<size_t>(i)]) sm.setSample(i, smps[static_cast<size_t>(i)]);
+                sm.setPadParams(i, pads[static_cast<size_t>(i)]);
+            }
+            sm.setMachine(gm);
+            sm.setMasterGainDb(static_cast<float>(volDb));
+        }
+        for (int i = 0; i < kSlots; ++i)
+            if (mut[static_cast<size_t>(i)]) eng->setSlotMute(i, true);
+        eng->setTempo(st.tempo);
+        eng->setMetronome(ClickMode::Off, false);
+        eng->loadBank(sbank);
+        std::vector<float> buf(static_cast<size_t>(kExBlock) * 2);
+        std::int64_t ns = 0;
+        for (int i = 0; i < 24; ++i) {  // 0,25 s en silencio: aplica los comandos y deja asentar la ganancia master
+            eng->process(buf.data(), kExBlock, ns);
+            ns += 1000000;
+        }
+        eng->playFromStart();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            exportFail("NO SE PUDO CREAR EL ARCHIVO");
+            return;
+        }
+        Sample hdr;
+        hdr.sampleRate = sr;
+        hdr.channels = 2;
+        const std::vector<std::uint8_t> head = encodeWavFloat32(hdr);  // 44 bytes con tamanos 0
+        f.write(reinterpret_cast<const char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        std::int64_t doneFrames = 0;
+        bool stopped = false, aborted = false;
+        int lastPct = 0;
+        while (doneFrames < totalFrames) {
+            if (!workerRun.load()) {
+                aborted = true;
+                break;
+            }
+            if (!stopped && doneFrames >= endFrame) {
+                eng->stop();  // fin de la secuencia / song: las voces siguen sonando hasta apagarse (cola)
+                stopped = true;
+            }
+            const std::int64_t want = (stopped ? totalFrames : endFrame) - doneFrames;
+            const int n = static_cast<int>(std::min<std::int64_t>(kExBlock, want));
+            eng->process(buf.data(), n, ns);
+            ns += 1000000;
+            for (int i = 0; i < n * 2; ++i)
+                if (!std::isfinite(buf[static_cast<size_t>(i)])) buf[static_cast<size_t>(i)] = 0.0f;
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(static_cast<size_t>(n) * 8));
+            doneFrames += n;
+            const float prog = static_cast<float>(static_cast<double>(doneFrames) / static_cast<double>(totalFrames));
+            exportProgress = prog;
+            const int pct = static_cast<int>(prog * 100.0f);
+            if (pct >= lastPct + 5 && pct < 100) {
+                lastPct = pct;
+                std::lock_guard<std::mutex> lk(ctlMu);
+                say("EXPORT " + std::to_string(pct) + "%");
+            }
+        }
+        if (!aborted) {  // tamanos de RIFF y data
+            const std::uint64_t dataBytes = static_cast<std::uint64_t>(totalFrames) * 8;
+            auto put32 = [&](std::streamoff at, std::uint32_t v) {
+                f.seekp(at);
+                char b[4] = {static_cast<char>(v & 0xFF), static_cast<char>((v >> 8) & 0xFF), static_cast<char>((v >> 16) & 0xFF),
+                             static_cast<char>((v >> 24) & 0xFF)};
+                f.write(b, 4);
+            };
+            put32(4, static_cast<std::uint32_t>(36 + dataBytes));
+            put32(40, static_cast<std::uint32_t>(dataBytes));
+        }
+        f.flush();
+        const bool good = !aborted && static_cast<bool>(f);
+        f.close();
+        if (!good) {
+            std::error_code ec;
+            fs::remove(path, ec);
+            if (!aborted) exportFail("ERROR DE ESCRITURA");
+            return;
+        }
+        exportProgress = 1.0f;
+        std::lock_guard<std::mutex> lk(ctlMu);
+        ctl.exportPath = path.u8string();
+        say("EXPORTED " + path.filename().u8string());
     }
 
     void programFields(std::vector<Field>& f) {
@@ -2825,6 +3552,10 @@ struct Groovebox::Impl {
         else if (m == Mode::Machine) machineFields(f);
         else if (m == Mode::SampleEdit) sampleFields(f);
         else if (m == Mode::RecIn) recFields(f);
+        else if (m == Mode::SeqEdit) seqFields(f);
+        else if (m == Mode::StepSeq) stepFields(f);
+        else if (m == Mode::NextSeq) nextSeqFields(f);
+        else if (m == Mode::Song) songFields(f);
         return f;
     }
 
@@ -3062,6 +3793,14 @@ struct Groovebox::Impl {
             say("ERASE " + slotLabel(slotHere));
             return false;
         }
+        if (ctl.mode == Mode::StepSeq) {  // STEP: los 16 pads son los pasos; no suenan ni se graban
+            stepHitLocked(p, e.value, shift.load());
+            return false;
+        }
+        if (ctl.mode == Mode::NextSeq) {  // NEXT SEQ: el pad k pone en cola (o selecciona, si esta parado) la secuencia k
+            selectSeqLocked(p);
+            return false;
+        }
         if (ctl.mode == Mode::PadMute) {
             toggleMute(slotHere);
             return false;
@@ -3083,6 +3822,7 @@ struct Groovebox::Impl {
             mods = h.mods;
         }
         padSlot[static_cast<size_t>(p)] = slot;
+        noteRecentLocked(slot);
         ctl.lastPressure[static_cast<size_t>(p)] = -1;
         engine.padDown(slot, static_cast<std::uint8_t>(vel), mods, clock());
         if (!lv) ctl.selectedSlot = slot;
@@ -3314,10 +4054,12 @@ struct Groovebox::Impl {
                 break;
             case Button::NUDGE_LEFT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brUpLocked();
+                else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(-1);  // STEP: pagina; SHIFT = foco
                 else moveFocus(-1);
                 break;
             case Button::NUDGE_RIGHT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brEnterLocked();
+                else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(1);
                 else moveFocus(1);
                 break;
             case Button::MAIN:
@@ -3338,7 +4080,15 @@ struct Groovebox::Impl {
                     setModeLocked(Mode::Browse);
                 }
                 break;
-            case Button::PROGRAM_SELECT: setModeLocked(Mode::Program); break;
+            case Button::PROGRAM_SELECT:
+                if (ctl.mode == Mode::StepSeq && !ctl.modeHeld) {  // STEP: adopta el pad seleccionado como pad en edicion
+                    ctl.stepSlot = ctl.selectedSlot;
+                    ctl.focus[static_cast<size_t>(Mode::StepSeq)] = fieldIndex(Mode::StepSeq, "stepPad");
+                    say("STEP PAD " + slotLabel(ctl.stepSlot));
+                } else {
+                    setModeLocked(Mode::Program);
+                }
+                break;
             case Button::PAD_MUTE:
                 setModeLocked(ctl.mode == Mode::PadMute ? (ctl.prevMode == Mode::PadMute ? Mode::Main : ctl.prevMode)
                                                         : Mode::PadMute);
@@ -3561,6 +4311,8 @@ struct Groovebox::Impl {
             else ps.confirm = ctl.confirm.text;
         }
         if (ctl.mode == Mode::Browse) buildBrowseLcd(ps.bl);
+        if (ctl.mode == Mode::SeqEdit || ctl.mode == Mode::StepSeq || ctl.mode == Mode::NextSeq || ctl.mode == Mode::Song)
+            fillSeqPageLocked(ps);
         if (ctl.mode == Mode::SampleEdit) {
             seSyncLocked();
             ps.se.valid = se.smp != nullptr;
@@ -3581,6 +4333,16 @@ struct Groovebox::Impl {
             return m == ps.view.mode ? mkRgb(127, 127, 127) : mkRgb(0, 28, 70);
         }
         const PadVis& v = rt.vis[static_cast<size_t>(p)];
+        if (ps.view.mode == Mode::StepSeq) {  // pasos del pad en edicion (su familia de color; acento mas brillante) y cabezal
+            if (p == ps.sm.sqHead) return mkRgb(127, 127, 127);
+            const std::uint8_t k = ps.sm.stSteps[static_cast<size_t>(p)];
+            return k == 2 ? ps.stepHue : (k == 1 ? scaled(ps.stepHue, 0.4f) : Rgb{});
+        }
+        if (ps.view.mode == Mode::NextSeq) {  // actual brillante, en cola parpadeando, con eventos tenues, vacias apagadas
+            if (p == ps.sm.nsCur) return mkRgb(0, 127, 40);
+            if (p == ps.sm.nsNext) return ps.blink ? mkRgb(127, 90, 0) : Rgb{};
+            return ps.sm.nsUsed[static_cast<size_t>(p)] ? mkRgb(0, 24, 8) : Rgb{};
+        }
         if (ps.view.mode == Mode::SampleEdit) {  // pad k = slice k: encendido si existe, el seleccionado mas brillante
             if (p >= static_cast<int>(ps.se.slices.size())) return Rgb{};
             return p == ps.se.sel ? mkRgb(127, 127, 127) : scaled(hueColor(p, 16), 0.4f);
@@ -3845,6 +4607,22 @@ struct Groovebox::Impl {
                 m.mutes[static_cast<size_t>(p)] = ps.muted[static_cast<size_t>(curBank * 16 + p)];
                 m.names[static_cast<size_t>(p)] = nameAt(curBank * 16 + p);
             }
+        } else if (m.mode == Mode::SeqEdit || m.mode == Mode::StepSeq || m.mode == Mode::NextSeq || m.mode == Mode::Song) {
+            m.titleLeft = ps.sm.titleLeft;
+            m.titleRight = ps.sm.titleRight;
+            m.sqGrid = ps.sm.sqGrid;
+            m.sqNames = ps.sm.sqNames;
+            m.sqHead = ps.sm.sqHead;
+            m.stSteps = ps.sm.stSteps;
+            m.nsCur = ps.sm.nsCur;
+            m.nsNext = ps.sm.nsNext;
+            m.nsUsed = ps.sm.nsUsed;
+            m.nsPx = ps.sm.nsPx;
+            m.nsCurName = ps.sm.nsCurName;
+            m.nsNextName = ps.sm.nsNextName;
+            m.sgLines = ps.sm.sgLines;
+            m.sgSel = ps.sm.sgSel;
+            m.sgPlay = ps.sm.sgPlay;
         } else {
             m.titleLeft = ps.view.title;
         }
@@ -3986,6 +4764,34 @@ struct Groovebox::Impl {
             }
             fillSampleEditLocked(s.sampleEdit);
             fillRecInLocked(s.recIn);
+            {
+                int cur, next;
+                seqShownLocked(est, cur, next);
+                SeqStatus& q = s.seq;
+                q.current = cur;
+                q.next = next;
+                for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+                    q.used[i] = est.seqEventCount[i] > 0;
+                    q.lengths[i] = ctl.seqBars[i];
+                    q.names[i] = ctl.seqNames[i];
+                }
+                q.ppq = static_cast<int>(kPpq);
+                q.loopTicks = est.loopTicks;
+                q.tick = est.tick;
+                q.revision = est.seqRevision;
+                q.songMode = ctl.songMode;
+                q.songLoop = ctl.songLoop;
+                for (const SongStep& st : ctl.song) q.song.push_back({st.seq, st.reps});
+                q.songPos = est.songPos;
+                q.songRep = est.songRep;
+                q.songStep = ctl.songCur;
+                q.stepPad = stepSlotLocked();
+                q.stepBar = ctl.viewPage;
+                q.stepGrid = static_cast<int>(ctl.viewGrid);
+                q.exporting = exporting.load();
+                q.exportProgress = exportProgress.load();
+                q.exportPath = ctl.exportPath;
+            }
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
@@ -4071,6 +4877,7 @@ struct Groovebox::Impl {
             case JobKind::SeChop: jobSeChop(j); break;
             case JobKind::SeApply: jobSeApply(j); break;
             case JobKind::SeCrop: jobSeCrop(j); break;
+            case JobKind::Export: jobExport(j); break;
             case JobKind::Autosave: {
                 bool need;
                 {
@@ -4425,6 +5232,18 @@ struct Groovebox::Impl {
             seCropLocked();
             return;
         }
+        if (c.kind == 7) {
+            seqCopyLocked(c.slot, c.arg);
+            return;
+        }
+        if (c.kind == 8) {
+            seqClearLocked(c.slot);
+            return;
+        }
+        if (c.kind == 9 || c.kind == 10) {
+            exportLocked(c.kind == 9 ? "seq" : "song", c.arg);
+            return;
+        }
         Job j;
         j.id = c.id;
         j.kind = c.kind == 1 ? JobKind::Save : JobKind::LoadProject;
@@ -4616,7 +5435,16 @@ struct Groovebox::Impl {
         f.d(ctl.bpm);
         f.d(ctl.swing);
         f.u(ctl.quantOn ? 1 + static_cast<std::uint64_t>(ctl.qGrid) : 0);
-        f.u(static_cast<std::uint64_t>(ctl.bars));
+        for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+            f.u(static_cast<std::uint64_t>(ctl.seqBars[i]));
+            f.s(ctl.seqNames[i]);
+            f.u(est.seqEventCount[i]);
+        }
+        f.u(static_cast<std::uint64_t>(est.curSeq));
+        f.u(ctl.songMode ? 1 : 0);
+        f.u(ctl.songLoop ? 1 : 0);
+        for (const SongStep& st : ctl.song) f.u(static_cast<std::uint64_t>(st.seq) * 100 + st.reps);
+        f.u(ctl.song.size());
         f.u(static_cast<std::uint64_t>(clickIdx(ctl.click)));
         f.u(static_cast<std::uint64_t>(ctl.scale + 100 * ctl.root + 10000 * (ctl.oct + 2) + 100000 * static_cast<int>(ctl.lv16)));
         f.u(static_cast<std::uint64_t>(ctl.volDb + 100));
@@ -4632,7 +5460,6 @@ struct Groovebox::Impl {
         f.d(ctl.mach.outQ);
         for (size_t i = 0; i < ctl.muted.size(); ++i) f.u(ctl.muted[i] ? i + 1 : 0);
         f.u(est.seqRevision);
-        f.u(est.eventCount);
         std::lock_guard<std::mutex> lk(smpMu);
         for (size_t i = 0; i < samples.size(); ++i) {
             f.u(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(samples[i].get())));
@@ -4669,8 +5496,18 @@ struct Groovebox::Impl {
         d.swing = static_cast<float>(ctl.swing);
         d.quantOn = ctl.quantOn;
         d.quantGrid = static_cast<int>(ctl.qGrid);
-        d.loopBars = ctl.bars;
         d.clickMode = clickIdx(ctl.click);
+        {
+            const EngineStatus est = engine.snapshotStatus();
+            d.currentSeq = seqBelievedLocked(est);
+            for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+                d.seqs[i].name = ctl.seqNames[i];
+                d.seqs[i].bars = ctl.seqBars[i];
+            }
+            for (const SongStep& st : ctl.song) d.song.emplace_back(st.seq, st.reps);
+            d.songMode = ctl.songMode;
+            d.songLoop = ctl.songLoop;
+        }
         d.scale = ctl.scale;
         d.root = ctl.root;
         d.oct = ctl.oct;
@@ -4711,17 +5548,27 @@ struct Groovebox::Impl {
             captureLocked(d, sig);
             d.name = autosave ? curProject : id;
         }
-        std::vector<SeqEvent> ev;
-        if (engine.copySequence(ev, seqTimeoutMs)) {
-            seqCache = ev;
-            seqCacheValid = true;
-        } else if (allowStale && (seqCacheValid || engine.snapshotStatus().eventCount == 0)) {
-            ev = seqCacheValid ? seqCache : std::vector<SeqEvent>();
-        } else {
-            if (!autosave) fail("NO SE PUDO LEER LA SECUENCIA");
-            return false;
+        {  // las secuencias con eventos se leen por el protocolo del Engine (espera al hilo de audio)
+            const EngineStatus est = engine.snapshotStatus();
+            for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+                if (est.seqEventCount[i] == 0) {
+                    seqCache[i].clear();
+                    seqCacheValid[i] = true;
+                    continue;
+                }
+                std::vector<SeqEvent> ev;
+                if (engine.copySequenceRange(static_cast<int>(i), 0, 0xFFFFFFFFu, ev, seqTimeoutMs)) {
+                    seqCache[i] = ev;
+                    seqCacheValid[i] = true;
+                } else if (allowStale && seqCacheValid[i]) {
+                    ev = seqCache[i];
+                } else {
+                    if (!autosave) fail("NO SE PUDO LEER LA SECUENCIA");
+                    return false;
+                }
+                d.seqs[i].events = std::move(ev);
+            }
         }
-        d.events = std::move(ev);
         std::string err;
         if (!saveProjectDir(dir, id, d, err)) {
             if (!autosave) fail(err);
@@ -4756,8 +5603,25 @@ struct Groovebox::Impl {
         ctl.quantOn = d.quantOn;
         ctl.qGrid = static_cast<Grid>(d.quantGrid);
         engine.setQuantize(ctl.quantOn, ctl.qGrid);
-        ctl.bars = d.loopBars;
-        engine.setLengthBars(d.loopBars);
+        for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {  // el Engine ya tiene el banco (loadBank)
+            ctl.seqBars[i] = d.seqs[i].bars;
+            ctl.seqNames[i] = d.seqs[i].name.empty() ? [&] {
+                char nm[16];
+                std::snprintf(nm, sizeof nm, "SEQ%02d", static_cast<int>(i) + 1);
+                return std::string(nm);
+            }() : d.seqs[i].name;
+        }
+        ctl.song.clear();
+        for (const auto& st : d.song) {
+            SongStep ss;
+            ss.seq = static_cast<std::uint8_t>(st.first);
+            ss.reps = static_cast<std::uint8_t>(st.second);
+            ctl.song.push_back(ss);
+        }
+        ctl.songMode = d.songMode;
+        ctl.songLoop = d.songLoop;
+        ctl.songCur = 0;
+        ctl.seqWant = -1;
         setClickIdx(d.clickMode);
         ctl.scale = d.scale;
         ctl.root = d.root;
@@ -4829,11 +5693,23 @@ struct Groovebox::Impl {
         }
         const std::uint32_t revBefore = engine.snapshotStatus().seqRevision;
         {
-            SeqEvent dummy;
-            const SeqEvent* src = d.events.empty() ? &dummy : d.events.data();
+            SequenceBank sbank;
+            for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+                sbank.events[i] = d.seqs[i].events;
+                sbank.bars[i] = d.seqs[i].bars;
+            }
+            sbank.current = d.currentSeq;
+            for (const auto& st : d.song) {
+                SongStep ss;
+                ss.seq = static_cast<std::uint8_t>(st.first);
+                ss.reps = static_cast<std::uint8_t>(st.second);
+                sbank.song.push_back(ss);
+            }
+            sbank.songMode = d.songMode;
+            sbank.songLoop = d.songLoop;
             bool ok = false;
             const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-            while (!(ok = engine.loadSequence(src, d.events.size())) && std::chrono::steady_clock::now() < limit)
+            while (!(ok = engine.loadBank(sbank)) && std::chrono::steady_clock::now() < limit)
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             if (!ok) {
                 fail("NO SE PUDO CARGAR LA SECUENCIA");
@@ -4981,8 +5857,10 @@ struct Groovebox::Impl {
     std::string projDir, curProject, autoName;
     BrowseState br;
     std::uint64_t savedSig = 0, autoSig = 0;
-    std::vector<SeqEvent> seqCache;  // ultima secuencia leida (solo trabajador y destructor)
-    bool seqCacheValid = false;
+    std::array<std::vector<SeqEvent>, kSequenceCount> seqCache;  // ultimas secuencias leidas (solo trabajador y destructor)
+    std::array<bool, kSequenceCount> seqCacheValid{};
+    std::atomic<bool> exporting{false};
+    std::atomic<float> exportProgress{0.0f};
     std::atomic<bool> lastLoadOk{false};
     std::array<std::string, kSlots> srcs;  // ruta de origen de cada slot (smpMu)
     mutable std::mutex jobMu;
@@ -5230,15 +6108,81 @@ void Groovebox::hostClearSequence() {
     p_->doClear();
 }
 void Groovebox::hostSetLengthBars(int bars) {
-    if (bars != 1 && bars != 2 && bars != 4 && bars != 8) return;
+    if (bars != 1 && bars != 2 && bars != 4 && bars != 8 && bars != 16 && bars != 32) return;
     std::lock_guard<std::mutex> lk(p_->ctlMu);
-    if (p_->engine.snapshotStatus().transport != Transport::Stopped) {
-        p_->say("STOP FIRST");
-        return;
-    }
-    p_->ctl.bars = bars;
-    p_->engine.setLengthBars(bars);
-    p_->say("LEN " + std::to_string(bars) + (bars == 1 ? " BAR" : " BARS"));
+    p_->setLoopBars(bars);
+}
+
+// ---- Varias secuencias, edicion de eventos, song y exportacion ----
+void Groovebox::seqSelect(int index) {
+    if (index < 0 || index >= kSequenceCount) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->selectSeqLocked(index);
+}
+void Groovebox::seqCopy(int src, int dst) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seqCopyLocked(src, dst);
+}
+void Groovebox::seqClear(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seqClearLocked(index);
+}
+void Groovebox::seqSetLength(int bars) { hostSetLengthBars(bars); }
+void Groovebox::seqSetName(int index, const std::string& name) {
+    if (index < 0 || index >= kSequenceCount) return;
+    std::string n = name.size() > 24 ? name.substr(0, 24) : name;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.seqNames[static_cast<size_t>(index)] = n.empty() ? std::string("SEQ") + Impl::seqNum(index) : n;
+}
+bool Groovebox::seqEvents(int fromTick, int toTick, std::vector<SeqEvent>& out) {
+    out.clear();
+    if (toTick <= fromTick || toTick <= 0) return true;
+    return p_->engine.copySequenceRange(-1, static_cast<std::uint32_t>(std::max(fromTick, 0)), static_cast<std::uint32_t>(toTick), out, 250);
+}
+void Groovebox::eventAdd(int slot, int tick, int vel, int durTicks) {
+    if (slot < 0 || slot >= kSlots || tick < 0) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.eventAdd(slot, static_cast<std::uint32_t>(tick), static_cast<std::uint8_t>(std::min(std::max(vel, 1), 127)),
+                        static_cast<std::uint32_t>(std::max(durTicks, 0)));
+}
+void Groovebox::eventRemove(int slot, int tick) {
+    if (slot < 0 || slot >= kSlots || tick < 0) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.eventRemove(slot, static_cast<std::uint32_t>(tick));
+}
+void Groovebox::eventSetVel(int slot, int tick, int vel) {
+    if (slot < 0 || slot >= kSlots || tick < 0) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.eventSetVel(slot, static_cast<std::uint32_t>(tick), static_cast<std::uint8_t>(std::min(std::max(vel, 1), 127)));
+}
+void Groovebox::eventMove(int slot, int tick, int newTick) {
+    if (slot < 0 || slot >= kSlots || tick < 0 || newTick < 0) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->engine.eventMove(slot, static_cast<std::uint32_t>(tick), static_cast<std::uint32_t>(newTick));
+}
+void Groovebox::songSetMode(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songModeLocked(on);
+}
+void Groovebox::songSetLoop(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songLoopLocked(on);
+}
+void Groovebox::songInsert(int pos, int seq, int reps) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songInsertLocked(pos, seq, reps);
+}
+void Groovebox::songRemove(int pos) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songRemoveLocked(pos);
+}
+void Groovebox::songSet(int pos, int seq, int reps) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songSetLocked(pos, seq, reps);
+}
+void Groovebox::exportWav(const std::string& what, int loops) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->exportLocked(what, loops);
 }
 
 std::string Groovebox::slotName(int slot) const {

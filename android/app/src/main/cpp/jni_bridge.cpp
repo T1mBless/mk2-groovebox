@@ -771,6 +771,112 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_libraryRefresh(JNIEnv
     if (g.gb) g.gb->setMediaLibrary(makeJniMediaLibrary(g.projectsDir));
 }
 
+// ---- Varias secuencias, edicion de eventos, song y exportar WAV (M5-A): seguras sin motor iniciado ----
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqSelect(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqSelect(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqCopy(JNIEnv*, jobject, jint src, jint dst) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqCopy(src, dst);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqClear(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqClear(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqSetLength(JNIEnv*, jobject, jint bars) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqSetLength(bars);
+}
+
+// Extra (no esta en el contrato): nombre de la secuencia.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqRename(JNIEnv* env, jobject, jint index, jstring name) {
+    const std::string n = toStd(env, name);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqSetName(index, n);
+}
+
+// [tick, slot, vel, durTicks, tune, cutoff, length] x N de la secuencia activa en [fromTick, toTick); vacio si no hay.
+JNIEXPORT jintArray JNICALL Java_dev_mk2_groovebox_NativeBridge_seqEvents(JNIEnv* env, jobject, jint fromTick,
+                                                                         jint toTick) {
+    std::vector<mk2::SeqEvent> ev;
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.gb) g.gb->seqEvents(fromTick, toTick, ev);
+    }
+    std::vector<jint> flat;
+    flat.reserve(ev.size() * 7);
+    for (const mk2::SeqEvent& e : ev) {
+        flat.push_back(static_cast<jint>(e.tick));
+        flat.push_back(static_cast<jint>(e.slot));
+        flat.push_back(static_cast<jint>(e.vel));
+        flat.push_back(static_cast<jint>(e.durTicks));
+        flat.push_back(static_cast<jint>(e.tune));
+        flat.push_back(static_cast<jint>(e.cutoff));
+        flat.push_back(static_cast<jint>(e.length));
+    }
+    jintArray arr = env->NewIntArray(static_cast<jsize>(flat.size()));
+    if (!arr) return nullptr;
+    if (!flat.empty()) env->SetIntArrayRegion(arr, 0, static_cast<jsize>(flat.size()), flat.data());
+    return arr;
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_eventAdd(JNIEnv*, jobject, jint slot, jint tick, jint vel,
+                                                                    jint durTicks) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->eventAdd(slot, tick, vel, durTicks);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_eventRemove(JNIEnv*, jobject, jint slot, jint tick) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->eventRemove(slot, tick);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_eventSetVel(JNIEnv*, jobject, jint slot, jint tick, jint vel) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->eventSetVel(slot, tick, vel);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_eventMove(JNIEnv*, jobject, jint slot, jint tick, jint newTick) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->eventMove(slot, tick, newTick);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songSetMode(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songSetMode(on == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songSetLoop(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songSetLoop(on == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songInsert(JNIEnv*, jobject, jint pos, jint seq, jint reps) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songInsert(pos, seq, reps);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songRemove(JNIEnv*, jobject, jint pos) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songRemove(pos);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songSet(JNIEnv*, jobject, jint pos, jint seq, jint reps) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songSet(pos, seq, reps);
+}
+
+// what = "seq" | "song"; el render va en el trabajador del nucleo (progreso en statusJson().seq).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_exportWav(JNIEnv* env, jobject, jstring what, jint loops) {
+    const std::string w = toStd(env, what);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->exportWav(w, loops);
+}
+
 JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lk(g.mu);
     std::string j = "{";
@@ -867,6 +973,38 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
         j += ",\"drive\":" + std::to_string(std::lround(m.drive));
         j += ",\"res\":" + std::to_string(m.res);
         j += std::string(",\"dither\":") + jsonBool(m.dither) + "}";
+    }
+
+    {
+        // Varias secuencias, song, STEP y exportar (M5-A)
+        const mk2::app::SeqStatus& q = s.seq;
+        j += ",\"seq\":{\"current\":" + std::to_string(q.current);
+        j += ",\"next\":" + std::to_string(q.next);
+        j += ",\"used\":[";
+        for (size_t i = 0; i < q.used.size(); ++i) j += std::string(i ? "," : "") + jsonBool(q.used[i]);
+        j += "],\"lengths\":[";
+        for (size_t i = 0; i < q.lengths.size(); ++i) j += (i ? "," : "") + std::to_string(q.lengths[i]);
+        j += "],\"names\":[";
+        for (size_t i = 0; i < q.names.size(); ++i) j += (i ? "," : "") + jsonStr(q.names[i]);
+        j += "],\"ppq\":" + std::to_string(q.ppq);
+        j += ",\"loopTicks\":" + std::to_string(q.loopTicks);
+        j += ",\"tick\":" + std::to_string(q.tick);
+        j += ",\"revision\":" + std::to_string(q.revision);
+        j += std::string(",\"songMode\":") + jsonBool(q.songMode);
+        j += std::string(",\"songLoop\":") + jsonBool(q.songLoop);
+        j += ",\"song\":[";
+        for (size_t i = 0; i < q.song.size(); ++i)
+            j += std::string(i ? "," : "") + "{\"seq\":" + std::to_string(q.song[i].seq) +
+                 ",\"reps\":" + std::to_string(q.song[i].reps) + "}";
+        j += "],\"songPos\":" + std::to_string(q.songPos);
+        j += ",\"songRep\":" + std::to_string(q.songRep);
+        j += ",\"songStep\":" + std::to_string(q.songStep);
+        j += ",\"stepPad\":" + std::to_string(q.stepPad);
+        j += ",\"stepBar\":" + std::to_string(q.stepBar);
+        j += ",\"stepGrid\":" + std::to_string(q.stepGrid);
+        j += std::string(",\"exporting\":") + jsonBool(q.exporting);
+        j += ",\"exportProgress\":" + jsonNum(q.exportProgress);
+        j += ",\"exportPath\":" + jsonStr(q.exportPath) + "}";
     }
 
     {

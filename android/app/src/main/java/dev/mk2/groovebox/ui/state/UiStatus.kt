@@ -63,6 +63,8 @@ data class UiStatus(
     val sampleEdit: SampleEditInfo? = null,
     /** Bloque `recIn` (modo REC IN, sin medidores ni tiempo: esos van en [RecMeter]); null si el núcleo no lo informa. */
     val recIn: RecInInfo? = null,
+    /** Bloque `seq` (secuenciador, NEXT SEQ y SONG); null si el núcleo no lo informa. El cabezal (`tick`) va aparte: [ParsedStatus.seqTick]. */
+    val seq: SeqInfo? = null,
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -274,6 +276,116 @@ private fun parseRecMeter(o: JSONObject?): RecMeter {
     return RecMeter(f("peakL").coerceIn(0f, 1f), f("peakR").coerceIn(0f, 1f), f("seconds").coerceAtLeast(0f))
 }
 
+/** Paso de la song: secuencia (0..15) y repeticiones. */
+@androidx.compose.runtime.Immutable
+data class SongStep(val seq: Int, val reps: Int)
+
+/**
+ * Bloque `seq` de statusJson. Los índices de secuencia son 0..15 (la UI muestra +1). [next] = -1 o igual a [current]
+ * significa que no hay ninguna en cola. [revision] cambia cuando cambia el contenido de la secuencia activa: solo
+ * entonces se vuelve a pedir `seqEvents`. El cabezal NO está aquí (cambia cada lectura): ver [ParsedStatus.seqTick].
+ * [stepPad] es un slot absoluto; [stepGrid] indexa [GRID_LABELS].
+ */
+@androidx.compose.runtime.Immutable
+data class SeqInfo(
+    val current: Int = 0,
+    val next: Int = -1,
+    val used: List<Boolean> = List(16) { false },
+    val lengths: List<Int> = List(16) { 0 },
+    val names: List<String> = List(16) { "" },
+    val ppq: Int = 960,
+    val loopTicks: Int = 0,
+    val revision: Int = 0,
+    val songMode: Boolean = false,
+    val songLoop: Boolean = false,
+    val song: List<SongStep> = emptyList(),
+    val songPos: Int = -1,
+    val songRep: Int = 0,
+    val stepPad: Int = -1,
+    val stepBar: Int = 0,
+    val stepGrid: Int = 4,
+    val exporting: Boolean = false,
+    val exportProgress: Float = 0f,
+    val exportPath: String = "",
+) {
+    val barTicks: Int get() = ppq.coerceAtLeast(1) * 4
+
+    /** Compases del loop de la secuencia activa. */
+    val bars: Int get() = if (loopTicks > 0) (loopTicks / barTicks).coerceAtLeast(1) else lengths.getOrElse(current) { 1 }.coerceAtLeast(1)
+
+    val queued: Boolean get() = next in 0..15 && next != current
+
+    fun isUsed(i: Int): Boolean = used.getOrElse(i) { false }
+
+    fun lengthOf(i: Int): Int = lengths.getOrElse(i) { 0 }
+
+    /** Nombre de la secuencia [i] o, si no tiene, "SEQ 03". */
+    fun label(i: Int): String = names.getOrElse(i) { "" }.ifEmpty { String.format(java.util.Locale.US, "SEQ %02d", i + 1) }
+
+    /** Ticks de un paso de la rejilla [grid] (índice de [GRID_LABELS]). */
+    fun stepTicks(grid: Int): Int = seqStepTicks(ppq, grid)
+}
+
+/** Duración en ticks de un paso de cada rejilla: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T. */
+fun seqStepTicks(ppq: Int, grid: Int): Int {
+    val q = ppq.coerceAtLeast(1)
+    return when (grid) {
+        0 -> q
+        1 -> q * 2 / 3
+        2 -> q / 2
+        3 -> q / 3
+        5 -> q / 6
+        6 -> q / 8
+        7 -> q / 12
+        else -> q / 4
+    }.coerceAtLeast(1)
+}
+
+private fun anyOn(v: Any?): Boolean = when (v) {
+    is Boolean -> v
+    is Number -> v.toDouble() > 0.0
+    is String -> v.equals("true", true) || v == "1"
+    else -> false
+}
+
+private fun parseSeq(o: JSONObject?): SeqInfo? {
+    o ?: return null
+    fun <T> list16(a: org.json.JSONArray?, pad: T, f: (Int) -> T): List<T> =
+        List(maxOf(16, a?.length() ?: 0)) { if (a != null && it < a.length()) f(it) else pad }
+    val usedA = o.optJSONArray("used")
+    val lenA = o.optJSONArray("lengths")
+    val namA = o.optJSONArray("names")
+    val songA = o.optJSONArray("song")
+    val song = ArrayList<SongStep>()
+    if (songA != null) {
+        for (i in 0 until songA.length()) {
+            val s = songA.optJSONObject(i) ?: continue
+            song += SongStep(s.optInt("seq").coerceIn(0, 15), s.optInt("reps", 1).coerceAtLeast(1))
+        }
+    }
+    return SeqInfo(
+        current = o.optInt("current").coerceIn(0, 15),
+        next = o.optInt("next", -1),
+        used = list16(usedA, false) { anyOn(usedA!!.opt(it)) },
+        lengths = list16(lenA, 0) { lenA!!.optInt(it) },
+        names = list16(namA, "") { namA!!.optString(it) },
+        ppq = o.optInt("ppq", 960).coerceAtLeast(1),
+        loopTicks = o.optInt("loopTicks").coerceAtLeast(0),
+        revision = o.optInt("revision"),
+        songMode = o.optBoolean("songMode"),
+        songLoop = o.optBoolean("songLoop"),
+        song = song,
+        songPos = o.optInt("songPos", -1),
+        songRep = o.optInt("songRep"),
+        stepPad = o.optInt("stepPad", -1),
+        stepBar = o.optInt("stepBar").coerceAtLeast(0),
+        stepGrid = o.optInt("stepGrid", 4).coerceIn(0, 7),
+        exporting = o.optBoolean("exporting"),
+        exportProgress = o.optDouble("exportProgress", 0.0).let { if (it.isNaN()) 0f else it.toFloat().coerceIn(0f, 1f) },
+        exportPath = o.optString("exportPath"),
+    )
+}
+
 private fun parseMachine(m: JSONObject?): MachineInfo? =
     if (m == null) null else MachineInfo(preset = m.optString("preset"), name = m.optString("name"))
 
@@ -378,6 +490,8 @@ class ParsedStatus(
     val browse: BrowseState = BrowseState(),
     val project: ProjectState = ProjectState(),
     val recMeter: RecMeter = RecMeter(),
+    /** Cabezal (ticks) de `seq.tick`: cambia en cada lectura, por eso no forma parte de [SeqInfo]. */
+    val seqTick: Int = 0,
 )
 
 private fun parseBrowse(b: JSONObject?): BrowseState {
@@ -478,6 +592,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             machine = parseMachine(o.optJSONObject("machine")),
             sampleEdit = parseSampleEdit(o.optJSONObject("sampleEdit")),
             recIn = parseRecIn(o.optJSONObject("recIn")),
+            seq = parseSeq(o.optJSONObject("seq")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,
@@ -489,6 +604,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
         parseBrowse(o.optJSONObject("browse")),
         parseProject(o.optJSONObject("project")),
         parseRecMeter(o.optJSONObject("recIn")),
+        o.optJSONObject("seq")?.optInt("tick")?.coerceAtLeast(0) ?: 0,
     )
 } catch (e: Exception) {
     ParsedStatus(UiStatus(), AudioInfo(), 0f)

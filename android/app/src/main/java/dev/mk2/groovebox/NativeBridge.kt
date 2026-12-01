@@ -185,6 +185,31 @@ object NativeBridge {
     /** Extra: hay una toma con fuente INPUT armada o grabando (el servicio sube/baja el tipo microphone). Barata. */
     external fun recInputActive(): Boolean
 
+    // --- Secuencias, edicion de eventos, song y exportar (M5-A). El estado llega en statusJson().seq y los campos
+    //     de las paginas "seq", "step", "nextseq" y "song" en page.fields. Seguras sin motor iniciado. ---
+    /** Cambia a la secuencia 0..15: parado = ya; en marcha = se pone en cola (NEXT) y cambia al acabar el loop. */
+    external fun seqSelect(index: Int)
+    external fun seqCopy(src: Int, dst: Int)
+    external fun seqClear(index: Int)
+    /** Compases de la secuencia activa (1, 2, 4, 8, 16 o 32); solo con el transporte parado. */
+    external fun seqSetLength(bars: Int)
+    /** Extra: nombre de la secuencia [index] (vacio = "SEQnn"). */
+    external fun seqRename(index: Int, name: String)
+    /** [tick, slot, vel, durTicks, tune, cutoff, length] x N de la secuencia activa con fromTick <= tick < toTick. */
+    external fun seqEvents(fromTick: Int, toTick: Int): IntArray
+    external fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int)
+    /** Borra los eventos de ese slot en ese tick (+-1 tick). */
+    external fun eventRemove(slot: Int, tick: Int)
+    external fun eventSetVel(slot: Int, tick: Int, vel: Int)
+    external fun eventMove(slot: Int, tick: Int, newTick: Int)
+    external fun songSetMode(on: Boolean)
+    external fun songSetLoop(on: Boolean)
+    external fun songInsert(pos: Int, seq: Int, reps: Int)
+    external fun songRemove(pos: Int)
+    external fun songSet(pos: Int, seq: Int, reps: Int)
+    /** [what] = "seq" (la secuencia activa x [loops], 1..16) o "song"; render offline en el nucleo, 2 s de cola. */
+    external fun exportWav(what: String, loops: Int)
+
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String
 }

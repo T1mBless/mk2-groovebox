@@ -355,7 +355,7 @@ gb.setModeById("browse");          // la preescucha solo suena con la página BR
 - `message` también lleva la confirmación pendiente del MK2 (`SAVE PROJ_003? JOG=OK`, `LOAD? JOG=OK`).
 - `browseFooter()` devuelve el pie que muestra el MK2.
 
-Formato de `project.json` (versión 2; la versión 1 se sigue leyendo y deja la máquina en CLEAN con Res 960; la escritura es indentada, `swing` y los parámetros son floats exactos):
+Formato de `project.json` (versión 3 desde M5-A: 16 secuencias y song, ver "Secuencias, STEP, NEXT SEQ, SONG y exportar"; el ejemplo siguiente es el de la versión 2, que se sigue leyendo; la versión 1 se sigue leyendo y deja la máquina en CLEAN con Res 960; la escritura es indentada, `swing` y los parámetros son floats exactos):
 
 ```json
 {
@@ -376,7 +376,7 @@ Formato de `project.json` (versión 2; la versión 1 se sigue leyendo y deja la 
 }
 ```
 
-`machine` (global): `preset` = id (`clean v1226 v1240 v1644 lofi32 lofi16 lofi8 custom`); con un preset fijo manda la tabla y los campos son el punto de partida de CUSTOM; `params.machine` por pad = `"global"` o un id. `clickMode` 0 off / 1 rec / 2 on; `levels16Type` 0 vel / 1 tune / 2 filter / 3 decay; `grid` es el índice de `Grid` (0 = 1/4 ... 7 = 1/32T). `file` debe empezar por `samples/` y no puede contener `..`, `\` ni `:`. Parser: máx. 16 MB, profundidad 32, 262144 valores; hasta 8192 eventos y 128 slots; los números fuera de rango se recortan y los enteros inválidos (slot, vel, tick...) rechazan el proyecto.
+`machine` (global): `preset` = id (`clean v1226 v1240 v1644 lofi32 lofi16 lofi8 custom`); con un preset fijo manda la tabla y los campos son el punto de partida de CUSTOM; `params.machine` por pad = `"global"` o un id. `clickMode` 0 off / 1 rec / 2 on; `levels16Type` 0 vel / 1 tune / 2 filter / 3 decay; `grid` es el índice de `Grid` (0 = 1/4 ... 7 = 1/32T). `file` debe empezar por `samples/` y no puede contener `..`, `\` ni `:`. Parser: máx. 16 MB, profundidad 32, 262144 valores; hasta 8192 eventos por secuencia y 128 slots; los números fuera de rango se recortan y los enteros inválidos (slot, vel, tick...) rechazan el proyecto.
 
 ## Engine (secuenciador)
 
@@ -390,7 +390,7 @@ ejecuta en orden, cada uno en su muestra. `hostTimeNs` es un reloj monótono en 
 debe ser el mismo en `process`, `padDown`, `padUp` y `tapTempo`. La UI lee `snapshotStatus()`
 (atomics relaxed, sin locks).
 
-**Tiempo.** PPQ 960, compás 4/4 (3840 ticks), loop de 1/2/4/8 compases (2 por defecto), tempo 30-300
+**Tiempo.** PPQ 960, compás 4/4 (3840 ticks), loop de 1/2/4/8/16/32 compases por secuencia (2 por defecto; ver "Secuencias, STEP, NEXT SEQ, SONG y exportar"), tempo 30-300
 BPM (90). `ticksPerSample = bpm*960/(60*rate)`. Cada evento (secuencia, noteOff, click, repeat, fin
 de loop) se dispara en su muestra exacta: `process` parte el bloque en sub-bloques y llama a
 `Sampler::renderPart` entre eventos (tolerancia 1e-3 muestras por redondeo de doubles).
@@ -411,7 +411,7 @@ const mk2::EngineStatus st = eng.snapshotStatus(); // transporte, bar:beat:tick,
 | `padDown/padUp/padPressure` | `padDown` suena en el siguiente `process` (ver abajo) |
 | `play()`, `playFromStart()`, `stop()`, `stopAndRewind()`, `setRecordArmed(b)` | Armado + play = cuenta previa (si está activa) y luego overdub. `stopAndRewind`: parado vuelve al inicio y corta las notas. Armar/desarmar en marcha alterna Playing/Recording |
 | `setTimingRes(960 \| 96)` | Resolución de timing: con 96 (estilo MPC60) los golpes grabados en vivo se redondean a la rejilla de 10 ticks (960/96) tras la cuantización. Es la resolución interna, no cuantización musical; lo ya grabado no cambia; `prepare` la devuelve a 960 |
-| `setTempo`, `tapTempo(ns)`, `setLengthBars(1/2/4/8)` | Tap: media de los últimos 4 intervalos (4 taps a 500 ms = 120 BPM); se reinicia si pasan más de 2 s. Longitud solo con el transporte parado |
+| `setTempo`, `tapTempo(ns)`, `setLengthBars(1/2/4/8/16/32)` | Tap: media de los últimos 4 intervalos (4 taps a 500 ms = 120 BPM); se reinicia si pasan más de 2 s. Longitud solo con el transporte parado |
 | `setQuantize(on, Grid)`, `setSwing(50..75)` | Redondea a la rejilla más cercana; swing retrasa los pasos impares de 1/8 y 1/16 en `(swing-50)/50*grid` |
 | `setNoteRepeat(on, Grid)` | Cada pad mantenido se redispara en cada múltiplo del grid. En marcha: alineado al tick del loop (primer golpe en la siguiente línea de rejilla); parado/cuenta previa: reloj libre que empieza en el primer pad (golpe inmediato). Velocity = última `padPressure` posterior al `padDown`, si no la inicial. Se graban si se graba (no se les aplica swing) |
 | `setMetronome(ClickMode, countIn)` | `ClickMode`: `Off`, `RecOnly` (click en la cuenta previa y mientras se graba) o `Always` (también al reproducir). Existe un overload `setMetronome(bool, countIn)` (true = `Always`). Click procedural (seno con caída de 15 ms, 1500 Hz tiempo 1 y 1000 Hz resto, -12 dBFS) mezclado tras el sampler. Cuenta previa: 1 compás (4 clicks) si `countIn`, sea cual sea el modo. `EngineStatus::clickMode` (y `clickOn` = modo != Off) |
@@ -505,6 +505,49 @@ Remuestreo creativo estilo SP-202: graba en el sample del pad lo que hoy hace la
 **Página PROGRAM** (campos nuevos AL FINAL, tras `mach`, índices 22..31): `bwhat` (recorre combinaciones típicas con el jog: `TUN+MCH+TRM` (por defecto), `ALL`, `MCH`, `TUN`, `FLT`, `TRM`, `MCH+FLT`, `TUN+MCH+FLT+TRM`, `NONE`; muestra el texto de lo marcado, también si se afinó a medida), `btune`, `bmach`, `bfilt`, `btrim`, `benv` (ON/OFF; afinan bit a bit lo mismo que `bwhat`), `bnorm` (ON/OFF), `bake` (`JOG=BAKE`; `BAKING...` mientras trabaja), `quality` (HI-FI/STD/LONG/LO-FI; el jog cambia la calidad y pulsarlo convierte y hornea) y `unbake` (`JOG=UNDO` si hay respaldo, `-` si no). Pulsar el jog (que actúa al soltar y solo si no se giró) en `bake` o `quality` pide `BAKE A06? JOG=OK` / `LO-FI A06? JOG=OK` (10 s; girar, otro botón o un pad lo cancelan) y la siguiente pulsación hornea. Con la tecla ENTER de la tablet (`pressEnter`): el primer ENTER pide la confirmación y el segundo en el mismo campo hornea. Mensajes: `BAKING...`, `BAKED A06`, `UNBAKED`, `EMPTY PAD`, `NOTHING TO UNBAKE`, `BAKE CANCELLED` (el pad cambió de sample mientras se horneaba), `BAKE FAILED: ...`. El LCD muestra `BAKING...` mientras dura.
 
 **Estado**: `GrooveboxStatus::baking` (BAKE en curso) y `GrooveboxStatus::unbakeAvailable` (el slot seleccionado tiene respaldo). Para la tablet basta añadir a `statusJson` (`jni_bridge.cpp`) `"baking":<bool>` y `"unbakeAvailable":<bool>`; los campos y el mensaje ya viajan por `page`/`message`.
+
+## Secuencias, STEP, NEXT SEQ, SONG y exportar (M5-A)
+
+**Engine.** 16 secuencias con memoria preasignada para todas en el constructor (`Sequence` = 8192 eventos x 20 B = 160 KB cada una; 2,6 MB en total, mas 2,6 MB del banco de importacion `loadBank` y los 32 snapshots de undo/redo: ~13 MB por Engine). La ACTIVA suena, graba y se edita; cada una tiene su longitud (1, 2, 4, 8, 16 o 32 compases; por defecto 2). Todo llega por la cola de comandos y se ejecuta en el hilo de audio sin reservas (probado con el contador de `operator new`).
+
+| API (`Engine`) | Notas |
+|---|---|
+| `selectSequence(i)` | Parado o en cuenta previa: cambia ya. En marcha: queda como NEXT (`EngineStatus::nextSeq`) y cambia en la MUESTRA en que acaba el loop actual (mismo punto que el fin de loop: sin huecos ni solapes); pedir la activa cancela el NEXT; un STOP aplica el NEXT pendiente. Al cambiar se sueltan los noteOffs pendientes y **se vacian el undo y el redo** (el historial vale solo para la secuencia activa) |
+| `copySequence(src, dst)`, `clearSequence(i)` | Copia eventos y longitud. Si `dst`/`i` es la activa deja un snapshot de undo (y, si cambia la longitud en marcha, recoloca el cabezal); si no, sin undo |
+| `setSequenceLength(i, bars)` / `setLengthBars(bars)` | La activa solo con el transporte parado; las demas, siempre. Validas: 1, 2, 4, 8, 16, 32 |
+| `setSongMode`, `setSongLoop`, `songInsert/Remove/Set(pos, seq, reps)` | Song de hasta 64 pasos `{seq 0..15, reps 1..16}`. Con songMode ON y la lista no vacia, PLAY arranca en el paso actual (PLAY START y el segundo STOP, en el paso 1); cada fin de loop cuenta una repeticion y al completar las del paso se cambia de secuencia en esa misma muestra. Al acabar la lista: songLoop ON da la vuelta; OFF para el transporte, vuelve al paso 1 y al inicio. Activar songMode en marcha reinicia la song en el paso 1 al acabar el loop. `EngineStatus::songPos/songRep/songSteps/song[]` |
+| `eventAdd(slot, tick, vel, dur, mods)`, `eventRemove(slot, tick)`, `eventSetVel(slot, tick, vel)`, `eventMove(slot, tick, newTick)` | Edicion de la secuencia ACTIVA. `Remove/SetVel/Move` actuan sobre los eventos de ese slot en `tick` +-1 tick; `tick` fuera del loop se ignora y `Move` recorta `newTick` al loop. **Undo agrupado**: la primera edicion deja un snapshot y las siguientes, separadas menos de 500 ms (reloj de MUESTRAS del Engine, no de pared), lo comparten. El cabezal se re-sincroniza: un evento anadido por delante suena en esta misma pasada |
+| `stepToggle(slot, tick, tol, vel)`, `stepAccent(slot, tick, tol, accent, normal)` | Extras para el step sequencer: ventana `[tick - tol, tick + tol)`; alterna (borra si hay, crea si no) o alterna el acento (127 frente a la velocity normal). Atomicos en el hilo de audio |
+| `copySequenceRange(seq, from, to, out)` | Lectura fuera del tiempo real con el protocolo de `copySequence` (ticket atomico; el hilo de audio copia solo el tramo `[from, to)` de la secuencia `seq`, -1 = activa). `copySequence(vector&)` es el caso "toda la activa" |
+| `loadBank(SequenceBank)` | Carga de golpe las 16 secuencias, longitudes, activa y song (proyectos). Deja un snapshot de undo solo si la activa no cambia |
+| `setView(from, cellTicks)`, `viewMask/viewAccent/viewCount(slot)`, `viewGeneration()` | "Vista de pasos": el hilo de audio publica, por slot, las celdas (16 de `cellTicks` desde `from`; la celda c cubre `from + c*cell +- cell/2`) con eventos, con acento (vel 127) y cuantos eventos hay; se recalcula al cambiar la vista o la secuencia. La UI del MK2 la usa para los LEDs y el LCD sin copiar la secuencia |
+| `EngineStatus` | `curSeq`, `nextSeq`, `seqEventCount[16]`, `seqBars[16]`, `songMode/songLoop/songPos/songRep/songSteps/song[]`. `seqRevision` cambia con CUALQUIER cambio de contenido (golpes grabados, ediciones, borrados, undo/redo, cambio de secuencia, cargas) |
+
+**Groovebox / MK2.** `seq` (01..16, `*` si tiene eventos; `03*>04` con un NEXT en cola) se anade AL FINAL de los campos de MAIN (el jog cambia de secuencia; el LCD de MAIN lo muestra entre LOOP y VOL; en marcha dice `NEXT 04`). El MK2 llega a las paginas con MODE + pad 6 / 7 / 8 / 12.
+
+| Pagina | Campos (`page.fields`) y controles |
+|---|---|
+| `seq` (SEQ) | `seq`, `len` (1..32 compases, solo parado: `STOP FIRST`), `bar` (pagina visible, `2/4`), `grid` (1/4..1/32T), `copy` (el jog elige el destino, pulsar pide `COPY 01>02? JOG=OK`, copia tambien nombre y longitud), `clear` (`CLEAR 03? JOG=OK`), `export` (`EXPORT SEQ x1? JOG=OK`), `exloops` (1..16). LCD: minirejilla de 6 pistas x 16 pasos (los 6 slots con mas eventos en la pagina visible; si faltan, los ultimos tocados) con el cabezal |
+| `step` (STEP) | `stepPad` (slot en edicion; por defecto el pad seleccionado), `bar`, `grid`, `svel` (1..127, 100), `svelmode` (`FIX`/`HIT`: la velocity del golpe), `len`. Los 16 pads son los 16 pasos de la PAGINA visible (`tick = pagina*16*paso + k*paso`, un paso fuera del loop da `OUT OF LOOP`): golpear alterna el paso (sin sonar ni grabar como golpe), SHIFT + pad alterna el acento (127/svel). LEDs: pasos del pad en edicion en su color (0,4 sin acento, pleno con acento) y el cabezal en blanco. **NUDGE < >** cambian de pagina; **SHIFT + NUDGE** mueve el foco; **PROGRAM SELECT** adopta el pad seleccionado como pad en edicion. Con el paso 1/16 la pagina es el compas |
+| `nextseq` (NEXT SEQ) | `seq`. Los pads 1..16 seleccionan (parado) o ponen en cola (en marcha) la secuencia 1..16, sin sonar ni grabar. LEDs: la actual brillante (verde), la de la cola parpadeando (ambar, 4 Hz), las que tienen eventos tenues, las vacias apagadas. LCD: actual, siguiente, posicion en el loop y las 16 |
+| `song` (SONG) | `step` (`02/05`), `sseq`, `reps` (1..16), `insert` (inserta DESPUES del paso en edicion una copia del actual, o la secuencia activa si la lista esta vacia), `delete`, `songmode`, `songloop`, `export` (`EXPORT SONG? JOG=OK`). LCD: lista de 5 lineas con el paso en edicion en inverso y el que suena marcado con `>` |
+
+El estado de la song y las longitudes viven tambien en `Groovebox` (espejo inmediato; el Engine los aplica por la cola). Los nombres (`SEQ01`...) viven en `Groovebox` (`seqSetName`, hasta 24 caracteres).
+
+**API de anfitrion (`Groovebox`).** `seqSelect`, `seqCopy`, `seqClear`, `seqSetLength`, `seqSetName`, `seqEvents(from, to, out)` (bloquea hasta que responde el audio, 250 ms max), `eventAdd/Remove/SetVel/Move`, `songSetMode/SetLoop/Insert/Remove/Set`, `exportWav(what, loops)`. JNI (`NativeBridge`): las mismas con los nombres del contrato; `seqEvents` devuelve `[tick, slot, vel, durTicks, tune, cutoff, length]` x N; extra `seqRename(index, name)`. `statusJson` anade:
+
+```json
+"seq": {"current":0,"next":-1,"used":[true,false,...],"lengths":[2,2,...],"names":["SEQ01",...],
+  "ppq":960,"loopTicks":7680,"tick":1234,"revision":57,"songMode":false,"songLoop":false,
+  "song":[{"seq":0,"reps":2}],"songPos":0,"songRep":0,"songStep":0,
+  "stepPad":5,"stepBar":0,"stepGrid":4,"exporting":false,"exportProgress":0.0,"exportPath":""}
+```
+
+`current`/`next` son 0..15 (`next` = -1 sin cola); `stepPad` es un slot absoluto; `stepBar` es la PAGINA de 16 pasos (empieza en `stepBar*16*paso`); `stepGrid` es el indice de `Grid`; `songStep` es el paso en edicion de la pagina SONG; `revision` cambia con el contenido de la secuencia activa.
+
+**Exportar.** `exportWav("seq", loops)` (la secuencia activa x `loops`, 1..16) o `("song", _)` (la lista completa UNA vez, aunque songLoop este ON) corre en el trabajador, con un `Engine` PROPIO y temporal (nunca el del audio): copia los samples, `PadParams`, mutes, maquina global, volumen y tempo, carga las secuencias leidas con `copySequenceRange` y las renderiza en bloques de 512 hasta el final del ultimo loop; entonces para el transporte (las voces siguen sonando) y anade 2 s de cola. Se escribe en streaming (sin cargar el audio entero en memoria; tope 20 min) un WAV float32 estereo a la frecuencia del motor en `<projectsDir>/../exports/<proyecto>_<seq|song>_<yyyymmdd-hhmmss>.wav` (si no se puede crear esa carpeta, `<projectsDir>/exports`; si el nombre existe se anade `_2`...). Mensajes `EXPORT 45%` (cada 5 %) y `EXPORTED <nombre>`; `status().seq.exporting/exportProgress/exportPath`. Necesita biblioteca (`SIN BIBLIOTECA` si no) y el audio en marcha para leer las secuencias. Prueba `export_seq_renders_...` / `export_song_renders_...`: la duracion es exacta (`loops*loop + 2 s`) y el render coincide con el motor en vivo (mismas notas, mismos bloques parciales) con diferencia maxima 0 (tolerancia del test 1e-5).
+
+**Proyectos v3** (`kProjectVersion = 3`): se sustituyen `loopBars` y `sequence` por `"currentSeq"`, `"sequences"` (16 como maximo: `{"name","bars","events":[...]}`) y `"song": {"mode","loop","steps":[{"seq","reps"}]}`. Las versiones 1 y 2 se leen metiendo su secuencia unica (`loopBars` + `sequence`) en la secuencia 1. `ProjectData` pasa a `seqs[16]`, `currentSeq`, `song`, `songMode`, `songLoop` (ya no tiene `loopBars` ni `events`). Guardar lee cada secuencia con eventos por `copySequenceRange`; cargar usa `Engine::loadBank` (atomico). Cambiar un nombre, una longitud o la song marca el proyecto como modificado.
 
 ## LCD: compresión y límite de tamaño
 

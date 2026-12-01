@@ -204,6 +204,34 @@ struct RecInStatus {
     bool undoAvailable = false;
 };
 
+// Varias secuencias, song, STEP y exportacion (M5-A; ver "Secuencias, STEP, NEXT SEQ, SONG y exportar" en core/README.md).
+struct SongStepView {
+    int seq = 0;   // 0..15
+    int reps = 1;  // 1..16
+};
+
+struct SeqStatus {
+    int current = 0;                       // secuencia activa 0..15
+    int next = -1;                         // en cola (NEXT) o -1
+    std::array<bool, 16> used{};           // tiene eventos
+    std::array<int, 16> lengths{};         // compases de cada secuencia
+    std::array<std::string, 16> names;
+    int ppq = 960;
+    std::uint32_t loopTicks = 0;           // ticks del loop de la secuencia activa
+    std::uint32_t tick = 0;                // posicion en el loop
+    std::uint32_t revision = 0;            // cambia con el contenido de la secuencia activa (para volver a pedir seqEvents)
+    bool songMode = false, songLoop = false;
+    std::vector<SongStepView> song;
+    int songPos = 0, songRep = 0;          // paso que suena y repeticion (0-based)
+    int songStep = 0;                      // paso en edicion (campo `step` de SONG)
+    int stepPad = 0;                       // slot absoluto en edicion en STEP
+    int stepBar = 0;                       // PAGINA de 16 pasos (empieza en stepBar*16*paso); con 1/16 coincide con el compas
+    int stepGrid = 4;                      // indice de Grid (4 = 1/16)
+    bool exporting = false;
+    float exportProgress = 0.0f;           // 0..1
+    std::string exportPath;                // ruta del ultimo WAV exportado ("" = ninguno)
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -264,6 +292,7 @@ struct GrooveboxStatus {
     RecInStatus recIn;
     BrowseStatus browse;
     ProjectStatus project;
+    SeqStatus seq;
 };
 
 // Datos del sample de un slot (valid = false si esta vacio).
@@ -353,6 +382,28 @@ public:
     void hostSetErase(bool held);      // como ERASE: true al pulsar, false al soltar
     void hostClearSequence();          // como SHIFT+ERASE (deshacible)
     void hostSetLengthBars(int bars);  // 1/2/4/8, solo parado (en marcha avisa STOP FIRST)
+
+    // --- Varias secuencias, edicion de eventos, song y exportacion (M5-A). Seguras desde cualquier hilo salvo el de
+    //     audio; todo va por la cola de comandos del Engine (la edicion actua sobre la secuencia ACTIVA). ---
+    void seqSelect(int index);                    // 0..15; parado = ya, en marcha = NEXT al final del loop
+    void seqCopy(int src, int dst);               // eventos, longitud y nombre
+    void seqClear(int index);
+    void seqSetLength(int bars);                  // 1,2,4,8,16,32 de la activa; solo parado ("STOP FIRST")
+    void seqSetName(int index, const std::string& name);
+    // Eventos de la secuencia activa con fromTick <= tick < toTick (espera al hilo de audio; false si no responde).
+    bool seqEvents(int fromTick, int toTick, std::vector<SeqEvent>& out);
+    void eventAdd(int slot, int tick, int vel, int durTicks);
+    void eventRemove(int slot, int tick);         // +-1 tick
+    void eventSetVel(int slot, int tick, int vel);
+    void eventMove(int slot, int tick, int newTick);
+    void songSetMode(bool on);
+    void songSetLoop(bool on);
+    void songInsert(int pos, int seq, int reps);
+    void songRemove(int pos);
+    void songSet(int pos, int seq, int reps);
+    // Renderiza offline en el trabajador: what = "seq" (la secuencia activa x loops, 1..16) o "song" (la lista
+    // completa), mas 2 s de cola, a WAV float32 en <projectsDir>/../exports/<proyecto>_<seq|song>_<fecha>.wav.
+    void exportWav(const std::string& what, int loops);
 
     // --- Paginas (la fuente de verdad es Groovebox: el MK2 y la tablet llegan al mismo estado) ---
     void setMode(Mode m);

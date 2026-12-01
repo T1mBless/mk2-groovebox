@@ -239,7 +239,7 @@ std::string projectToJson(const ProjectData& d) {
     w.kvInt("version", kProjectVersion).kv("name", d.name);
     w.kvNum("bpm", d.bpm).kvF("swing", d.swing);
     w.key("quantize").beginObject().kvBool("on", d.quantOn).kvInt("grid", d.quantGrid).endObject();
-    w.kvInt("loopBars", d.loopBars).kvInt("clickMode", d.clickMode);
+    w.kvInt("clickMode", d.clickMode);
     w.kvInt("scale", d.scale).kvInt("root", d.root).kvInt("oct", d.oct);
     w.kvInt("levels16Type", d.levels16Type).kvInt("volumeDb", d.volumeDb);
     {
@@ -261,14 +261,31 @@ std::string projectToJson(const ProjectData& d) {
     w.key("mutes").beginArray();
     for (int m : d.mutes) w.integer(m);
     w.endArray();
-    w.key("sequence").beginArray();
-    for (const SeqEvent& e : d.events) {
+    w.kvInt("currentSeq", d.currentSeq);
+    w.key("sequences").beginArray();
+    for (const ProjectSeq& q : d.seqs) {
         w.beginObject();
-        w.kvInt("tick", e.tick).kvInt("slot", e.slot).kvInt("vel", e.vel).kvInt("durTicks", e.durTicks);
-        w.kvInt("tune", e.tune).kvInt("cutoff", e.cutoff).kvInt("length", e.length);
+        w.kv("name", q.name).kvInt("bars", q.bars);
+        w.key("events").beginArray();
+        for (const SeqEvent& e : q.events) {
+            w.beginObject();
+            w.kvInt("tick", e.tick).kvInt("slot", e.slot).kvInt("vel", e.vel).kvInt("durTicks", e.durTicks);
+            w.kvInt("tune", e.tune).kvInt("cutoff", e.cutoff).kvInt("length", e.length);
+            w.endObject();
+        }
+        w.endArray();
         w.endObject();
     }
     w.endArray();
+    w.key("song").beginObject().kvBool("mode", d.songMode).kvBool("loop", d.songLoop);
+    w.key("steps").beginArray();
+    for (const auto& st : d.song) {
+        w.beginObject();
+        w.kvInt("seq", st.first).kvInt("reps", st.second);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
     w.endObject();
     return w.take() + "\n";
 }
@@ -301,8 +318,11 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
             d.quantGrid = static_cast<int>(std::lround(r.num(*q, "grid", 4, 0, kGridCount - 1)));
         }
     }
-    d.loopBars = static_cast<int>(std::lround(r.num(root, "loopBars", kDefaultLengthBars, 1, 8)));
-    if (d.loopBars != 1 && d.loopBars != 2 && d.loopBars != 4 && d.loopBars != 8) r.fail("loopBars debe ser 1, 2, 4 u 8");
+    auto validBars = [](int b) { return b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 32; };
+    if (d.version < 3) {  // version 1 y 2: una sola secuencia (la 1)
+        d.seqs[0].bars = static_cast<int>(std::lround(r.num(root, "loopBars", kDefaultLengthBars, 1, 8)));
+        if (!validBars(d.seqs[0].bars) || d.seqs[0].bars > 8) r.fail("loopBars debe ser 1, 2, 4 u 8");
+    }
     d.clickMode = static_cast<int>(std::lround(r.num(root, "clickMode", 1, 0, 2)));
     d.scale = static_cast<int>(std::lround(r.num(root, "scale", 0, 0, 14)));
     d.root = static_cast<int>(std::lround(r.num(root, "root", 0, 0, 11)));
@@ -371,25 +391,72 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
                 d.mutes.push_back(static_cast<int>(e.n));
             }
     }
-    if (const Value* sq = root.get("sequence")) {
-        if (!sq->isArray() || sq->items.size() > kMaxSeqEvents) r.fail("sequence no valido o demasiado larga");
-        else
-            for (const Value& e : sq->items) {
-                if (!e.isObject()) {
-                    r.fail("evento no es un objeto");
-                    break;
-                }
-                SeqEvent ev;
-                ev.tick = static_cast<uint32_t>(r.intReq(e, "tick", 0, 8LL * kTicksPerBar - 1));
-                ev.slot = static_cast<uint16_t>(r.intReq(e, "slot", 0, kSlots - 1));
-                ev.vel = static_cast<uint8_t>(r.intReq(e, "vel", 1, 127));
-                ev.durTicks = static_cast<uint32_t>(r.intReq(e, "durTicks", 0, 1LL << 30));
-                ev.tune = static_cast<int8_t>(r.intReq(e, "tune", -kMaxHitTune, kMaxHitTune));
-                ev.cutoff = static_cast<uint8_t>(r.intReq(e, "cutoff", 0, 255));
-                ev.length = static_cast<uint8_t>(r.intReq(e, "length", 0, 255));
-                if (!r.ok()) break;
-                d.events.push_back(ev);
+    auto readEvents = [&](const Value& arr, std::vector<SeqEvent>& out) {
+        if (!arr.isArray() || arr.items.size() > kMaxSeqEvents) {
+            r.fail("sequence no valido o demasiado larga");
+            return;
+        }
+        for (const Value& e : arr.items) {
+            if (!e.isObject()) {
+                r.fail("evento no es un objeto");
+                return;
             }
+            SeqEvent ev;
+            ev.tick = static_cast<uint32_t>(r.intReq(e, "tick", 0, static_cast<long long>(kMaxLengthBars) * kTicksPerBar - 1));
+            ev.slot = static_cast<uint16_t>(r.intReq(e, "slot", 0, kSlots - 1));
+            ev.vel = static_cast<uint8_t>(r.intReq(e, "vel", 1, 127));
+            ev.durTicks = static_cast<uint32_t>(r.intReq(e, "durTicks", 0, 1LL << 30));
+            ev.tune = static_cast<int8_t>(r.intReq(e, "tune", -kMaxHitTune, kMaxHitTune));
+            ev.cutoff = static_cast<uint8_t>(r.intReq(e, "cutoff", 0, 255));
+            ev.length = static_cast<uint8_t>(r.intReq(e, "length", 0, 255));
+            if (!r.ok()) return;
+            out.push_back(ev);
+        }
+    };
+    if (d.version < 3) {
+        if (const Value* sq = root.get("sequence")) readEvents(*sq, d.seqs[0].events);
+    } else {
+        d.currentSeq = static_cast<int>(std::lround(r.num(root, "currentSeq", 0, 0, kSequenceCount - 1)));
+        if (const Value* sqs = root.get("sequences")) {
+            if (!sqs->isArray() || sqs->items.size() > static_cast<size_t>(kSequenceCount)) r.fail("sequences no valido");
+            else
+                for (size_t i = 0; i < sqs->items.size() && r.ok(); ++i) {
+                    const Value& q = sqs->items[i];
+                    if (!q.isObject()) {
+                        r.fail("secuencia no es un objeto");
+                        break;
+                    }
+                    ProjectSeq& ps = d.seqs[i];
+                    ps.name = r.str(q, "name", 48);
+                    ps.bars = static_cast<int>(std::lround(r.num(q, "bars", kDefaultLengthBars, 1, kMaxLengthBars)));
+                    if (!validBars(ps.bars)) r.fail("bars de la secuencia no valido");
+                    if (const Value* ev = q.get("events")) readEvents(*ev, ps.events);
+                }
+        }
+        if (const Value* so = root.get("song")) {
+            if (!so->isObject()) {
+                r.fail("song no es un objeto");
+            } else {
+                d.songMode = r.boolean(*so, "mode", false);
+                d.songLoop = r.boolean(*so, "loop", false);
+                if (const Value* st = so->get("steps")) {
+                    if (!st->isArray() || st->items.size() > static_cast<size_t>(kMaxSongSteps)) {
+                        r.fail("song.steps no valido");
+                    } else {
+                        for (const Value& e : st->items) {
+                            if (!e.isObject()) {
+                                r.fail("paso de song no valido");
+                                break;
+                            }
+                            const int sq = static_cast<int>(r.intReq(e, "seq", 0, kSequenceCount - 1));
+                            const int rp = static_cast<int>(r.intReq(e, "reps", 1, kMaxSongReps));
+                            if (!r.ok()) break;
+                            d.song.emplace_back(sq, rp);
+                        }
+                    }
+                }
+            }
+        }
     }
     if (!r.ok()) {
         err = r.err;

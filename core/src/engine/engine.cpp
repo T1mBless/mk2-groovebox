@@ -34,12 +34,21 @@ enum Flag : uint32_t {
 Engine::Engine()
     : exportBuf_(new Sequence()),
       importBuf_(new Sequence()),
-      seq_(new Sequence()),
+      importBank_(new Sequence[kSequenceCount]),
+      seqs_(new Sequence[kSequenceCount]),
       blockCmds_(new BlockCmd[kCmdCap]) {
     undo_.buf.reset(new Sequence[kUndoLevels]);
     redo_.buf.reset(new Sequence[kUndoLevels]);
     tap_.reserve(1 << 17);
     for (auto& t : triggerCount_) t.store(0, std::memory_order_relaxed);
+    bankMeta_.bars.fill(kDefaultLengthBars);
+    for (int i = 0; i < kSequenceCount; ++i) seqBars_[i] = kDefaultLengthBars;
+    for (auto& a : sSeqCount_) a.store(0, std::memory_order_relaxed);
+    for (auto& a : sSeqBars_) a.store(static_cast<uint32_t>(kDefaultLengthBars), std::memory_order_relaxed);
+    for (auto& a : sSong_) a.store(0, std::memory_order_relaxed);
+    for (auto& a : sViewOn_) a.store(0, std::memory_order_relaxed);
+    for (auto& a : sViewAcc_) a.store(0, std::memory_order_relaxed);
+    for (auto& a : sViewCnt_) a.store(0, std::memory_order_relaxed);
     recomputeTps();
 }
 
@@ -60,7 +69,17 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
     Cmd c;
     while (cmdQ_.try_pop(c)) {
     }
-    seq_->clear();
+    for (int i = 0; i < kSequenceCount; ++i) {
+        seqs_[i].clear();
+        seqBars_[i] = kDefaultLengthBars;
+    }
+    cur_ = 0;
+    next_ = -1;
+    songN_ = songPos_ = songRep_ = 0;
+    songMode_ = songLoop_ = songRestart_ = false;
+    editSnapValid_ = false;
+    editLastT_ = 0;
+    bankPending_.store(false, std::memory_order_relaxed);
     undo_.clear();
     redo_.clear();
     undoPass_ = 0;
@@ -223,6 +242,152 @@ void Engine::setLengthBars(int bars) {
     push(c);
 }
 
+void Engine::setSequenceLength(int index, int bars) {
+    Cmd c;
+    c.type = CmdType::SeqLen;
+    c.i = index;
+    c.i2 = bars;
+    push(c);
+}
+
+void Engine::selectSequence(int index) {
+    if (index < 0 || index >= kSequenceCount) return;
+    Cmd c;
+    c.type = CmdType::SelSeq;
+    c.i = index;
+    push(c);
+}
+
+void Engine::copySequence(int src, int dst) {
+    if (src < 0 || src >= kSequenceCount || dst < 0 || dst >= kSequenceCount) return;
+    Cmd c;
+    c.type = CmdType::CopySeq;
+    c.i = src;
+    c.i2 = dst;
+    push(c);
+}
+
+void Engine::clearSequence(int index) {
+    if (index < 0 || index >= kSequenceCount) return;
+    Cmd c;
+    c.type = CmdType::ClearSeq;
+    c.i = index;
+    push(c);
+}
+
+void Engine::setSongMode(bool on) {
+    Cmd c;
+    c.type = CmdType::SongMode;
+    c.b = on;
+    push(c);
+}
+
+void Engine::setSongLoop(bool on) {
+    Cmd c;
+    c.type = CmdType::SongLoop;
+    c.b = on;
+    push(c);
+}
+
+void Engine::songInsert(int pos, int seq, int reps) {
+    Cmd c;
+    c.type = CmdType::SongIns;
+    c.i = pos;
+    c.i2 = seq;
+    c.i3 = reps;
+    push(c);
+}
+
+void Engine::songRemove(int pos) {
+    Cmd c;
+    c.type = CmdType::SongRem;
+    c.i = pos;
+    push(c);
+}
+
+void Engine::songSet(int pos, int seq, int reps) {
+    Cmd c;
+    c.type = CmdType::SongSet;
+    c.i = pos;
+    c.i2 = seq;
+    c.i3 = reps;
+    push(c);
+}
+
+void Engine::eventAdd(int slot, uint32_t tick, uint8_t vel, uint32_t durTicks, const HitMods& mods) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::EvAdd;
+    c.i = slot;
+    c.u = tick;
+    c.u2 = durTicks;
+    c.vel = vel;
+    c.mods = mods;
+    c.mods.tune = static_cast<int8_t>(mods.tune < -kMaxHitTune ? -kMaxHitTune : (mods.tune > kMaxHitTune ? kMaxHitTune : mods.tune));
+    push(c);
+}
+
+void Engine::eventRemove(int slot, uint32_t tick) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::EvRem;
+    c.i = slot;
+    c.u = tick;
+    push(c);
+}
+
+void Engine::eventSetVel(int slot, uint32_t tick, uint8_t vel) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::EvVel;
+    c.i = slot;
+    c.u = tick;
+    c.vel = vel;
+    push(c);
+}
+
+void Engine::eventMove(int slot, uint32_t tick, uint32_t newTick) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::EvMove;
+    c.i = slot;
+    c.u = tick;
+    c.u2 = newTick;
+    push(c);
+}
+
+void Engine::stepToggle(int slot, uint32_t tick, uint32_t tol, uint8_t vel) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::StepToggle;
+    c.i = slot;
+    c.u = tick;
+    c.u2 = tol;
+    c.vel = vel;
+    push(c);
+}
+
+void Engine::stepAccent(int slot, uint32_t tick, uint32_t tol, uint8_t accentVel, uint8_t normalVel) {
+    if (slot < 0 || slot >= kSlots) return;
+    Cmd c;
+    c.type = CmdType::StepAccent;
+    c.i = slot;
+    c.u = tick;
+    c.u2 = tol;
+    c.vel = accentVel;
+    c.i2 = normalVel;
+    push(c);
+}
+
+uint32_t Engine::setView(uint32_t fromTick, uint32_t cellTicks) {
+    if (cellTicks == 0) cellTicks = 1;
+    if (viewFrom_.load(std::memory_order_relaxed) == fromTick && viewCell_.load(std::memory_order_relaxed) == cellTicks)
+        return viewReqGen_.load(std::memory_order_relaxed);
+    viewFrom_.store(fromTick, std::memory_order_relaxed);
+    viewCell_.store(cellTicks, std::memory_order_relaxed);
+    return viewReqGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
 void Engine::setQuantize(bool on, Grid grid) {
     Cmd c;
     c.type = CmdType::Quantize;
@@ -330,11 +495,35 @@ EngineStatus Engine::snapshotStatus() const {
     s.droppedEvents = sDropped_.load(rx);
     s.droppedCommands = droppedCmds_.load(rx);
     s.seqRevision = sSeqRev_.load(rx);
+    s.curSeq = sCur_.load(rx);
+    s.nextSeq = sNext_.load(rx);
+    for (size_t i = 0; i < s.seqEventCount.size(); ++i) {
+        s.seqEventCount[i] = sSeqCount_[i].load(rx);
+        s.seqBars[i] = static_cast<uint8_t>(sSeqBars_[i].load(rx));
+    }
+    const uint32_t sf = sSongFlags_.load(rx);
+    s.songMode = (sf & 1u) != 0;
+    s.songLoop = (sf & 2u) != 0;
+    s.songPos = sSongPos_.load(rx);
+    s.songRep = sSongRep_.load(rx);
+    s.songSteps = std::min(std::max(sSongN_.load(rx), 0), kMaxSongSteps);
+    for (int i = 0; i < s.songSteps; ++i) {
+        const uint32_t v = sSong_[static_cast<size_t>(i)].load(rx);
+        s.song[static_cast<size_t>(i)].seq = static_cast<uint8_t>(v & 0xFF);
+        s.song[static_cast<size_t>(i)].reps = static_cast<uint8_t>((v >> 8) & 0xFF);
+    }
     return s;
 }
 
 bool Engine::copySequence(std::vector<SeqEvent>& out, int timeoutMs) {
+    return copySequenceRange(-1, 0, 0xFFFFFFFFu, out, timeoutMs);
+}
+
+bool Engine::copySequenceRange(int seq, uint32_t fromTick, uint32_t toTick, std::vector<SeqEvent>& out, int timeoutMs) {
     std::lock_guard<std::mutex> lk(exportMutex_);
+    exportSeq_.store(seq, std::memory_order_relaxed);
+    exportFrom_.store(fromTick, std::memory_order_relaxed);
+    exportTo_.store(toTick, std::memory_order_relaxed);
     const uint32_t req = exportReq_.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (exportDone_.load(std::memory_order_acquire) != req) {
@@ -353,6 +542,30 @@ bool Engine::loadSequence(const SeqEvent* events, size_t count) {
     const uint32_t n = count > kMaxSeqEvents ? kMaxSeqEvents : static_cast<uint32_t>(count);
     importBuf_->assign(events, n);
     importPending_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool Engine::loadBank(const SequenceBank& bank) {
+    std::lock_guard<std::mutex> lk(importMutex_);
+    if (bankPending_.load(std::memory_order_acquire)) return false;
+    for (int i = 0; i < kSequenceCount; ++i) {
+        const auto& v = bank.events[static_cast<size_t>(i)];
+        const uint32_t n = v.size() > kMaxSeqEvents ? kMaxSeqEvents : static_cast<uint32_t>(v.size());
+        importBank_[i].assign(v.data(), n);
+        const int b = bank.bars[static_cast<size_t>(i)];
+        const bool ok = b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 32;
+        bankMeta_.bars[static_cast<size_t>(i)] = ok ? b : kDefaultLengthBars;
+    }
+    bankMeta_.current = std::min(std::max(bank.current, 0), kSequenceCount - 1);
+    bankMeta_.songN = static_cast<int>(std::min<size_t>(bank.song.size(), kMaxSongSteps));
+    for (int i = 0; i < bankMeta_.songN; ++i) {
+        const SongStep& st = bank.song[static_cast<size_t>(i)];
+        bankMeta_.song[i].seq = static_cast<uint8_t>(std::min<int>(st.seq, kSequenceCount - 1));
+        bankMeta_.song[i].reps = static_cast<uint8_t>(std::min(std::max<int>(st.reps, 1), kMaxSongReps));
+    }
+    bankMeta_.songMode = bank.songMode;
+    bankMeta_.songLoop = bank.songLoop;
+    bankPending_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -528,8 +741,27 @@ void Engine::mixPreviewVoice(PrevVoice& v, float* out, int n) {
 
 void Engine::snapshotUndo() {
     ++seqRev_;
+    editSnapValid_ = false;
     undo_.pushSlot().copyFrom(seq());  // preasignado: solo copia los eventos usados
     redo_.clear();                     // un cambio nuevo invalida el futuro
+}
+
+// Ediciones: la primera deja un snapshot; las siguientes, separadas menos de 500 ms (reloj de muestras), lo comparten.
+void Engine::editSnapshot() {
+    const int64_t now = samplesDone_ + curPos_;
+    const int64_t window = static_cast<int64_t>(rate_) / 2;
+    if (editSnapValid_ && now - editLastT_ < window) {
+        editLastT_ = now;
+        return;
+    }
+    snapshotUndo();  // pone editSnapValid_ = false
+    editSnapValid_ = true;
+    editLastT_ = now;
+}
+
+void Engine::afterEdit() {
+    ++seqRev_;
+    resyncCursor();
 }
 
 void Engine::undoNow() {
@@ -538,6 +770,7 @@ void Engine::undoNow() {
     redo_.pushSlot().copyFrom(seq());
     seq().copyFrom(undo_.top());
     undo_.pop();
+    editSnapValid_ = false;
     undoPass_ = 0;
     eraseSnap_ = false;
     resyncCursor();
@@ -550,6 +783,7 @@ void Engine::redoNow() {
     undo_.pushSlot().copyFrom(seq());
     seq().copyFrom(redo_.top());
     redo_.pop();
+    editSnapValid_ = false;
     undoPass_ = 0;
     eraseSnap_ = false;
     resyncCursor();
@@ -563,6 +797,349 @@ void Engine::resyncCursor() {
 
 void Engine::clearRec() {
     for (int i = 0; i < kSlots; ++i) recValid_[i] = false;
+}
+
+// Cambia la secuencia activa (hilo de audio). Suelta los noteOffs pendientes y vacia el undo y el redo. No toca el
+// reloj del click, del compas ni del repeat: si se llama al final del loop (tickPos_ ya envuelto) siguen vigentes.
+void Engine::switchSeq(int i) {
+    if (i < 0 || i >= kSequenceCount) return;
+    next_ = -1;
+    if (i == cur_) return;
+    for (int k = 0; k < nPending_; ++k) releaseNote(pending_[k].slot);
+    nPending_ = 0;
+    cur_ = i;
+    bars_ = seqBars_[i];
+    undo_.clear();
+    redo_.clear();
+    undoPass_ = 0;
+    eraseSnap_ = false;
+    editSnapValid_ = false;
+    if (tickPos_ >= static_cast<double>(loopTicks())) tickPos_ = std::fmod(tickPos_, static_cast<double>(loopTicks()));
+    ++seqRev_;
+    clearRec();
+    resyncCursor();
+}
+
+// Fin del loop (tickPos_ ya envuelto): song o NEXT.
+void Engine::onLoopEnd() {
+    int target = -1;
+    bool stopSong = false;
+    if (songMode_ && songN_ > 0) {
+        songClamp();
+        if (songRestart_) {
+            songRestart_ = false;
+            songPos_ = 0;
+            songRep_ = 0;
+        } else if (++songRep_ >= static_cast<int>(song_[songPos_].reps)) {
+            songRep_ = 0;
+            if (++songPos_ >= songN_) {
+                songPos_ = 0;
+                if (!songLoop_) stopSong = true;
+            }
+        }
+        target = song_[songPos_].seq;
+    } else if (next_ >= 0) {
+        target = next_;
+    }
+    next_ = -1;
+    if (stopSong) {
+        stopNow();
+        tickPos_ = 0.0;
+    }
+    if (target >= 0 && target != cur_) switchSeq(target);
+    else if (stopSong) resyncCursor();
+}
+
+void Engine::songClamp() {
+    if (songN_ <= 0) {
+        songN_ = 0;
+        songPos_ = songRep_ = 0;
+        return;
+    }
+    if (songPos_ < 0 || songPos_ >= songN_) {
+        songPos_ = songPos_ < 0 ? 0 : songN_ - 1;
+        songRep_ = 0;
+    }
+    const int r = static_cast<int>(song_[songPos_].reps);
+    if (songRep_ < 0) songRep_ = 0;
+    if (songRep_ >= r) songRep_ = r - 1;
+}
+
+void Engine::songInsNow(int pos, int seq, int reps) {
+    if (songN_ >= kMaxSongSteps) return;
+    pos = std::min(std::max(pos, 0), songN_);
+    for (int k = songN_; k > pos; --k) song_[k] = song_[k - 1];
+    song_[pos].seq = static_cast<uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
+    song_[pos].reps = static_cast<uint8_t>(std::min(std::max(reps, 1), kMaxSongReps));
+    ++songN_;
+    const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
+    if (running && songN_ > 1 && pos <= songPos_) ++songPos_;
+    songClamp();
+}
+
+void Engine::songRemNow(int pos) {
+    if (pos < 0 || pos >= songN_) return;
+    for (int k = pos; k + 1 < songN_; ++k) song_[k] = song_[k + 1];
+    --songN_;
+    const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
+    if (running) {
+        if (pos < songPos_) --songPos_;
+        else if (pos == songPos_) songRep_ = 0;
+    }
+    songClamp();
+}
+
+void Engine::songSetNow(int pos, int seq, int reps) {
+    if (pos < 0 || pos >= songN_) return;
+    song_[pos].seq = static_cast<uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
+    song_[pos].reps = static_cast<uint8_t>(std::min(std::max(reps, 1), kMaxSongReps));
+    songClamp();
+}
+
+// Tras cambiar la longitud del loop activo en marcha (copiar una secuencia encima): coloca el cabezal dentro del
+// loop nuevo y re-sincroniza click, compas, repeat y cursor.
+void Engine::relocateAfterLength() {
+    const double L = static_cast<double>(loopTicks());
+    if (tickPos_ >= L) tickPos_ = std::fmod(tickPos_, L);
+    if (state_ == Transport::Playing || state_ == Transport::Recording) {
+        for (int i = 0; i < nPending_; ++i) releaseNote(pending_[i].slot);
+        nPending_ = 0;
+        ++pass_;
+        repArmed_ = false;
+        resyncClick();
+        resyncBar();
+    }
+    clearRec();
+    resyncCursor();
+}
+
+void Engine::seqLenNow(int index, int bars) {
+    if (!(bars == 1 || bars == 2 || bars == 4 || bars == 8 || bars == 16 || bars == 32)) return;
+    if (index < 0) index = cur_;
+    if (index >= kSequenceCount) return;
+    if (index == cur_) {
+        if (state_ != Transport::Stopped) return;  // la activa solo cambia de longitud parada
+        seqBars_[index] = bars;
+        bars_ = bars;
+        if (tickPos_ >= static_cast<double>(loopTicks())) tickPos_ = 0.0;
+        resyncCursor();
+    } else {
+        seqBars_[index] = bars;
+    }
+}
+
+void Engine::copySeqNow(int src, int dst) {
+    if (src < 0 || src >= kSequenceCount || dst < 0 || dst >= kSequenceCount || src == dst) return;
+    if (dst == cur_) {
+        snapshotUndo();
+        undoPass_ = 0;
+    }
+    seqs_[dst].copyFrom(seqs_[src]);
+    seqBars_[dst] = seqBars_[src];
+    ++seqRev_;
+    if (dst == cur_) {
+        bars_ = seqBars_[dst];
+        relocateAfterLength();
+    }
+}
+
+void Engine::clearSeqNow(int i) {
+    if (i < 0 || i >= kSequenceCount) return;
+    if (i == cur_) {
+        if (!seq().empty()) {
+            snapshotUndo();
+            undoPass_ = 0;
+            seq().clear();
+            nextIdx_ = 0;
+            clearRec();
+        }
+    } else if (!seqs_[i].empty()) {
+        seqs_[i].clear();
+        ++seqRev_;
+    }
+}
+
+// --- Edicion de eventos de la secuencia activa ---
+void Engine::evAddNow(int slot, uint32_t tick, uint8_t vel, uint32_t dur, const HitMods& m) {
+    if (slot < 0 || slot >= kSlots || tick >= loopTicks()) return;
+    Sequence& s = seq();
+    if (s.full()) {
+        ++dropped_;
+        return;
+    }
+    editSnapshot();
+    SeqEvent e;
+    e.tick = tick;
+    e.slot = static_cast<uint16_t>(slot);
+    e.vel = vel == 0 ? 1 : (vel > 127 ? 127 : vel);
+    e.durTicks = dur;
+    e.pass = 0;
+    e.tune = m.tune;
+    e.cutoff = m.cutoff;
+    e.length = m.length;
+    s.insert(e);
+    afterEdit();
+}
+
+void Engine::evRemNow(int slot, uint32_t tick) {
+    const uint32_t lo = tick > 0 ? tick - 1 : 0;
+    const uint32_t hi = tick >= 0xFFFFFFF0u ? 0xFFFFFFFFu : tick + 2;
+    Sequence& s = seq();
+    bool any = false;
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi && !any; ++i) any = s[i].slot == slot;
+    if (!any) return;
+    editSnapshot();
+    s.eraseRange(lo, hi, slot);
+    afterEdit();
+}
+
+void Engine::evVelNow(int slot, uint32_t tick, uint8_t vel) {
+    const uint8_t v = vel == 0 ? 1 : (vel > 127 ? 127 : vel);
+    const uint32_t lo = tick > 0 ? tick - 1 : 0;
+    const uint32_t hi = tick >= 0xFFFFFFF0u ? 0xFFFFFFFFu : tick + 2;
+    Sequence& s = seq();
+    bool any = false;
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi && !any; ++i) any = s[i].slot == slot && s[i].vel != v;
+    if (!any) return;
+    editSnapshot();
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi; ++i)
+        if (s[i].slot == slot) s.at(i).vel = v;
+    afterEdit();
+}
+
+void Engine::evMoveNow(int slot, uint32_t tick, uint32_t newTick) {
+    const uint32_t L = loopTicks();
+    if (newTick >= L) newTick = L - 1;
+    const uint32_t lo = tick > 0 ? tick - 1 : 0;
+    const uint32_t hi = tick >= 0xFFFFFFF0u ? 0xFFFFFFFFu : tick + 2;
+    Sequence& s = seq();
+    constexpr int kMaxMove = 64;
+    SeqEvent tmp[kMaxMove];
+    int n = 0;
+    bool change = false;
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi && n < kMaxMove; ++i)
+        if (s[i].slot == slot) {
+            tmp[n++] = s[i];
+            if (s[i].tick != newTick) change = true;
+        }
+    if (n == 0 || !change) return;
+    editSnapshot();
+    s.eraseRange(lo, hi, slot);
+    for (int k = 0; k < n; ++k) {
+        tmp[k].tick = newTick;
+        tmp[k].pass = 0;
+        s.insert(tmp[k]);
+    }
+    afterEdit();
+}
+
+void Engine::stepToggleNow(const Cmd& c) {
+    const int slot = c.i;
+    const uint32_t tick = c.u, tol = c.u2;
+    const uint32_t lo = tick > tol ? tick - tol : 0;
+    const uint32_t hi = tol == 0 ? tick + 1 : tick + tol;
+    Sequence& s = seq();
+    bool any = false;
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi && !any; ++i) any = s[i].slot == slot;
+    if (any) {
+        editSnapshot();
+        s.eraseRange(lo, hi, slot);
+        afterEdit();
+    } else {
+        const uint32_t dur = sampler_.padMode(slot) == PadParams::NoteOn ? tol * 2 : 0u;
+        evAddNow(slot, tick, c.vel, dur, HitMods());
+    }
+}
+
+void Engine::stepAccentNow(const Cmd& c) {
+    const int slot = c.i;
+    const uint32_t tick = c.u, tol = c.u2;
+    const uint8_t accent = c.vel == 0 ? 1 : (c.vel > 127 ? 127 : c.vel);
+    const uint8_t normal = static_cast<uint8_t>(std::min(std::max(c.i2, 1), 127));
+    const uint32_t lo = tick > tol ? tick - tol : 0;
+    const uint32_t hi = tol == 0 ? tick + 1 : tick + tol;
+    Sequence& s = seq();
+    bool any = false, allAccent = true;
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi; ++i)
+        if (s[i].slot == slot) {
+            any = true;
+            if (s[i].vel < accent) allAccent = false;
+        }
+    if (!any) {
+        const uint32_t dur = sampler_.padMode(slot) == PadParams::NoteOn ? tol * 2 : 0u;
+        evAddNow(slot, tick, accent, dur, HitMods());
+        return;
+    }
+    const uint8_t target = allAccent ? normal : accent;
+    editSnapshot();
+    for (uint32_t i = s.lowerBound(lo); i < s.size() && s[i].tick < hi; ++i)
+        if (s[i].slot == slot) s.at(i).vel = target;
+    afterEdit();
+}
+
+// Importacion de las 16 secuencias (loadBank), hilo de audio.
+void Engine::applyBank() {
+    const BankMeta& m = bankMeta_;
+    for (int k = 0; k < nPending_; ++k) releaseNote(pending_[k].slot);
+    nPending_ = 0;
+    if (m.current == cur_) {
+        snapshotUndo();  // la carga de la secuencia activa se puede deshacer
+    } else {
+        undo_.clear();
+        redo_.clear();
+        editSnapValid_ = false;
+        ++seqRev_;
+    }
+    for (int i = 0; i < kSequenceCount; ++i) {
+        seqs_[i].copyFrom(importBank_[i]);
+        seqBars_[i] = m.bars[static_cast<size_t>(i)];
+    }
+    cur_ = m.current;
+    next_ = -1;
+    bars_ = seqBars_[cur_];
+    songN_ = m.songN;
+    for (int i = 0; i < songN_; ++i) song_[i] = m.song[i];
+    songMode_ = m.songMode;
+    songLoop_ = m.songLoop;
+    songPos_ = songRep_ = 0;
+    songRestart_ = false;
+    undoPass_ = 0;
+    eraseSnap_ = false;
+    if (tickPos_ >= static_cast<double>(loopTicks())) tickPos_ = 0.0;
+    ++seqRev_;
+    clearRec();
+    resyncCursor();
+}
+
+// Vista de pasos: por slot, mascara de celdas con eventos, con acento y cuantos eventos hay en la ventana.
+void Engine::publishView() {
+    const uint32_t gen = viewReqGen_.load(std::memory_order_acquire);
+    if (gen == viewGenSeen_ && viewRevSeen_ == seqRev_) return;
+    const uint32_t from = viewFrom_.load(std::memory_order_relaxed);
+    const uint32_t cell = std::max<uint32_t>(1, viewCell_.load(std::memory_order_relaxed));
+    uint16_t on[kSlots] = {}, acc[kSlots] = {}, cnt[kSlots] = {};
+    const Sequence& s = seq();
+    const int64_t span = static_cast<int64_t>(cell) * kViewCells;
+    const int64_t half = static_cast<int64_t>(cell / 2);
+    const uint32_t first = from > cell / 2 ? from - cell / 2 : 0;
+    for (uint32_t i = s.lowerBound(first); i < s.size(); ++i) {
+        const SeqEvent& e = s[i];
+        const int64_t rel = static_cast<int64_t>(e.tick) + half - static_cast<int64_t>(from);
+        if (rel >= span) break;
+        if (rel < 0 || e.slot >= kSlots) continue;
+        const int c = static_cast<int>(rel / static_cast<int64_t>(cell));
+        on[e.slot] = static_cast<uint16_t>(on[e.slot] | (1u << c));
+        if (e.vel >= kAccentVel) acc[e.slot] = static_cast<uint16_t>(acc[e.slot] | (1u << c));
+        if (cnt[e.slot] < 0xFFFF) ++cnt[e.slot];
+    }
+    for (size_t i = 0; i < static_cast<size_t>(kSlots); ++i) {
+        sViewOn_[i].store(on[i], std::memory_order_relaxed);
+        sViewAcc_[i].store(acc[i], std::memory_order_relaxed);
+        sViewCnt_[i].store(cnt[i], std::memory_order_relaxed);
+    }
+    viewGenSeen_ = gen;
+    viewRevSeen_ = seqRev_;
+    sViewGen_.store(gen, std::memory_order_release);
 }
 
 uint32_t Engine::quantizeTick(double raw) const {
@@ -622,6 +1199,7 @@ bool Engine::recordEvent(int slot, uint8_t vel, const HitMods& mods, uint32_t ti
         return false;
     }
     if (static_cast<uint32_t>(idx) < nextIdx_) ++nextIdx_;
+    ++seqRev_;  // el contenido de la secuencia activa cambio
     if (idxOut) *idxOut = idx;
     return true;
 }
@@ -658,6 +1236,20 @@ void Engine::stopNow() {
     state_ = Transport::Stopped;
     repArmed_ = false;
     clearRec();
+    if (next_ >= 0) switchSeq(next_);  // un NEXT en cola se aplica al parar
+}
+
+// Con songMode ON y una song no vacia, el transporte arranca en el paso de la song (desde el principio si fromStart).
+void Engine::songAlign(bool fromStart) {
+    if (!(songMode_ && songN_ > 0)) return;
+    if (fromStart) {
+        songPos_ = 0;
+        songRep_ = 0;
+    }
+    songClamp();
+    next_ = -1;
+    songRestart_ = false;
+    if (song_[songPos_].seq != cur_) switchSeq(song_[songPos_].seq);
 }
 
 void Engine::startTransport(bool fromStart) {
@@ -667,6 +1259,7 @@ void Engine::startTransport(bool fromStart) {
     } else if (state_ != Transport::Stopped) {
         return;
     }
+    songAlign(fromStart);
     if (armed_) {
         if (countIn_) {
             state_ = Transport::CountIn;
@@ -761,6 +1354,7 @@ void Engine::padUpNow(const BlockCmd& bc) {
     for (uint32_t i = s.lowerBound(recTick_[slot]); i < s.size() && s[i].tick == recTick_[slot]; ++i) {
         if (s[i].slot == slot && s[i].pass == recPass_[slot] && s[i].durTicks == 0) {
             s.at(i).durTicks = dur;
+            ++seqRev_;
             break;
         }
     }
@@ -786,6 +1380,7 @@ void Engine::exec(const BlockCmd& bc) {
                 resyncCursor();
                 sampler_.allNotesOffNow();
                 nPending_ = 0;
+                songAlign(true);
             } else {
                 stopNow();
             }
@@ -806,13 +1401,39 @@ void Engine::exec(const BlockCmd& bc) {
             tempo_ = std::max(kMinTempo, std::min(kMaxTempo, c.d));
             recomputeTps();
             break;
-        case CmdType::Length:
-            if (state_ == Transport::Stopped && (c.i == 1 || c.i == 2 || c.i == 4 || c.i == 8)) {
-                bars_ = c.i;
-                if (tickPos_ >= static_cast<double>(loopTicks())) tickPos_ = 0.0;
-                resyncCursor();
+        case CmdType::Length: seqLenNow(-1, c.i); break;
+        case CmdType::SeqLen: seqLenNow(c.i, c.i2); break;
+        case CmdType::SelSeq:
+            if (c.i >= 0 && c.i < kSequenceCount) {
+                if (state_ == Transport::Stopped || state_ == Transport::CountIn) {
+                    switchSeq(c.i);  // parado: ya (tambien cancela un NEXT)
+                } else {
+                    next_ = c.i == cur_ ? -1 : c.i;  // en marcha: NEXT al final del loop
+                }
             }
             break;
+        case CmdType::CopySeq: copySeqNow(c.i, c.i2); break;
+        case CmdType::ClearSeq: clearSeqNow(c.i); break;
+        case CmdType::SongMode:
+            if (c.b && !songMode_) {
+                songMode_ = true;
+                if (state_ == Transport::Playing || state_ == Transport::Recording) songRestart_ = true;
+                else songAlign(false);
+            } else if (!c.b) {
+                songMode_ = false;
+                songRestart_ = false;
+            }
+            break;
+        case CmdType::SongLoop: songLoop_ = c.b; break;
+        case CmdType::SongIns: songInsNow(c.i, c.i2, c.i3); break;
+        case CmdType::SongRem: songRemNow(c.i); break;
+        case CmdType::SongSet: songSetNow(c.i, c.i2, c.i3); break;
+        case CmdType::EvAdd: evAddNow(c.i, c.u, c.vel, c.u2, c.mods); break;
+        case CmdType::EvRem: evRemNow(c.i, c.u); break;
+        case CmdType::EvVel: evVelNow(c.i, c.u, c.vel); break;
+        case CmdType::EvMove: evMoveNow(c.i, c.u, c.u2); break;
+        case CmdType::StepToggle: stepToggleNow(c); break;
+        case CmdType::StepAccent: stepAccentNow(c); break;
         case CmdType::Quantize:
             quantOn_ = c.b;
             quantGrid_ = c.g;
@@ -836,15 +1457,7 @@ void Engine::exec(const BlockCmd& bc) {
             erase_ = c.b;
             if (!erase_) eraseSnap_ = false;
             break;
-        case CmdType::Clear:
-            if (!seq().empty()) {
-                snapshotUndo();
-                undoPass_ = 0;
-                seq().clear();
-                nextIdx_ = 0;
-                clearRec();
-            }
-            break;
+        case CmdType::Clear: clearSeqNow(cur_); break;
         case CmdType::Undo: undoNow(); break;
         case CmdType::Redo: redoNow(); break;
         case CmdType::LatComp: latMs_ = std::max(0.0, std::min(1000.0, c.d)); break;
@@ -935,6 +1548,7 @@ bool Engine::fireDue() {
                     eraseSnap_ = true;
                 }
                 s.removeAt(nextIdx_);
+                ++seqRev_;
                 continue;
             }
             ++nextIdx_;
@@ -975,6 +1589,7 @@ bool Engine::fireDue() {
             if (repNext_ >= L) repNext_ -= L;
             if (clickNext_ >= L) clickNext_ -= L;
             any = true;
+            onLoopEnd();  // song o NEXT: cambia de secuencia en esta misma muestra
         }
     } else if (state_ == Transport::CountIn) {
         const double bar = static_cast<double>(kTicksPerBar);
@@ -1041,9 +1656,18 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
     {
         const uint32_t req = exportReq_.load(std::memory_order_acquire);
         if (req != exportDone_.load(std::memory_order_relaxed)) {
-            exportBuf_->copyFrom(seq());
+            const int es = exportSeq_.load(std::memory_order_relaxed);
+            const Sequence& src = es >= 0 && es < kSequenceCount ? seqs_[static_cast<size_t>(es)] : seq();
+            const uint32_t from = exportFrom_.load(std::memory_order_relaxed);
+            const uint32_t to = exportTo_.load(std::memory_order_relaxed);
+            const uint32_t lo = src.lowerBound(from), hi = src.lowerBound(to);
+            exportBuf_->assign(src.data() + lo, hi > lo ? hi - lo : 0);
             exportDone_.store(req, std::memory_order_release);
         }
+    }
+    if (bankPending_.load(std::memory_order_acquire)) {
+        applyBank();
+        bankPending_.store(false, std::memory_order_release);
     }
     if (importPending_.load(std::memory_order_acquire)) {
         snapshotUndo();
@@ -1131,6 +1755,19 @@ void Engine::publishStatus() {
     sSwing_.store(swing_, rx);
     sSeqRev_.store(seqRev_, rx);
     sPreviewActive_.store(prevA_.s != nullptr, rx);
+    sCur_.store(cur_, rx);
+    sNext_.store(next_, rx);
+    for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+        sSeqCount_[i].store(seqs_[i].size(), rx);
+        sSeqBars_[i].store(static_cast<uint32_t>(seqBars_[i]), rx);
+    }
+    sSongFlags_.store((songMode_ ? 1u : 0u) | (songLoop_ ? 2u : 0u), rx);
+    sSongPos_.store(songPos_, rx);
+    sSongRep_.store(songRep_, rx);
+    sSongN_.store(songN_, rx);
+    for (int i = 0; i < songN_; ++i)
+        sSong_[static_cast<size_t>(i)].store(static_cast<uint32_t>(song_[i].seq) | (static_cast<uint32_t>(song_[i].reps) << 8), rx);
+    publishView();
 }
 
 }  // namespace mk2

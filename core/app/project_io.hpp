@@ -3,7 +3,9 @@
 // y se prueban por separado. Formato documentado en core/README.md ("Contrato browse/proyectos para JNI").
 #pragma once
 
+#include <array>
 #include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -13,8 +15,10 @@
 
 namespace mk2::app {
 
-// Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. La version 1 se sigue leyendo (CLEAN).
-constexpr int kProjectVersion = 2;
+// Version 3: 16 secuencias (nombre, longitud y eventos), secuencia activa y song (pasos, songMode, songLoop).
+// Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. Las versiones 1 y 2 se siguen leyendo y su
+// secuencia unica (`loopBars` + `sequence`) pasa a la secuencia 1.
+constexpr int kProjectVersion = 3;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {
@@ -26,6 +30,12 @@ struct ProjectSlot {
     std::shared_ptr<const Sample> sample;  // nullptr hasta que loadProjectDir decodifica el WAV
 };
 
+struct ProjectSeq {
+    std::string name;
+    int bars = kDefaultLengthBars;  // 1, 2, 4, 8, 16 o 32
+    std::vector<SeqEvent> events;
+};
+
 struct ProjectData {
     int version = kProjectVersion;
     std::string name;
@@ -33,7 +43,6 @@ struct ProjectData {
     float swing = 50.0f;
     bool quantOn = false;
     int quantGrid = 4;       // Grid (0..7), 4 = 1/16
-    int loopBars = kDefaultLengthBars;
     int clickMode = 1;       // 0 off, 1 rec, 2 on
     int scale = 0, root = 0, oct = 0;
     int levels16Type = 0;    // 0 vel, 1 tune, 2 filter, 3 decay
@@ -41,7 +50,10 @@ struct ProjectData {
     MachineParams machine;   // maquina GLOBAL (preset, campos CUSTOM, Res y dither); por defecto CLEAN
     std::vector<ProjectSlot> slots;
     std::vector<int> mutes;  // slots silenciados
-    std::vector<SeqEvent> events;
+    std::array<ProjectSeq, kSequenceCount> seqs;
+    int currentSeq = 0;
+    std::vector<std::pair<int, int>> song;  // {seq, reps}
+    bool songMode = false, songLoop = false;
 };
 
 struct ProjectListing {

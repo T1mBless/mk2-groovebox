@@ -1661,6 +1661,362 @@ TEST(seq_revision_changes_with_undo_redo_and_recording) {
 }
 
 // ---------------------------------------------------------------------------
+// M5-A: varias secuencias, NEXT, song, edicion de eventos y vista de pasos
+// ---------------------------------------------------------------------------
+namespace {
+std::vector<SeqEvent> readRange(Rig& r, int seq, uint32_t from, uint32_t to) {
+    std::vector<SeqEvent> out;
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread t([&] {
+        ok = r.eng.copySequenceRange(seq, from, to, out, 5000);
+        done = true;
+    });
+    while (!done.load()) {
+        r.run(64);
+        std::this_thread::yield();
+    }
+    t.join();
+    CHECK(ok);
+    return out;
+}
+// Carga `evs` en la secuencia `idx` (la selecciona con el transporte parado) con `bars` compases.
+void loadInto(Rig& r, int idx, int bars, const std::vector<SeqEvent>& evs) {
+    r.eng.setSequenceLength(idx, bars);
+    r.eng.selectSequence(idx);
+    r.run(8);
+    r.eng.loadSequence(evs.data(), evs.size());
+    r.run(8);
+}
+}  // namespace
+
+TEST(next_seq_switches_exactly_at_the_end_of_the_loop_with_sample_precision) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.run(8);
+    loadInto(r, 0, 1, {ev(0, 0)});
+    loadInto(r, 1, 1, {ev(960, 1)});
+    r.eng.selectSequence(0);
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 0);
+    const int64_t P = r.frame;
+    r.eng.play();
+    r.runTo(P + 50000);
+    r.eng.selectSequence(1);  // en marcha: queda como NEXT
+    r.runTo(P + 60000);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 0);
+    CHECK_EQ(r.eng.snapshotStatus().nextSeq, 1);
+    r.eng.selectSequence(0);  // misma secuencia = cancela el NEXT
+    r.runTo(P + 70000);
+    CHECK_EQ(r.eng.snapshotStatus().nextSeq, -1);
+    r.eng.selectSequence(1);
+    r.runTo(P + 96000 + 40000);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 1);
+    CHECK_EQ(r.eng.snapshotStatus().nextSeq, -1);
+    // 120 BPM, 1 compas = 96000 muestras: la secuencia 0 suena solo en P; la 1 en P + 96000 + 24000 (960 ticks)
+    CHECK(r.frames(Engine::HookKind::NoteOn, 0) == v64({P}));
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1) == v64({P + 96000 + 24000}));
+}
+
+TEST(select_when_stopped_is_immediate_and_a_switch_releases_pending_noteoffs) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.sampler().setSample(0, impulse());
+    r.eng.sampler().setSample(1, impulse());
+    PadParams pn;
+    pn.mode = PadParams::NoteOn;
+    r.eng.sampler().setPadParams(0, pn);
+    r.run(8);
+    loadInto(r, 0, 1, {ev(0, 0, 100, 5000)});  // NoteOn con noteOff pendiente (5000 ticks = 120000 muestras)
+    loadInto(r, 2, 1, {ev(0, 1)});
+    r.eng.selectSequence(0);
+    r.run(8);
+    r.eng.selectSequence(2);  // parado: inmediato
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 2);
+    CHECK_EQ(r.eng.snapshotStatus().nextSeq, -1);
+    r.eng.selectSequence(0);
+    r.run(8);
+    const int64_t P = r.frame;
+    r.eng.play();
+    r.run(100);
+    r.eng.selectSequence(2);
+    r.runTo(P + 96000 + 1000);
+    // el noteOff pendiente se solto al cambiar (en el fin del loop), no 24000 muestras despues
+    const auto offs = r.frames(Engine::HookKind::NoteOff, 0);
+    CHECK_EQ(offs.size(), static_cast<size_t>(1));
+    if (!offs.empty()) CHECK_EQ(offs[0], P + 96000);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 0);  // el undo se vacia al cambiar de secuencia
+}
+
+TEST(song_of_three_steps_with_repeats_runs_in_order_then_stops_or_loops) {
+    for (int loop = 0; loop < 2; ++loop) {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.run(8);
+        for (int i = 0; i < 3; ++i) loadInto(r, i, 1, {ev(0, i)});
+        r.eng.selectSequence(0);
+        r.eng.songInsert(0, 0, 2);
+        r.eng.songInsert(1, 1, 1);
+        r.eng.songInsert(2, 2, 2);
+        r.eng.setSongMode(true);
+        r.eng.setSongLoop(loop == 1);
+        r.run(8);
+        auto st = r.eng.snapshotStatus();
+        CHECK(st.songMode && st.songSteps == 3 && st.songPos == 0 && st.songRep == 0);
+        CHECK(st.song[0].seq == 0 && st.song[0].reps == 2 && st.song[2].seq == 2);
+        const int64_t P = r.frame;
+        r.eng.playFromStart();
+        r.run(100);
+        st = r.eng.snapshotStatus();
+        CHECK(st.songPos == 0 && st.songRep == 0);
+        r.runTo(P + 96000 + 10);  // empieza la 2a repeticion del paso 1
+        st = r.eng.snapshotStatus();
+        CHECK(st.songPos == 0 && st.songRep == 1);
+        r.runTo(P + 7 * 96000 - 1000);
+        std::vector<int> order;
+        std::vector<int64_t> at;
+        for (const Hit& h : r.hits)
+            if (h.kind == Engine::HookKind::NoteOn) {
+                order.push_back(h.slot);
+                at.push_back(h.frame);
+            }
+        if (loop == 0) {  // 0,0,1,2,2 y se para
+            CHECK(order == (std::vector<int>{0, 0, 1, 2, 2}));
+            CHECK(r.eng.snapshotStatus().transport == Transport::Stopped);
+            CHECK_EQ(r.eng.snapshotStatus().songPos, 0);
+        } else {  // da la vuelta: 0,0,1,2,2,0,0
+            CHECK(order == (std::vector<int>{0, 0, 1, 2, 2, 0, 0}));
+            CHECK(r.eng.snapshotStatus().transport == Transport::Playing);
+        }
+        for (size_t i = 0; i < at.size(); ++i) CHECK_EQ(at[i], P + static_cast<int64_t>(i) * 96000);  // a la muestra
+    }
+}
+
+TEST(copy_and_clear_sequences_and_range_read) {
+    Rig r;
+    loadInto(r, 0, 2, {ev(0, 0), ev(960, 1), ev(1920, 2), ev(5000, 3)});
+    r.eng.selectSequence(0);
+    r.run(8);
+    r.eng.setSequenceLength(0, 4);
+    r.run(8);
+    r.eng.copySequence(0, 3);
+    r.run(8);
+    auto all = readRange(r, 3, 0, 0xFFFFFFFFu);
+    CHECK_EQ(all.size(), static_cast<size_t>(4));
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[3], 4);  // la longitud tambien se copia
+    CHECK_EQ(r.eng.snapshotStatus().seqEventCount[3], 4u);
+    auto part = readRange(r, 3, 900, 1930);  // [900, 1930): ticks 960 y 1920
+    CHECK_EQ(part.size(), static_cast<size_t>(2));
+    if (part.size() == 2) CHECK(part[0].tick == 960 && part[1].tick == 1920);
+    CHECK_EQ(readRange(r, -1, 0, 100).size(), static_cast<size_t>(1));  // -1 = la activa
+    CHECK_EQ(readRange(r, 3, 0, 0).size(), static_cast<size_t>(0));
+    r.eng.clearSequence(3);  // no activa: sin undo
+    r.run(8);
+    CHECK_EQ(readRange(r, 3, 0, 0xFFFFFFFFu).size(), static_cast<size_t>(0));
+    CHECK_EQ(readRange(r, 0, 0, 0xFFFFFFFFu).size(), static_cast<size_t>(4));
+    r.eng.clearSequence(0);  // la activa: con undo
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 0u);
+    CHECK(r.eng.snapshotStatus().undoDepth >= 1);
+    r.eng.undo();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+}
+
+TEST(event_edits_add_remove_setvel_move_and_group_undo_within_500_ms) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.run(8);
+    const uint32_t rev0 = r.eng.snapshotStatus().seqRevision;
+    r.eng.eventAdd(3, 0, 100, 0);
+    r.run(2000);  // 41 ms
+    r.eng.eventAdd(3, 960, 90, 120);
+    r.run(2000);
+    r.eng.eventAdd(4, 1920, 80, 0);
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 1);  // 3 altas seguidas: un solo snapshot
+    CHECK(r.eng.snapshotStatus().seqRevision != rev0);
+    auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(3));
+    r.runTo(r.frame + 30000);  // > 500 ms
+    r.eng.eventSetVel(3, 961, 50);  // +-1 tick
+    r.run(100);
+    r.eng.eventMove(3, 0, 480);
+    r.run(100);
+    r.eng.eventRemove(4, 1919);
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, 2);  // otro grupo
+    s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(2));
+    if (s.size() == 2) {
+        CHECK(s[0].slot == 3 && s[0].tick == 480 && s[0].vel == 100);
+        CHECK(s[1].slot == 3 && s[1].tick == 960 && s[1].vel == 50 && s[1].durTicks == 120);
+    }
+    r.eng.undo();  // deshace el grupo: vuelve al estado tras las altas
+    r.run(8);
+    s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(3));
+    if (s.size() == 3) CHECK(s[0].tick == 0 && s[1].tick == 960 && s[1].vel == 90 && s[2].slot == 4);
+    r.eng.undo();
+    r.run(8);
+    CHECK_EQ(r.readSeq().size(), static_cast<size_t>(0));
+    r.eng.redo();
+    r.run(8);
+    CHECK_EQ(r.readSeq().size(), static_cast<size_t>(3));
+    // fuera del loop (2 compases = 7680 ticks) y slot invalido: se ignoran; mover recorta al loop
+    r.eng.eventAdd(1, 7680, 100, 0);
+    r.eng.eventAdd(200, 10, 100, 0);
+    r.eng.eventMove(4, 1920, 999999);
+    r.run(8);
+    s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(3));
+    if (s.size() == 3) CHECK(s[2].slot == 4 && s[2].tick == 7679);
+}
+
+TEST(edited_events_sound_on_the_current_pass_and_removed_ones_do_not) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setLengthBars(1);
+    r.eng.sampler().setSample(0, impulse());
+    r.run(8);
+    r.eng.play();
+    r.runTo(30000);
+    r.eng.eventAdd(0, 2400, 100, 0);  // 2400 ticks = 60000 muestras desde el inicio: aun por delante
+    r.runTo(96000 + 70000);
+    const auto f = r.frames(Engine::HookKind::NoteOn, 0);
+    CHECK(f.size() == 2 && f[1] - f[0] == 96000);
+    r.eng.eventRemove(0, 2400);
+    r.runTo(2 * 96000 + 70000);
+    CHECK_EQ(r.frames(Engine::HookKind::NoteOn, 0).size(), static_cast<size_t>(2));
+}
+
+TEST(step_toggle_and_accent_create_and_remove_steps_with_tolerance) {
+    Rig r;
+    r.run(8);
+    r.eng.stepToggle(2, 480, 120, 100);
+    r.run(8);
+    auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (!s.empty()) CHECK(s[0].tick == 480 && s[0].vel == 100 && s[0].slot == 2);
+    r.eng.stepAccent(2, 480, 120, 127, 100);  // acento
+    r.run(8);
+    s = r.readSeq();
+    if (!s.empty()) CHECK_EQ(static_cast<int>(s[0].vel), 127);
+    r.eng.stepAccent(2, 480, 120, 127, 100);  // otra vez: normal
+    r.run(8);
+    s = r.readSeq();
+    if (!s.empty()) CHECK_EQ(static_cast<int>(s[0].vel), 100);
+    r.eng.eventMove(2, 480, 530);  // un golpe en vivo desplazado respecto al paso
+    r.run(8);
+    r.eng.stepToggle(2, 480, 120, 100);  // lo borra (esta dentro de +-120 ticks)
+    r.run(8);
+    CHECK_EQ(r.readSeq().size(), static_cast<size_t>(0));
+    r.eng.stepAccent(2, 960, 120, 127, 90);  // sin evento: lo crea con acento
+    r.run(8);
+    s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (!s.empty()) CHECK(s[0].tick == 960 && s[0].vel == 127);
+}
+
+TEST(step_view_publishes_masks_counts_and_accents_per_slot) {
+    Rig r;
+    loadInto(r, 0, 2, {ev(0, 5, 100), ev(960, 5, 100), ev(2020, 5, 127), ev(2025, 5, 100), ev(3840, 5, 100), ev(480, 6)});
+    r.eng.selectSequence(0);
+    r.run(8);
+    const uint32_t gen = r.eng.setView(0, 240);
+    r.run(8);
+    CHECK(r.eng.viewGeneration() >= gen);
+    CHECK_EQ(static_cast<int>(r.eng.viewMask(5)), (1 << 0) | (1 << 4) | (1 << 8));  // 2020 y 2025 caen en la celda 8
+    CHECK_EQ(static_cast<int>(r.eng.viewAccent(5)), 1 << 8);
+    CHECK_EQ(static_cast<int>(r.eng.viewCount(5)), 4);  // el de 3840 queda fuera de la ventana de 16 celdas
+    CHECK_EQ(static_cast<int>(r.eng.viewMask(6)), 1 << 2);
+    const uint32_t gen2 = r.eng.setView(3840, 240);  // segunda pagina
+    r.run(8);
+    CHECK(r.eng.viewGeneration() >= gen2);
+    CHECK_EQ(static_cast<int>(r.eng.viewMask(5)), 1);
+    CHECK_EQ(static_cast<int>(r.eng.viewMask(6)), 0);
+    r.eng.eventAdd(5, 3840 + 240, 100, 0);  // una edicion actualiza la vista sin pedirla otra vez
+    r.run(8);
+    CHECK_EQ(static_cast<int>(r.eng.viewMask(5)), 3);
+}
+
+TEST(load_bank_replaces_all_sequences_song_and_current) {
+    Rig r;
+    SequenceBank b;
+    b.events[0] = {ev(0, 1)};
+    b.events[7] = {ev(10, 2), ev(20, 3)};
+    b.bars[7] = 16;
+    b.current = 7;
+    b.song = {SongStep{7, 3}, SongStep{0, 1}};
+    b.songMode = true;
+    b.songLoop = true;
+    CHECK(r.eng.loadBank(b));
+    r.run(8);
+    const auto st = r.eng.snapshotStatus();
+    CHECK_EQ(st.curSeq, 7);
+    CHECK_EQ(st.seqBars[7], 16);
+    CHECK_EQ(st.lengthBars, 16);
+    CHECK_EQ(st.seqEventCount[0], 1u);
+    CHECK_EQ(st.seqEventCount[7], 2u);
+    CHECK(st.songMode && st.songLoop && st.songSteps == 2 && st.song[0].reps == 3);
+    CHECK_EQ(readRange(r, 0, 0, 0xFFFFFFFFu).size(), static_cast<size_t>(1));
+}
+
+TEST(sequences_song_and_edits_do_not_allocate_in_process) {
+    Rig r;
+    r.recordHits = false;
+    r.eng.setHook(nullptr, nullptr);
+    r.eng.setTempo(240.0);
+    r.eng.sampler().setSample(0, makeConst(kSr, 0.1f));
+    r.eng.sampler().setSample(1, makeConst(kSr, 0.1f));
+    r.run(64);
+    for (int i = 0; i < 3; ++i) loadInto(r, i, 1, {ev(0, 0), ev(960, 1, 100, 500), ev(1920, 0)});
+    r.eng.selectSequence(0);
+    r.run(64);
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    r.eng.songInsert(0, 0, 1);
+    r.eng.songInsert(1, 1, 2);
+    r.eng.songInsert(2, 2, 1);
+    r.eng.setSongMode(true);
+    r.eng.setSongLoop(true);
+    r.eng.setView(0, 240);
+    r.eng.playFromStart();
+    for (int b = 0; b < 60; ++b) {
+        r.run(512);
+        if (b == 5) r.eng.selectSequence(2);
+        if (b == 10) {
+            r.eng.eventAdd(1, 100, 90, 0);
+            r.eng.eventSetVel(1, 100, 70);
+            r.eng.eventMove(1, 100, 200);
+            r.eng.eventRemove(1, 200);
+            r.eng.stepToggle(0, 480, 120, 100);
+            r.eng.stepAccent(0, 480, 120, 127, 100);
+        }
+        if (b == 15) {
+            r.eng.copySequence(0, 4);
+            r.eng.clearSequence(4);
+            r.eng.songSet(0, 1, 2);
+            r.eng.songRemove(2);
+            r.eng.songInsert(1, 0, 1);
+        }
+        if (b == 20) {
+            r.eng.undo();
+            r.eng.redo();
+            r.eng.setSequenceLength(5, 4);
+            r.eng.setView(3840, 240);
+        }
+        if (b == 30) r.eng.selectSequence(1);
+        if (b == 40) r.eng.setSongMode(false);
+    }
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     for (const auto& t : registry()) {
         const int before = g_failures;

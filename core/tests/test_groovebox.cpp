@@ -855,10 +855,10 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(pg.title, std::string("MAIN"));
     CHECK_EQ(pg.focus, 0);
     CHECK(!pg.modeMenu);
-    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16", "scale", "root", "oct", "mach"};
-    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL", "CHR", "C", "+0", "CLEAN"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(12));
-    for (size_t i = 0; i < pg.fields.size() && i < 12; ++i) {
+    const char* ids[] = {"tempo", "loop", "tc", "swing", "click", "vol", "pad", "l16", "scale", "root", "oct", "mach", "seq"};
+    const char* vals[] = {"090.0", "2", "OFF", "50", "REC", "+0.0dB", "A01", "VEL", "CHR", "C", "+0", "CLEAN", "01"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(13));
+    for (size_t i = 0; i < pg.fields.size() && i < 13; ++i) {
         CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
         CHECK_EQ(pg.fields[i].value, std::string(vals[i]));
         CHECK(pg.fields[i].editable);
@@ -886,7 +886,7 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
     // Paginas provisionales: sin campos
-    for (const char* id : {"browse", "seq", "step", "song", "mixer", "trackmute", "nextseq", "settings", "padmute"}) {
+    for (const char* id : {"browse", "mixer", "trackmute", "settings", "padmute"}) {
         CHECK(r.gb.setModeById(id));
         pg = r.gb.page();
         CHECK(pg.fields.empty());
@@ -978,7 +978,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_LEFT);
     CHECK_EQ(focusId(r), std::string("tempo"));
     r.press(Button::NUDGE_LEFT);  // da la vuelta
-    CHECK_EQ(focusId(r), std::string("mach"));
+    CHECK_EQ(focusId(r), std::string("seq"));
     // El foco se recuerda por pagina y salta los campos no editables
     r.press(Button::PROGRAM_SELECT);
     CHECK_EQ(focusId(r), std::string("tune"));
@@ -987,7 +987,7 @@ TEST(nudge_moves_focus_between_editable_fields) {
     r.press(Button::NUDGE_RIGHT);
     CHECK_EQ(focusId(r), std::string("tune"));
     r.press(Button::MAIN);
-    CHECK_EQ(focusId(r), std::string("mach"));
+    CHECK_EQ(focusId(r), std::string("seq"));
 }
 
 TEST(sample_start_end_open_sample_page_with_focus_and_jog_moves_them) {
@@ -3645,7 +3645,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
         std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    CHECK(text.find("\"version\": 2") != std::string::npos);
+    CHECK(text.find("\"version\": 3") != std::string::npos);
     CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
     // Cambiarlo todo y recargar
     r.gb.setModeById("machine");
@@ -4791,6 +4791,858 @@ TEST(sample_edit_with_trans_cancels_stale_analyses_and_a_new_pad_resets_the_stat
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
 }
 
+
+// ---------------------------------------------------------------------------
+// M5-A: varias secuencias, STEP, NEXT SEQ, SONG, edicion de eventos, proyecto v3 y exportar WAV
+// ---------------------------------------------------------------------------
+namespace {
+
+using PadColors = std::array<std::array<int, 3>, 16>;
+// Ultimo mensaje de colores de pads enviado al MK2 (F0 47 47 4A 65 + len7 + 16 x [pad r g b] + F7).
+PadColors lastPadColors(Rig& r) {
+    PadColors out{};
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it) {
+        const auto& m = *it;
+        if (m.size() == 72 && m[1] == 0x47 && m[2] == 0x47 && m[3] == 0x4A && m[4] == 0x65) {
+            for (size_t i = 0; i < 16; ++i) {
+                const size_t o = 7 + i * 4;
+                out[m[o]] = {m[o + 1], m[o + 2], m[o + 3]};
+            }
+            return out;
+        }
+    }
+    return out;
+}
+// Deja que la UI pinte los pads (16 ms entre envios) y devuelve los colores.
+PadColors paintPads(Rig& r) {
+    r.render(2);
+    r.advanceMs(60);
+    r.gb.pumpUi();
+    r.advanceMs(60);
+    r.gb.pumpUi();
+    return lastPadColors(r);
+}
+void modePad(Rig& r, int pad) {  // MODE mantenido + pad (0..15)
+    r.down(Button::MODE);
+    r.padHit(pad, 100);
+    r.up(Button::MODE);
+}
+SeqEvent mkEv(std::uint32_t tick, int slot, int vel = 100, std::uint32_t dur = 0) {
+    SeqEvent e;
+    e.tick = tick;
+    e.slot = static_cast<std::uint16_t>(slot);
+    e.vel = static_cast<std::uint8_t>(vel);
+    e.durTicks = dur;
+    return e;
+}
+std::vector<SeqEvent> readRangeOf(Rig& r, int seq, std::uint32_t from = 0, std::uint32_t to = 0xFFFFFFFFu) {
+    std::vector<SeqEvent> out;
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread t([&] {
+        ok = r.gb.engine().copySequenceRange(seq, from, to, out, 5000);
+        done = true;
+    });
+    while (!done.load()) {
+        r.render(1);
+        std::this_thread::yield();
+    }
+    t.join();
+    CHECK(ok);
+    return out;
+}
+// Lee un WAV float32 estereo: devuelve el canal izquierdo y comprueba la cabecera.
+bool readWavLeft(const std::string& path, std::vector<float>& left, std::uint32_t& frames) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (b.size() < 44 || std::memcmp(b.data(), "RIFF", 4) != 0 || std::memcmp(b.data() + 8, "WAVE", 4) != 0) return false;
+    auto u32 = [&](size_t o) {
+        std::uint32_t v;
+        std::memcpy(&v, b.data() + o, 4);
+        return v;
+    };
+    auto u16 = [&](size_t o) {
+        std::uint16_t v;
+        std::memcpy(&v, b.data() + o, 2);
+        return v;
+    };
+    CHECK_EQ(static_cast<int>(u16(20)), 3);   // IEEE float
+    CHECK_EQ(static_cast<int>(u16(22)), 2);   // estereo
+    CHECK_EQ(static_cast<int>(u16(34)), 32);  // 32 bits
+    CHECK_EQ(u32(4), static_cast<std::uint32_t>(b.size() - 8));
+    const std::uint32_t dataBytes = u32(40);
+    CHECK_EQ(static_cast<std::size_t>(dataBytes), b.size() - 44);
+    frames = dataBytes / 8;
+    left.resize(frames);
+    for (std::uint32_t i = 0; i < frames; ++i) std::memcpy(&left[i], b.data() + 44 + static_cast<size_t>(i) * 8, 4);
+    return true;
+}
+// Escena comun del render en vivo y del exportado: kit de prueba, 120 BPM, secuencias de 1 compas con golpes variados.
+void exportScene(Rig& r) {
+    r.gb.loadTestKit(0);
+    r.gb.setBpm(120.0);
+    r.render(2);
+    r.gb.seqSelect(0);
+    r.gb.seqSetLength(1);
+    r.render(2);
+    const SeqEvent a[] = {mkEv(0, 0, 127), mkEv(480, 4, 90), mkEv(960, 1, 100), mkEv(1440, 4, 70), mkEv(1920, 12, 110, 900),
+                          mkEv(2880, 2, 100), mkEv(3360, 5, 60)};
+    CHECK(r.gb.engine().loadSequence(a, 7));
+    r.render(2);
+    r.gb.seqSelect(1);
+    r.render(2);
+    r.gb.seqSetLength(1);
+    r.render(2);
+    const SeqEvent b[] = {mkEv(240, 3, 120), mkEv(1200, 9, 100), mkEv(2400, 13, 100, 1500)};
+    CHECK(r.gb.engine().loadSequence(b, 3));
+    r.render(2);
+    r.gb.seqSelect(0);
+    r.render(2);
+}
+}  // namespace
+
+TEST(seq_field_on_main_jog_selects_when_stopped_and_queues_next_while_playing) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    CHECK_EQ(fieldValue(r, "seq"), std::string("01"));
+    CHECK_EQ(fieldIdx(r, "seq"), 12);  // al final: no mueve los indices anteriores
+    r.gb.adjustField(fieldIdx(r, "seq"), 2, false);  // parado: cambia de inmediato
+    CHECK_EQ(r.gb.status().seq.current, 2);
+    CHECK_EQ(fieldValue(r, "seq"), std::string("03"));
+    r.render(2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().curSeq, 2);
+    r.gb.hostSetLengthBars(1);  // la longitud es de la secuencia 3
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[2], 1);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 2);
+    CHECK_EQ(r.gb.status().lengthBars, 1);
+    r.gb.eventAdd(4, 0, 100, 0);
+    r.render(2);
+    CHECK_EQ(fieldValue(r, "seq"), std::string("03*"));
+    CHECK(r.gb.status().seq.used[2] && !r.gb.status().seq.used[0]);
+    r.gb.play();
+    r.render(4);
+    r.gb.adjustField(fieldIdx(r, "seq"), 1, false);  // en marcha: NEXT
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NEXT 04"));
+    CHECK_EQ(r.gb.status().seq.next, 3);
+    CHECK_EQ(fieldValue(r, "seq"), std::string("03*>04"));
+    r.render(4);
+    CHECK_EQ(r.gb.status().seq.current, 2);
+    r.render(520);  // un compas a 90 BPM = 500 bloques
+    CHECK_EQ(r.gb.status().seq.current, 3);
+    CHECK_EQ(r.gb.status().seq.next, -1);
+    CHECK_EQ(r.gb.status().lengthBars, 2);
+    // el LCD de MAIN dibuja el segmento de la secuencia
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+}
+
+TEST(seq_page_fields_copy_clear_confirmations_and_view) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    modePad(r, 5);  // MODE + pad 6 = SEQ
+    CHECK(r.gb.page().mode == Mode::SeqEdit);
+    const char* ids[] = {"seq", "len", "bar", "grid", "copy", "clear", "export", "exloops"};
+    const auto pg = r.gb.page();
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(8));
+    for (size_t i = 0; i < pg.fields.size() && i < 8; ++i) CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+    CHECK_EQ(fieldValue(r, "len"), std::string("2"));
+    r.gb.adjustField(fieldIdx(r, "len"), 3, false);  // 2 -> 4 -> 8 -> 16
+    r.render(2);
+    CHECK_EQ(fieldValue(r, "len"), std::string("16"));
+    CHECK_EQ(r.gb.status().lengthBars, 16);
+    CHECK_EQ(r.gb.status().seq.loopTicks, 16u * 3840u);
+    r.gb.adjustField(fieldIdx(r, "len"), 5, false);
+    CHECK_EQ(fieldValue(r, "len"), std::string("32"));
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.loopTicks, 32u * 3840u);
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/32"));
+    r.gb.adjustField(fieldIdx(r, "bar"), 3, false);
+    CHECK_EQ(fieldValue(r, "bar"), std::string("4/32"));
+    CHECK_EQ(r.gb.status().seq.stepBar, 3);
+    r.gb.adjustField(fieldIdx(r, "grid"), -2, false);  // 1/16 -> 1/8 (paginas de 2 compases)
+    CHECK_EQ(fieldValue(r, "grid"), std::string(mk2playui::gridName(Grid::Q8)));
+    CHECK_EQ(r.gb.status().seq.stepGrid, static_cast<int>(Grid::Q8));
+    CHECK_EQ(fieldValue(r, "bar"), std::string("2/16"));  // misma posicion (tick 11520 -> pagina 1)
+    r.gb.fieldDefault(fieldIdx(r, "grid"));
+    r.gb.fieldDefault(fieldIdx(r, "len"));
+    r.render(2);
+    // COPY: el jog elige el destino y pulsar pide la confirmacion
+    CHECK_EQ(fieldValue(r, "copy"), std::string("01>02"));
+    r.gb.eventAdd(3, 480, 100, 0);
+    r.render(2);
+    r.gb.adjustField(fieldIdx(r, "copy"), 2, false);
+    CHECK_EQ(fieldValue(r, "copy"), std::string("01>04"));
+    r.gb.focusField(fieldIdx(r, "copy"));
+    r.gb.pressEnter();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("COPY 01>04? JOG=OK"));
+    r.gb.pressEnter();  // segundo ENTER = OK
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("COPIED 01>04"));
+    r.render(2);
+    CHECK_EQ(readRangeOf(r, 3).size(), static_cast<size_t>(1));
+    CHECK(r.gb.status().seq.used[3]);
+    // en el MK2 la confirmacion es soltar el jog
+    r.gb.focusField(fieldIdx(r, "clear"));
+    r.gb.pressEnter();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("CLEAR 01? JOG=OK"));
+    r.press(Button::JOG_PRESS);
+    r.render(2);
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(0));
+    CHECK_EQ(r.gb.status().seq.used[0], false);
+    CHECK(r.gb.status().undoAvailable);  // borrar la activa se puede deshacer
+    // exportar sin biblioteca
+    r.gb.focusField(fieldIdx(r, "export"));
+    r.gb.pressEnter();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("EXPORT SEQ x1? JOG=OK"));
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SIN BIBLIOTECA"));
+    r.gb.adjustField(fieldIdx(r, "exloops"), 20, false);
+    CHECK_EQ(fieldValue(r, "exloops"), std::string("16"));
+    // la pagina se dibuja en el MK2
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+}
+
+TEST(step_page_pads_toggle_steps_without_sounding_or_recording_and_shift_accents) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.render(2);
+    modePad(r, 6);  // MODE + pad 7 = STEP
+    CHECK(r.gb.page().mode == Mode::StepSeq);
+    const char* ids[] = {"stepPad", "bar", "grid", "svel", "svelmode", "len"};
+    const auto pg = r.gb.page();
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(6));
+    for (size_t i = 0; i < pg.fields.size() && i < 6; ++i) CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+    CHECK_EQ(fieldValue(r, "stepPad"), std::string("A01"));
+    CHECK_EQ(r.gb.status().seq.stepPad, 0);
+    r.padHit(4, 90);  // paso 5 de la pagina 1: tick = 0*16*240 + 4*240
+    r.render(2);
+    auto ev = readRangeOf(r, 0);
+    CHECK_EQ(ev.size(), static_cast<size_t>(1));
+    if (ev.size() == 1) CHECK(ev[0].tick == 960 && ev[0].slot == 0 && ev[0].vel == 100);  // svel por defecto
+    CHECK_EQ(countNoteOn(r), 0);  // no suena ...
+    CHECK_EQ(r.gb.engine().triggerCount(0), 0u);
+    r.padHit(4, 90);  // ... y el mismo pad lo borra
+    r.render(2);
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(0));
+    r.gb.adjustField(fieldIdx(r, "svelmode"), 1, false);  // HIT: la velocity del golpe
+    CHECK_EQ(fieldValue(r, "svelmode"), std::string("HIT"));
+    r.padHit(4, 90);
+    r.render(2);
+    ev = readRangeOf(r, 0);
+    if (ev.size() == 1) CHECK_EQ(static_cast<int>(ev[0].vel), 90);
+    r.padHit(4, 90);
+    r.gb.adjustField(fieldIdx(r, "svelmode"), -1, false);
+    r.gb.adjustField(fieldIdx(r, "svel"), -30, false);
+    CHECK_EQ(fieldValue(r, "svel"), std::string("70"));
+    r.down(Button::SHIFT);
+    r.padHit(2, 100);  // SHIFT + pad sin paso: lo crea con acento
+    r.up(Button::SHIFT);
+    r.render(2);
+    ev = readRangeOf(r, 0);
+    CHECK_EQ(ev.size(), static_cast<size_t>(1));
+    if (ev.size() == 1) CHECK(ev[0].tick == 480 && ev[0].vel == 127);
+    r.down(Button::SHIFT);
+    r.padHit(2, 100);  // otra vez: vuelve a svel
+    r.up(Button::SHIFT);
+    r.render(2);
+    ev = readRangeOf(r, 0);
+    if (ev.size() == 1) CHECK_EQ(static_cast<int>(ev[0].vel), 70);
+    // NUDGE < >: pagina de 16 pasos (2 compases = 2 paginas de 1/16)
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(r.gb.status().seq.stepBar, 1);
+    CHECK_EQ(fieldValue(r, "bar"), std::string("2/2"));
+    r.padHit(0, 100);
+    r.render(2);
+    r.press(Button::NUDGE_RIGHT);  // ya es la ultima
+    CHECK_EQ(r.gb.status().seq.stepBar, 1);
+    ev = readRangeOf(r, 0);
+    CHECK_EQ(ev.size(), static_cast<size_t>(2));
+    if (ev.size() == 2) CHECK(ev[1].tick == 3840 && ev[1].vel == 70);
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(r.gb.status().seq.stepBar, 0);
+    // SHIFT + NUDGE mueve el foco entre campos
+    r.gb.focusField(0);
+    r.down(Button::SHIFT);
+    r.press(Button::NUDGE_RIGHT);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().seq.stepBar, 0);
+    CHECK_EQ(focusId(r), std::string("bar"));
+    // otro pad en edicion y otro grid: 1/8 -> tick = k*480
+    r.gb.adjustField(fieldIdx(r, "stepPad"), 5, false);
+    CHECK_EQ(fieldValue(r, "stepPad"), std::string("A06"));
+    CHECK_EQ(r.gb.status().seq.stepPad, 5);
+    r.gb.adjustField(fieldIdx(r, "grid"), -2, false);
+    r.padHit(3, 100);
+    r.render(2);
+    ev = readRangeOf(r, 0);
+    bool found = false;
+    for (const SeqEvent& e : ev)
+        if (e.slot == 5 && e.tick == 1440) found = true;  // pagina 0 de 1/8: k*480
+    CHECK(found);
+    // un paso fuera del loop se ignora ("OUT OF LOOP")
+    r.gb.fieldDefault(fieldIdx(r, "grid"));
+    r.gb.adjustField(fieldIdx(r, "grid"), 3, false);  // 1/16 -> 1/32T
+    r.gb.adjustField(fieldIdx(r, "bar"), 1000, false);
+    const int pageBefore = r.gb.status().seq.stepBar;
+    CHECK(pageBefore >= 1);
+    CHECK_EQ(countNoteOn(r), 0);
+}
+
+TEST(step_page_leds_show_the_steps_with_accent_and_the_playhead) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.eventAdd(0, 960, 100, 0);   // paso 5
+    r.gb.eventAdd(0, 1920, 127, 0);  // paso 9 con acento
+    r.gb.eventAdd(7, 0, 100, 0);     // otro pad: no se ve
+    r.render(2);
+    r.gb.setModeById("step");
+    PadColors c = paintPads(r);
+    CHECK(c[4][0] == 51 && c[4][1] == 16 && c[4][2] == 0);    // paso normal: 0,4 de la familia (127, 40, 0)
+    CHECK(c[8][0] == 127 && c[8][1] == 40 && c[8][2] == 0);   // acento: color pleno
+    CHECK(c[0] == (std::array<int, 3>{0, 0, 0}) && c[1] == (std::array<int, 3>{0, 0, 0}));
+    // con el transporte en marcha el cabezal (blanco) recorre los pasos: 90 BPM, 240 ticks = 8000 muestras = 31,25 bloques
+    r.gb.play();
+    r.render(40);  // ~1250 ms: tick ~ 1200 -> celda 5 (si hay paso se pinta blanco igualmente)
+    r.advanceMs(0);
+    c = paintPads(r);
+    int whites = 0;
+    for (const auto& p : c)
+        if (p[0] == 127 && p[1] == 127 && p[2] == 127) ++whites;
+    CHECK_EQ(whites, 1);
+    // otra pagina: sin pasos
+    r.gb.stop();
+    r.gb.stop();
+    r.render(4);
+    r.press(Button::NUDGE_RIGHT);
+    c = paintPads(r);
+    for (const auto& p : c) CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0);
+}
+
+TEST(next_seq_page_pads_queue_sequences_and_show_state_on_the_leds) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.seqSelect(6);  // una secuencia con eventos
+    r.render(2);
+    r.gb.eventAdd(0, 0, 100, 0);
+    r.render(2);
+    r.gb.seqSelect(0);
+    r.render(2);
+    modePad(r, 11);  // MODE + pad 12 = NEXT SEQ
+    CHECK(r.gb.page().mode == Mode::NextSeq);
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(1));
+    r.padHit(2, 100);  // parado: selecciona la 3
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.current, 2);
+    CHECK_EQ(countNoteOn(r), 0);  // los pads no suenan ni graban
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SEQ 03"));
+    r.padHit(0, 100);
+    r.render(2);
+    PadColors c = paintPads(r);
+    CHECK(c[0][1] == 127 && c[0][0] == 0);                // la actual: brillante
+    CHECK(c[6][1] > 0 && c[6][1] < 60);                   // con eventos: tenue
+    CHECK(c[3] == (std::array<int, 3>{0, 0, 0}));         // vacia: apagada
+    r.gb.hostSetLengthBars(1);
+    r.render(2);
+    r.gb.play();
+    r.render(4);
+    r.padHit(6, 100);  // en marcha: NEXT
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.next, 6);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NEXT 07"));
+    bool on = false, off = false;  // la cola parpadea
+    for (int i = 0; i < 12; ++i) {
+        r.advanceMs(125);
+        c = paintPads(r);
+        if (c[6][0] == 127) on = true;
+        if (c[6][0] == 0 && c[6][1] == 0) off = true;
+    }
+    CHECK(on && off);
+    r.render(600);  // acaba el compas: la 7 pasa a ser la actual
+    CHECK_EQ(r.gb.status().seq.current, 6);
+    c = paintPads(r);
+    CHECK(c[6][1] == 127 && c[6][0] == 0);
+}
+
+TEST(song_page_fields_edit_the_list_and_song_mode_reaches_the_engine) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    modePad(r, 7);  // MODE + pad 8 = SONG
+    CHECK(r.gb.page().mode == Mode::Song);
+    const char* ids[] = {"step", "sseq", "reps", "insert", "delete", "songmode", "songloop", "export"};
+    const auto pg = r.gb.page();
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(8));
+    for (size_t i = 0; i < pg.fields.size() && i < 8; ++i) CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+    CHECK_EQ(fieldValue(r, "step"), std::string("--"));
+    r.gb.focusField(fieldIdx(r, "insert"));
+    r.press(Button::JOG_PRESS);  // pulsar el jog inserta un paso (con la secuencia activa)
+    CHECK_EQ(r.gb.status().seq.song.size(), static_cast<size_t>(1));
+    CHECK_EQ(fieldValue(r, "step"), std::string("01/01"));
+    r.gb.adjustField(fieldIdx(r, "reps"), 2, false);
+    r.gb.adjustField(fieldIdx(r, "sseq"), 4, false);
+    CHECK_EQ(fieldValue(r, "sseq"), std::string("05"));
+    CHECK_EQ(fieldValue(r, "reps"), std::string("3"));
+    r.gb.adjustField(fieldIdx(r, "reps"), 100, false);
+    CHECK_EQ(fieldValue(r, "reps"), std::string("16"));
+    r.gb.focusField(fieldIdx(r, "insert"));
+    r.gb.pressEnter();  // inserta DESPUES del paso en edicion, copia del actual
+    CHECK_EQ(r.gb.status().seq.song.size(), static_cast<size_t>(2));
+    CHECK_EQ(fieldValue(r, "step"), std::string("02/02"));
+    r.gb.adjustField(fieldIdx(r, "sseq"), -4, false);
+    r.gb.adjustField(fieldIdx(r, "reps"), -100, false);
+    CHECK_EQ(fieldValue(r, "reps"), std::string("1"));
+    r.gb.adjustField(fieldIdx(r, "step"), -1, false);
+    CHECK_EQ(fieldValue(r, "sseq"), std::string("05"));
+    r.gb.focusField(fieldIdx(r, "insert"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().seq.song.size(), static_cast<size_t>(3));
+    r.gb.focusField(fieldIdx(r, "delete"));
+    r.gb.pressEnter();
+    CHECK_EQ(r.gb.status().seq.song.size(), static_cast<size_t>(2));
+    const auto song = r.gb.status().seq.song;
+    CHECK(song[0].seq == 4 && song[0].reps == 16 && song[1].seq == 0 && song[1].reps == 1);
+    r.gb.adjustField(fieldIdx(r, "songmode"), 1, false);
+    r.gb.adjustField(fieldIdx(r, "songloop"), 1, false);
+    CHECK_EQ(fieldValue(r, "songmode"), std::string("ON"));
+    CHECK_EQ(fieldValue(r, "songloop"), std::string("ON"));
+    r.render(4);
+    const auto es = r.gb.engine().snapshotStatus();
+    CHECK(es.songMode && es.songLoop && es.songSteps == 2);
+    CHECK(es.song[0].seq == 4 && es.song[0].reps == 16 && es.song[1].seq == 0);
+    CHECK(r.gb.status().seq.songMode && r.gb.status().seq.songLoop);
+    // con songMode ON, PLAY empieza en el paso 1: salta a su secuencia (la 5)
+    r.gb.play();
+    r.render(4);
+    CHECK_EQ(r.gb.status().seq.current, 4);
+    r.gb.stop();
+    r.gb.stop();
+    r.render(4);
+    // la API del anfitrion hace lo mismo
+    r.gb.songRemove(0);
+    r.gb.songInsert(0, 9, 2);
+    r.gb.songSet(1, 3, 4);
+    r.gb.songSetMode(false);
+    r.render(4);
+    const auto s2 = r.gb.status().seq.song;
+    CHECK(s2.size() == 2 && s2[0].seq == 9 && s2[0].reps == 2 && s2[1].seq == 3 && s2[1].reps == 4);
+    CHECK(!r.gb.engine().snapshotStatus().songMode);
+    // y se dibuja
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+}
+
+TEST(host_seq_api_select_copy_clear_names_events_and_seq_events_range) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.seqSelect(3);
+    r.gb.seqSetName(3, "bass");
+    r.gb.seqSetLength(4);
+    r.render(2);
+    r.gb.eventAdd(1, 0, 100, 0);
+    r.gb.eventAdd(1, 960, 90, 100);
+    r.gb.eventAdd(2, 1920, 80, 0);
+    r.render(2);
+    std::vector<SeqEvent> ev;
+    auto st = r.gb.status().seq;
+    CHECK_EQ(st.current, 3);
+    CHECK_EQ(st.names[3], std::string("bass"));
+    CHECK_EQ(st.lengths[3], 4);
+    CHECK_EQ(st.loopTicks, 4u * 3840u);
+    CHECK_EQ(st.ppq, 960);
+    const std::uint32_t rev = st.revision;
+    ev = readRangeOf(r, 3, 900, 2000);
+    CHECK_EQ(ev.size(), static_cast<size_t>(2));
+    r.gb.eventSetVel(1, 960, 50);
+    r.gb.eventMove(2, 1920, 2400);
+    r.render(2);
+    CHECK(r.gb.status().seq.revision != rev);  // revision: cambia con el contenido
+    ev = readRangeOf(r, 3);
+    CHECK_EQ(ev.size(), static_cast<size_t>(3));
+    if (ev.size() == 3) CHECK(ev[1].vel == 50 && ev[2].tick == 2400);
+    r.gb.eventRemove(1, 1);
+    r.render(2);
+    CHECK_EQ(readRangeOf(r, 3).size(), static_cast<size_t>(2));
+    r.gb.seqCopy(3, 8);
+    r.render(2);
+    st = r.gb.status().seq;
+    CHECK(st.used[8] && st.lengths[8] == 4 && st.names[8] == "bass");
+    r.gb.seqClear(8);
+    r.render(2);
+    CHECK(!r.gb.status().seq.used[8]);
+    r.gb.eventAdd(300, 0, 100, 0);  // invalidos: se ignoran
+    r.gb.eventAdd(1, -5, 100, 0);
+    r.gb.seqSelect(99);
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.current, 3);
+}
+
+TEST(sequence_changes_edits_and_song_do_not_allocate_in_the_audio_thread) {
+    Rig r;
+    r.gb.engine().setHook(nullptr, nullptr);  // los ganchos de la prueba guardan en vectores
+    r.gb.engine().setModHook(nullptr, nullptr);
+    r.gb.loadTestKit(0);
+    r.gb.hostSetLengthBars(1);
+    r.gb.setBpm(300.0);
+    r.render(4);
+    for (int i = 0; i < 3; ++i) {
+        r.gb.seqSelect(i);
+        r.render(2);
+        r.gb.hostSetLengthBars(1);
+        r.gb.eventAdd(i, 0, 100, 0);
+        r.gb.eventAdd(i + 1, 960, 100, 400);
+        r.render(2);
+    }
+    r.gb.seqSelect(0);
+    r.render(2);
+    long counted = 0;
+    auto counted_render = [&](int blocks) {
+        for (int i = 0; i < blocks; ++i) {
+            t_countHere = true;
+            g_allocCount = 0;
+            g_countAllocs = true;
+            r.gb.renderAudio(r.buf.data(), kBlock);
+            g_countAllocs = false;
+            t_countHere = false;
+            counted += g_allocCount.load();
+            r.samples += kBlock;
+        }
+    };
+    r.gb.songInsert(0, 0, 1);
+    r.gb.songInsert(1, 1, 2);
+    r.gb.songInsert(2, 2, 1);
+    r.gb.songSetMode(true);
+    r.gb.songSetLoop(true);
+    r.gb.play();
+    counted_render(20);
+    r.gb.eventAdd(5, 100, 100, 0);
+    r.gb.eventSetVel(5, 100, 90);
+    r.gb.eventMove(5, 100, 700);
+    r.gb.eventRemove(5, 700);
+    r.gb.seqSelect(2);
+    counted_render(150);
+    r.gb.songSetMode(false);
+    r.gb.seqSelect(1);
+    r.gb.seqCopy(0, 6);
+    r.gb.seqClear(6);
+    counted_render(300);
+    CHECK_EQ(counted, 0L);
+}
+
+TEST(project_v3_roundtrips_16_sequences_song_and_names_and_v2_loads_into_sequence_1) {
+    Lib l("proj_v3");
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.gb.setMediaLibrary(l.lib);
+        r.render(4);
+        r.gb.seqSelect(0);
+        r.render(2);
+        r.gb.eventAdd(0, 0, 100, 0);
+        r.gb.eventAdd(1, 960, 80, 200);
+        r.render(2);
+        r.gb.seqSelect(3);
+        r.gb.seqSetName(3, "bass");
+        r.gb.seqSetLength(4);
+        r.render(2);
+        r.gb.eventAdd(5, 3840 * 3, 127, 0);
+        r.render(2);
+        r.gb.seqSelect(15);
+        r.render(2);
+        r.gb.seqSetLength(32);
+        r.gb.eventAdd(2, 3840 * 31 + 100, 60, 0);
+        r.render(2);
+        r.gb.seqSelect(3);
+        r.gb.songInsert(0, 0, 2);
+        r.gb.songInsert(1, 3, 1);
+        r.gb.songInsert(2, 15, 16);
+        r.gb.songSetMode(true);
+        r.gb.songSetLoop(true);
+        r.render(4);
+        CHECK_EQ(r.gb.saveProject("v3"), std::string("v3"));
+        settle(r);
+        CHECK(!r.gb.status().project.dirty);
+        std::ifstream f(fs::path(l.projDir) / "v3" / "project.json", std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(text.find("\"version\": 3") != std::string::npos);
+        CHECK(text.find("\"sequences\"") != std::string::npos);
+        // un cambio en las secuencias lo marca como modificado
+        r.gb.seqSetName(2, "otra");
+        CHECK(r.gb.status().project.dirty);
+    }
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.gb.setMediaLibrary(l.lib);
+        r.render(4);
+        CHECK(r.gb.loadProject("v3"));
+        settle(r);
+        r.render(4);
+        const auto s = r.gb.status();
+        CHECK_EQ(s.seq.current, 3);
+        CHECK_EQ(s.seq.names[3], std::string("bass"));
+        CHECK_EQ(s.seq.names[0], std::string("SEQ01"));
+        CHECK_EQ(s.seq.lengths[0], 2);
+        CHECK_EQ(s.seq.lengths[3], 4);
+        CHECK_EQ(s.seq.lengths[15], 32);
+        CHECK(s.seq.used[0] && s.seq.used[3] && s.seq.used[15] && !s.seq.used[1]);
+        CHECK(s.seq.songMode && s.seq.songLoop && s.seq.song.size() == 3);
+        if (s.seq.song.size() == 3) CHECK(s.seq.song[2].seq == 15 && s.seq.song[2].reps == 16 && s.seq.song[1].seq == 3);
+        CHECK_EQ(s.lengthBars, 4);
+        CHECK(!s.project.dirty);
+        const auto e0 = readRangeOf(r, 0), e3 = readRangeOf(r, 3), e15 = readRangeOf(r, 15);
+        CHECK_EQ(e0.size(), static_cast<size_t>(2));
+        if (e0.size() == 2) CHECK(e0[1].tick == 960 && e0[1].slot == 1 && e0[1].vel == 80 && e0[1].durTicks == 200);
+        CHECK(e3.size() == 1 && e3[0].tick == 3840 * 3 && e3[0].vel == 127);
+        CHECK(e15.size() == 1 && e15[0].tick == 3840 * 31 + 100);
+    }
+    // version 2: su secuencia unica va a la secuencia 1
+    const fs::path v2 = fs::path(l.projDir) / "old2";
+    fs::create_directories(v2);
+    {
+        std::ofstream f(v2 / "project.json", std::ios::binary | std::ios::trunc);
+        f << "{\"version\": 2, \"name\": \"old2\", \"bpm\": 100, \"swing\": 50, \"loopBars\": 4, \"slots\": [], \"mutes\": [], "
+             "\"sequence\": [{\"tick\": 480, \"slot\": 3, \"vel\": 90, \"durTicks\": 0, \"tune\": 0, \"cutoff\": 0, \"length\": 0}]}";
+    }
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    r.render(4);
+    CHECK(r.gb.loadProject("old2"));
+    settle(r);
+    r.render(4);
+    const auto s = r.gb.status();
+    CHECK_EQ(s.seq.current, 0);
+    CHECK_EQ(s.seq.lengths[0], 4);
+    CHECK_EQ(s.lengthBars, 4);
+    CHECK(s.seq.used[0] && !s.seq.used[1]);
+    CHECK(!s.seq.songMode && s.seq.song.empty());
+    const auto e = readRangeOf(r, 0);
+    CHECK(e.size() == 1 && e[0].tick == 480 && e[0].slot == 3);
+}
+
+TEST(export_seq_renders_loops_plus_tail_identical_to_the_live_engine) {
+    Lib l("export_seq");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    exportScene(r);
+    r.gb.hostSetSwing(50.0f);
+    r.gb.exportWav("seq", 2);
+    settle(r);
+    const auto st = r.gb.status();
+    CHECK(!st.seq.exporting);
+    CHECK(st.seq.exportProgress >= 0.999f);
+    CHECK(st.message.rfind("EXPORTED ", 0) == 0);
+    const std::string path = st.seq.exportPath;
+    CHECK(!path.empty());
+    const fs::path pp = fs::u8path(path);
+    CHECK_EQ(pp.parent_path().filename().string(), std::string("exports"));
+    CHECK_EQ(fs::path(l.projDir).parent_path().string(), pp.parent_path().parent_path().string());  // <projectsDir>/../exports
+    const std::string fname = pp.filename().string();
+    CHECK(fname.find("_seq_") != std::string::npos && fname.size() > 4 && fname.substr(fname.size() - 4) == ".wav");
+    CHECK_EQ(st.message, std::string("EXPORTED ") + fname);
+    std::vector<float> file;
+    std::uint32_t frames = 0;
+    CHECK(readWavLeft(path, file, frames));
+    CHECK_EQ(frames, static_cast<std::uint32_t>(2 * 96000 + 2 * kRate));  // 2 loops de 1 compas a 120 BPM + 2 s de cola
+    // el motor en vivo, con la misma escena
+    Rig live;
+    exportScene(live);
+    live.gb.hostPlayFromStart();
+    std::vector<float> lv = live.capture(2 * 96000 / kBlock);
+    live.gb.stop();
+    const std::vector<float> tail = live.capture(2 * kRate / kBlock + 1);
+    lv.insert(lv.end(), tail.begin(), tail.end());
+    double maxDiff = 0.0, peak = 0.0;
+    const size_t n = std::min<size_t>(file.size(), lv.size());
+    CHECK(n >= file.size() - kBlock);
+    for (size_t i = 0; i < n; ++i) {
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(file[i] - lv[i])));
+        peak = std::max(peak, static_cast<double>(std::fabs(file[i])));
+    }
+    std::printf("  EXPORT seq: %u muestras, pico %.3f, diferencia maxima con el motor en vivo %.3g\n", frames, peak, maxDiff);
+    CHECK(peak > 0.1);
+    CHECK(maxDiff < 1e-5);
+}
+
+TEST(export_song_renders_the_whole_list_once_with_the_tail_identical_to_the_live_engine) {
+    Lib l("export_song");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    exportScene(r);
+    r.gb.songInsert(0, 0, 2);
+    r.gb.songInsert(1, 1, 1);
+    r.gb.songSetLoop(true);  // el export recorre la lista UNA vez aunque songLoop este activo
+    r.render(2);
+    r.gb.exportWav("song", 1);
+    settle(r);
+    const auto st = r.gb.status();
+    CHECK(!st.seq.exporting);
+    CHECK(st.message.rfind("EXPORTED ", 0) == 0);
+    CHECK(st.seq.exportPath.find("_song_") != std::string::npos);
+    std::vector<float> file;
+    std::uint32_t frames = 0;
+    CHECK(readWavLeft(st.seq.exportPath, file, frames));
+    CHECK_EQ(frames, static_cast<std::uint32_t>(3 * 96000 + 2 * kRate));
+    Rig live;
+    exportScene(live);
+    live.gb.songInsert(0, 0, 2);
+    live.gb.songInsert(1, 1, 1);
+    live.gb.songSetMode(true);
+    live.render(2);
+    live.gb.hostPlayFromStart();
+    std::vector<float> lv = live.capture(3 * 96000 / kBlock);
+    const std::vector<float> tail = live.capture(2 * kRate / kBlock + 1);
+    lv.insert(lv.end(), tail.begin(), tail.end());
+    double maxDiff = 0.0, peak = 0.0;
+    const size_t n = std::min<size_t>(file.size(), lv.size());
+    for (size_t i = 0; i < n; ++i) {
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(file[i] - lv[i])));
+        peak = std::max(peak, static_cast<double>(std::fabs(file[i])));
+    }
+    std::printf("  EXPORT song: %u muestras, pico %.3f, diferencia maxima con el motor en vivo %.3g\n", frames, peak, maxDiff);
+    CHECK(peak > 0.1);
+    CHECK(maxDiff < 1e-5);
+    // song vacia: no exporta
+    Rig e;
+    e.gb.setMediaLibrary(l.lib);
+    e.render(2);
+    e.gb.exportWav("song", 1);
+    CHECK_EQ(e.gb.status().message, std::string("SONG EMPTY"));
+    CHECK(!e.gb.status().seq.exporting);
+}
+
+TEST(export_progress_messages_and_a_second_export_while_running_is_refused) {
+    Lib l("export_prog");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    exportScene(r);
+    r.gb.exportWav("seq", 16);
+    CHECK(r.gb.status().seq.exporting);
+    r.gb.exportWav("seq", 1);
+    CHECK_EQ(r.gb.status().message, std::string("EXPORTING..."));
+    bool sawPct = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (r.gb.status().seq.exporting && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60)) {
+        r.render(1);
+        const std::string m = r.gb.status().message;
+        if (m.rfind("EXPORT ", 0) == 0 && m.back() == '%' && m != "EXPORT 0%") sawPct = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    settle(r);
+    CHECK(sawPct || r.gb.status().message.rfind("EXPORTED ", 0) == 0);
+    CHECK(!r.gb.status().seq.exporting);
+}
+
+TEST(seq_step_next_song_lcd_frames_stay_within_the_png_budget) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    struct Case {
+        const char* name;
+        Mode mode;
+        const char* focus;
+    };
+    const Case cases[] = {{"SEQ", Mode::SeqEdit, "seq"}, {"SEQ copy", Mode::SeqEdit, "copy"}, {"STEP", Mode::StepSeq, "svel"},
+                          {"NEXT", Mode::NextSeq, "seq"}, {"SONG", Mode::Song, "reps"}};
+    for (int pal = 0; pal < 3; ++pal)
+        for (const Case& c : cases) {
+            r.gb.setMode(c.mode);
+            const auto pg = r.gb.page();
+            app::lcdc::Model m;
+            m.palette = pal;
+            m.mode = c.mode;
+            m.fields = pg.fields;
+            for (size_t i = 0; i < m.fields.size(); ++i)
+                if (m.fields[i].id == c.focus) m.focus = static_cast<int>(i);
+            m.message = c.mode == Mode::SeqEdit ? "COPY 01>02? JOG=OK" : "";
+            unsigned seed = 77u + static_cast<unsigned>(pal);
+            auto rnd = [&seed] {
+                seed = seed * 1664525u + 1013904223u;
+                return static_cast<int>(seed >> 24);
+            };
+            if (c.mode == Mode::SeqEdit) {
+                m.titleLeft = "SEQ 03 bass_line";
+                m.titleRight = "BAR 2/4";
+                for (int row = 0; row < 6; ++row) {
+                    m.sqNames[static_cast<size_t>(row)] = std::string(1, static_cast<char>('A' + row)) + "06";
+                    for (int k = 0; k < 16; ++k) m.sqGrid[static_cast<size_t>(row)][static_cast<size_t>(k)] = static_cast<std::uint8_t>(rnd() % 3);
+                }
+                m.sqHead = 9;
+            } else if (c.mode == Mode::StepSeq) {
+                m.titleLeft = "STEP A06 hat_open";
+                m.titleRight = "B2 1/16";
+                for (int k = 0; k < 16; ++k) m.stSteps[static_cast<size_t>(k)] = static_cast<std::uint8_t>(rnd() % 3);
+                m.sqHead = 6;
+            } else if (c.mode == Mode::NextSeq) {
+                m.titleLeft = "NEXT SEQ";
+                m.titleRight = "B002.3";
+                m.nsCur = 2;
+                m.nsNext = 6;
+                for (size_t k = 0; k < 16; ++k) m.nsUsed[k] = (rnd() % 2) != 0;
+                m.nsPx = 77;
+                m.nsCurName = "SEQ03";
+                m.nsNextName = "bass";
+            } else {
+                m.titleLeft = "SONG";
+                m.titleRight = "ON LOOP";
+                for (int k = 0; k < 5; ++k) m.sgLines.push_back("0" + std::to_string(k + 1) + " SEQ0" + std::to_string(k + 1) + " seq_name x16");
+                m.sgSel = 2;
+                m.sgPlay = 1;
+            }
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t total = 0, png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                total += s.size();
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD %-9s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
+            CHECK(png < 2900);  // peor caso (rejilla aleatoria): medido <= 2,4 KB
+            std::array<std::array<std::uint8_t, 3>, 2> tones{};
+            int distinct = 0;
+            for (int i = 0; i < kLcdWidth * kLcdHeight && distinct <= 2; ++i) {
+                const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                bool seen = false;
+                for (int k = 0; k < distinct; ++k) seen = seen || tones[static_cast<size_t>(k)] == c3;
+                if (!seen && distinct < 2) tones[static_cast<size_t>(distinct)] = c3;
+                if (!seen) ++distinct;
+            }
+            CHECK_EQ(distinct, 2);  // dos tonos exactos
+        }
+    // y el LCD real (hilo de UI) dibuja las cuatro paginas con datos reales sin romperse
+    CHECK(r.attach());
+    r.gb.eventAdd(0, 0, 100, 0);
+    r.gb.eventAdd(3, 960, 127, 0);
+    r.gb.songInsert(0, 0, 2);
+    r.render(2);
+    for (Mode md : {Mode::SeqEdit, Mode::StepSeq, Mode::NextSeq, Mode::Song}) {
+        r.gb.setMode(md);
+        r.render(2);
+        r.advanceMs(1200);
+        r.gb.pumpUi();
+    }
+    CHECK(!r.t.sysex.empty());
+}
 
 // ---------------------------------------------------------------------------
 int main() {

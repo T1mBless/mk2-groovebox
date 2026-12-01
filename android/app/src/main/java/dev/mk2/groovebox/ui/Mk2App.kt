@@ -44,6 +44,9 @@ import dev.mk2.groovebox.ui.components.modeLabel
 import dev.mk2.groovebox.ui.components.ModeBar
 import dev.mk2.groovebox.ui.components.MenuLayer
 import dev.mk2.groovebox.ui.screens.BrowseScreen
+import dev.mk2.groovebox.ui.screens.NextSeqScreen
+import dev.mk2.groovebox.ui.screens.SequenceScreen
+import dev.mk2.groovebox.ui.screens.SongScreen
 import dev.mk2.groovebox.ui.screens.PadsScreen
 import dev.mk2.groovebox.ui.screens.PadMuteScreen
 import dev.mk2.groovebox.ui.screens.PageScreen
@@ -109,6 +112,10 @@ fun Mk2App(ui: Mk2Ui) {
                         "browse" -> BrowseScreen(ui, full)
                         "sample" -> SampleEditScreen(ui, full)
                         "recin" -> RecInScreen(ui, full)
+                        "seq" -> SequenceScreen(ui, full)
+                        "nextseq" -> NextSeqScreen(ui, full)
+                        "song" -> SongScreen(ui, full)
+                        // "step" usa PageScreen: añade la fila de 16 pasos (StepRow) bajo el LCD.
                         else -> PageScreen(ui, page ?: PageState(modeId, modeLabel(modeId)), full)
                     }
                 }

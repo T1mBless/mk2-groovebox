@@ -23,6 +23,18 @@
 //     sonido nunca espera a la cuantización. Con note repeat activo los golpes los genera el
 //     repeat. Con erase mantenido el pad no suena ni se graba.
 //
+// Varias secuencias (M5-A)
+//   - 16 secuencias con memoria preasignada para todas (8192 eventos cada una) y una longitud propia
+//     (1, 2, 4, 8, 16 o 32 compases). La ACTIVA es la que suena, graba y se edita.
+//   - selectSequence(i): con el transporte parado (o en la cuenta previa) cambia de inmediato; en marcha queda
+//     como NEXT y cambia exactamente en la muestra en que acaba el loop actual. Al cambiar se sueltan las notas
+//     pendientes (noteOffs) y se VACIAN el undo y el redo (valen solo para la secuencia activa).
+//   - Song: lista de hasta 64 pasos {seq, reps}. Con songMode ON, PLAY recorre la lista: cada fin de loop cuenta
+//     una repeticion y, al completar las del paso, pasa al siguiente en la misma muestra. Al acabar la lista se
+//     para (vuelve al paso 1 y al inicio) o da la vuelta segun songLoop.
+//   - Edicion de eventos de la secuencia activa por la cola de comandos (sin reservas): cada edicion o grupo de
+//     ediciones separadas menos de 500 ms (reloj de muestras) comparte UN snapshot de undo.
+//
 // Grabación: tick = tickPos(en el instante del golpe) - latComp, ver readme. El instante se
 // extrapola con el tempo actual desde la muestra en que se ejecuta el comando.
 #pragma once
@@ -42,6 +54,27 @@
 namespace mk2 {
 
 enum class Transport : uint8_t { Stopped, CountIn, Playing, Recording };
+
+// Paso de la song: la secuencia `seq` (0..15) suena `reps` (1..16) veces.
+struct SongStep {
+    uint8_t seq = 0;
+    uint8_t reps = 1;
+};
+
+// Contenido de las 16 secuencias y de la song para cargarlos de golpe (proyectos): ver Engine::loadBank.
+struct SequenceBank {
+    std::array<std::vector<SeqEvent>, kSequenceCount> events;
+    std::array<int, kSequenceCount> bars;  // 1, 2, 4, 8, 16 o 32
+    int current = 0;                       // secuencia activa
+    std::vector<SongStep> song;
+    bool songMode = false, songLoop = false;
+    SequenceBank() { bars.fill(kDefaultLengthBars); }
+};
+
+// Celdas de la "vista de pasos" (ver Engine::setView).
+constexpr int kViewCells = 16;
+// Velocity que cuenta como acento en la vista de pasos.
+constexpr int kAccentVel = 127;
 
 // Niveles de undo y de redo (cada uno con snapshots preasignados de la secuencia).
 constexpr int kUndoLevels = 16;
@@ -79,6 +112,15 @@ struct EngineStatus {
     // Revision de la secuencia: sube cada vez que cambia (snapshot de undo, undo, redo). Junto con
     // eventCount sirve para detectar cambios sin copiar la secuencia (autosave de Groovebox).
     uint32_t seqRevision = 0;
+    // Varias secuencias y song (publicado por el hilo de audio)
+    int curSeq = 0;                                 // secuencia activa 0..15
+    int nextSeq = -1;                               // en cola (NEXT), -1 = ninguna
+    std::array<uint32_t, kSequenceCount> seqEventCount{};  // eventos de cada secuencia
+    std::array<uint8_t, kSequenceCount> seqBars{};         // longitud de cada secuencia en compases
+    bool songMode = false, songLoop = false;
+    int songPos = 0, songRep = 0;                   // paso que suena y repeticion (0-based)
+    int songSteps = 0;
+    std::array<SongStep, kMaxSongSteps> song{};
 };
 
 class Engine {
@@ -122,7 +164,45 @@ public:
 
     void setTempo(double bpm);  // 30..300
     void tapTempo(int64_t hostTimeNs);
-    void setLengthBars(int bars);  // 1,2,4,8; solo con el transporte parado
+    void setLengthBars(int bars);  // 1,2,4,8,16,32 de la secuencia activa; solo con el transporte parado
+    // Longitud de la secuencia `index` (< 0 = la activa). La activa solo cambia con el transporte parado; las demas
+    // en cualquier momento.
+    void setSequenceLength(int index, int bars);
+
+    // --- Varias secuencias, NEXT y song (por la cola de comandos) ---
+    void selectSequence(int index);              // parado: ya; en marcha: NEXT al final del loop (misma secuencia = cancela)
+    void copySequence(int src, int dst);         // eventos y longitud (undo solo si dst es la activa)
+    void clearSequence(int index);               // la activa con undo; las demas sin undo
+    void setSongMode(bool on);
+    void setSongLoop(bool on);
+    void songInsert(int pos, int seq, int reps); // pos 0..n (se recorta); ignorado con 64 pasos
+    void songRemove(int pos);
+    void songSet(int pos, int seq, int reps);
+
+    // --- Edicion de eventos de la secuencia ACTIVA (por la cola; aptos para tiempo real) ---
+    // Cada edicion (o grupo de ediciones separadas menos de 500 ms) deja UN snapshot de undo. `tick` debe caer dentro del
+    // loop (si no, se ignora). Quitar, cambiar la velocity y mover actuan sobre los eventos de ese slot en ese tick
+    // +-1 tick. eventMove recorta newTick al loop.
+    void eventAdd(int slot, uint32_t tick, uint8_t vel, uint32_t durTicks, const HitMods& mods = HitMods());
+    void eventRemove(int slot, uint32_t tick);
+    void eventSetVel(int slot, uint32_t tick, uint8_t vel);
+    void eventMove(int slot, uint32_t tick, uint32_t newTick);
+    // Paso de un step sequencer: si hay eventos del slot en [tick - tol, tick + tol) los borra; si no, crea uno en
+    // `tick` con `vel` (con durTicks = 2*tol si el pad es NoteOn). stepAccent: con eventos pasa su velocity a
+    // `accentVel` o, si ya la tenian, a `normalVel`; sin eventos crea el paso con `accentVel`.
+    void stepToggle(int slot, uint32_t tick, uint32_t tol, uint8_t vel);
+    void stepAccent(int slot, uint32_t tick, uint32_t tol, uint8_t accentVel, uint8_t normalVel);
+
+    // --- Vista de pasos para la UI (sin copiar la secuencia) ---
+    // Tras setView, el hilo de audio publica por cada slot que celdas de las 16 de `cellTicks` ticks desde `fromTick`
+    // (la celda c cubre [fromTick + c*cell - cell/2, fromTick + c*cell + cell/2)) tienen eventos, cuales con acento y
+    // cuantos eventos hay en total en la ventana. Se recalcula cuando cambia la vista o la secuencia. Devuelve la
+    // generacion pedida: viewGeneration() >= esa generacion indica que lo publicado ya es de esa vista.
+    uint32_t setView(uint32_t fromTick, uint32_t cellTicks);
+    uint32_t viewGeneration() const { return sViewGen_.load(std::memory_order_acquire); }
+    uint16_t viewMask(int slot) const { return viewSlot(sViewOn_, slot); }
+    uint16_t viewAccent(int slot) const { return viewSlot(sViewAcc_, slot); }
+    uint16_t viewCount(int slot) const { return viewSlot(sViewCnt_, slot); }
 
     void setQuantize(bool on, Grid grid);
     void setSwing(float percent);  // 50..75
@@ -173,11 +253,18 @@ public:
     //   exportBuf_ y publique el ticket servido (release). Las peticiones se serializan con un
     //   mutex. Si vence el timeout (audio parado) devuelve false y `out` no se toca.
     bool copySequence(std::vector<SeqEvent>& out, int timeoutMs = 250);
+    //   copySequenceRange: igual, pero de la secuencia `seq` (< 0 = la activa) y solo los eventos con
+    //   fromTick <= tick < toTick (toTick = 0xFFFFFFFF = hasta el final). Mismo protocolo y mismas garantias.
+    bool copySequenceRange(int seq, uint32_t fromTick, uint32_t toTick, std::vector<SeqEvent>& out, int timeoutMs = 250);
     //   loadSequence: rellena el buffer preasignado importBuf_ y levanta un flag; el hilo de
     //   audio lo aplica al inicio de su siguiente process() (con snapshot de undo). No espera.
     //   Devuelve false si hay una carga previa sin aplicar. Los eventos se ordenan por tick;
     //   los que tengan tick >= longitud del loop no suenan; lo que exceda 8192 se descarta.
     bool loadSequence(const SeqEvent* events, size_t count);
+    //   loadBank: sustituye las 16 secuencias (contenido y longitud), la activa, la song, songMode y songLoop de una
+    //   vez, al inicio del siguiente process(). Para el undo: si la activa no cambia deja un snapshot; si cambia lo
+    //   vacia. Devuelve false si hay una carga previa sin aplicar. Las longitudes invalidas pasan a 2 compases.
+    bool loadBank(const SequenceBank& bank);
 
     // --- Canal de preescucha (browser) ---
     // Un canal de reproduccion independiente de los 128 slots y de las voces del Sampler: una sola voz
@@ -227,7 +314,9 @@ public:
 private:
     enum class CmdType : uint8_t {
         PadDown, PadUp, PadPressure, Play, PlayFromStart, Stop, StopRewind, Arm, Tempo, Length,
-        Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res
+        Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
+        SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
+        EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -237,6 +326,8 @@ private:
         HitMods mods;
         Grid g = Grid::Q16;
         int i = 0;       // slot / compases
+        int i2 = 0, i3 = 0;  // argumentos extra de las ediciones (tick, vel, secuencia...)
+        uint32_t u = 0, u2 = 0;
         int64_t t = 0;   // timestamp (pads)
         double d = 0.0;
     };
@@ -279,6 +370,31 @@ private:
     bool recordEvent(int slot, uint8_t vel, const HitMods& mods, uint32_t tick, uint32_t dur, int* idxOut);
     uint32_t quantizeTick(double rawTick) const;
     void snapshotUndo();  // guarda la secuencia actual en la pila de undo y vacia la de redo
+    void editSnapshot();  // snapshot de una edicion: agrupa las seguidas (< 500 ms)
+    void afterEdit();
+    void switchSeq(int i);
+    void songAlign(bool fromStart);
+    void onLoopEnd();
+    void relocateAfterLength();
+    void copySeqNow(int src, int dst);
+    void clearSeqNow(int i);
+    void seqLenNow(int index, int bars);
+    void songInsNow(int pos, int seq, int reps);
+    void songRemNow(int pos);
+    void songSetNow(int pos, int seq, int reps);
+    void songClamp();
+    void evAddNow(int slot, uint32_t tick, uint8_t vel, uint32_t dur, const HitMods& m);
+    void evRemNow(int slot, uint32_t tick);
+    void evVelNow(int slot, uint32_t tick, uint8_t vel);
+    void evMoveNow(int slot, uint32_t tick, uint32_t newTick);
+    void stepToggleNow(const Cmd& c);
+    void stepAccentNow(const Cmd& c);
+    void applyBank();
+    void publishView();
+    static uint16_t viewSlot(const std::array<std::atomic<uint16_t>, kSlots>& a, int slot) {
+        if (slot < 0 || slot >= kSlots) return 0;
+        return a[static_cast<size_t>(slot)].load(std::memory_order_relaxed);
+    }
     void undoNow();
     void redoNow();
     void resyncCursor();
@@ -304,8 +420,8 @@ private:
     void retirePreview(std::shared_ptr<const Sample>&& s);
     void recomputeTps();
     int offsetFor(double ticks) const;
-    Sequence& seq() { return *seq_; }
-    const Sequence& seq() const { return *seq_; }
+    Sequence& seq() { return seqs_[static_cast<size_t>(cur_)]; }
+    const Sequence& seq() const { return seqs_[static_cast<size_t>(cur_)]; }
     uint32_t loopTicks() const { return static_cast<uint32_t>(bars_) * kTicksPerBar; }
     void emit(HookKind k, int slot, int vel) {
         if (hook_) hook_(hookCtx_, curPos_, k, slot, vel);
@@ -325,10 +441,23 @@ private:
     // Exportar / importar
     std::mutex exportMutex_;
     std::atomic<uint32_t> exportReq_{0}, exportDone_{0};
+    std::atomic<int> exportSeq_{-1};
+    std::atomic<uint32_t> exportFrom_{0}, exportTo_{0xFFFFFFFFu};
     std::unique_ptr<Sequence> exportBuf_;
     std::mutex importMutex_;
     std::atomic<bool> importPending_{false};
     std::unique_ptr<Sequence> importBuf_;
+    // Importacion de las 16 secuencias (loadBank)
+    struct BankMeta {
+        std::array<int, kSequenceCount> bars;
+        int current = 0;
+        int songN = 0;
+        SongStep song[kMaxSongSteps];
+        bool songMode = false, songLoop = false;
+    };
+    std::atomic<bool> bankPending_{false};
+    std::unique_ptr<Sequence[]> importBank_;
+    BankMeta bankMeta_;
 
     // Estado del hilo de audio
     // Pila circular de snapshots preasignados (copian solo los eventos usados). Al llenarse se
@@ -349,8 +478,15 @@ private:
         void pop() { --count; }
         void clear() { start = count = 0; }
     };
-    std::unique_ptr<Sequence> seq_;  // la secuencia actual
+    std::unique_ptr<Sequence[]> seqs_;  // las 16 secuencias; la activa es seqs_[cur_]
+    int cur_ = 0, next_ = -1;
+    int seqBars_[kSequenceCount] = {};
+    SongStep song_[kMaxSongSteps];
+    int songN_ = 0, songPos_ = 0, songRep_ = 0;
+    bool songMode_ = false, songLoop_ = false, songRestart_ = false;
     SeqRing undo_, redo_;
+    bool editSnapValid_ = false;  // el snapshot de la cima del undo es de una edicion reciente
+    int64_t editLastT_ = 0;       // muestra (samplesDone_ + curPos_) de la ultima edicion
     uint32_t undoPass_ = 0;
     bool eraseSnap_ = false;
     std::unique_ptr<BlockCmd[]> blockCmds_;
@@ -440,6 +576,17 @@ private:
     uint64_t tapBase_ = 0;  // tap_.written() al empezar el bloque
     uint32_t seqRev_ = 0;  // solo hilo de audio
     std::atomic<uint32_t> sSeqRev_{0};
+    // Estado publicado: varias secuencias, song y vista de pasos
+    std::atomic<int> sCur_{0}, sNext_{-1};
+    std::array<std::atomic<uint32_t>, kSequenceCount> sSeqCount_;
+    std::array<std::atomic<uint32_t>, kSequenceCount> sSeqBars_;
+    std::atomic<uint32_t> sSongFlags_{0};  // bit 0 mode, bit 1 loop
+    std::atomic<int> sSongPos_{0}, sSongRep_{0}, sSongN_{0};
+    std::array<std::atomic<uint32_t>, kMaxSongSteps> sSong_;  // seq | reps << 8
+    std::atomic<uint32_t> viewFrom_{0}, viewCell_{240}, viewReqGen_{0};
+    std::atomic<uint32_t> sViewGen_{0};
+    std::array<std::atomic<uint16_t>, kSlots> sViewOn_, sViewAcc_, sViewCnt_;
+    uint32_t viewGenSeen_ = 0, viewRevSeen_ = 0xFFFFFFFFu;  // solo hilo de audio
 };
 
 }  // namespace mk2

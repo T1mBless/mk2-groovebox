@@ -499,6 +499,33 @@ class Mk2Ui(
 
     fun clearRecWave() { if (recWave.isNotEmpty()) recWave = EMPTY }
 
+    // ---- secuenciador ---------------------------------------------------------------------------
+
+    /** Cabezal de la secuencia activa en ticks: se lee solo en la fase de dibujo o en composables mínimos. */
+    val seqTick = mutableIntStateOf(0)
+
+    /** Eventos de la secuencia activa (bloques de 7: tick, slot, vel, dur, tune, cutoff, length), cacheados por [seqEventsKey]. */
+    var seqEvents by mutableStateOf(IntArray(0))
+        internal set
+
+    /** Clave ("secuencia|revision|loopTicks") de lo que hay en [seqEvents]. */
+    var seqEventsKey by mutableStateOf("")
+        internal set
+
+    /**
+     * Pide al núcleo los eventos de todo el loop solo si [seq] cambió de secuencia, de revisión o de longitud desde la
+     * última carga (la lectura de 33 ms no los vuelve a pedir). Llamar desde un LaunchedEffect.
+     */
+    suspend fun loadSeqEvents(seq: SeqInfo) {
+        val key = "${seq.current}|${seq.revision}|${seq.loopTicks}"
+        if (key == seqEventsKey) return
+        val e = withContext(Dispatchers.Default) {
+            try { backend.seqEvents(0, seq.loopTicks.coerceAtLeast(seq.barTicks)) } catch (t: Throwable) { null }
+        } ?: return
+        seqEvents = e
+        seqEventsKey = key
+    }
+
     // ---- lectura periódica ------------------------------------------------------------------
 
     private class Snap(val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?)
@@ -554,6 +581,7 @@ class Mk2Ui(
                 browse = snap.parsed.browse // mismo contenido: no invalida
                 project = snap.parsed.project
                 loopPos.floatValue = snap.parsed.loopPos
+                seqTick.intValue = snap.parsed.seqTick
                 val rm = snap.parsed.recMeter
                 // Subida inmediata, caída suave (~0,86 por lectura).
                 recLevelL.floatValue = maxOf(rm.peakL, recLevelL.floatValue * REC_DECAY).let { if (it < 0.002f) 0f else it }

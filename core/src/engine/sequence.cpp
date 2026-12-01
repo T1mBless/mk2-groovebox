@@ -65,6 +65,14 @@ uint32_t Sequence::copyTo(SeqEvent* dst, uint32_t capacity) const {
     return n;
 }
 
+uint32_t Sequence::copyRangeTo(SeqEvent* dst, uint32_t capacity, uint32_t from, uint32_t to) const {
+    if (!dst || from >= to) return 0;
+    const uint32_t lo = lowerBound(from), hi = lowerBound(to);
+    const uint32_t n = std::min(hi - lo, capacity);
+    if (n) std::memcpy(dst, ev_ + lo, n * sizeof(SeqEvent));
+    return n;
+}
+
 uint32_t Sequence::assign(const SeqEvent* src, uint32_t n) {
     count_ = 0;
     if (!src) return 0;

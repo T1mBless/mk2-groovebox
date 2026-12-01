@@ -81,6 +81,26 @@ interface Mk2Backend {
     fun recCancel()
     /** Picos 0..1 de lo grabado hasta ahora (o de la toma terminada) en [buckets] bloques. */
     fun recPeaks(buckets: Int): FloatArray
+
+    // Secuencias, eventos y song (M5). Los índices de secuencia son 0..15; los ticks son de 960 por negra.
+    /** Con el transporte en marcha la deja en cola como NEXT. */
+    fun seqSelect(index: Int)
+    fun seqCopy(src: Int, dst: Int)
+    fun seqClear(index: Int)
+    fun seqSetLength(bars: Int)
+    /** Bloques de 7 enteros de la secuencia activa: tick, slot, vel, durTicks, tune, cutoff y length. */
+    fun seqEvents(fromTick: Int, toTick: Int): IntArray
+    fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int)
+    fun eventRemove(slot: Int, tick: Int)
+    fun eventSetVel(slot: Int, tick: Int, vel: Int)
+    fun eventMove(slot: Int, tick: Int, newTick: Int)
+    fun songSetMode(on: Boolean)
+    fun songSetLoop(on: Boolean)
+    fun songInsert(pos: Int, seq: Int, reps: Int)
+    fun songRemove(pos: Int)
+    fun songSet(pos: Int, seq: Int, reps: Int)
+    /** [what]: "seq" o "song". */
+    fun exportWav(what: String, loops: Int)
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -151,6 +171,21 @@ object NativeBackend : Mk2Backend {
     override fun recStop() { NativeBridge.recStop() }
     override fun recCancel() { NativeBridge.recCancel() }
     override fun recPeaks(buckets: Int): FloatArray = NativeBridge.recPeaks(buckets)
+    override fun seqSelect(index: Int) { NativeBridge.seqSelect(index) }
+    override fun seqCopy(src: Int, dst: Int) { NativeBridge.seqCopy(src, dst) }
+    override fun seqClear(index: Int) { NativeBridge.seqClear(index) }
+    override fun seqSetLength(bars: Int) { NativeBridge.seqSetLength(bars) }
+    override fun seqEvents(fromTick: Int, toTick: Int): IntArray = NativeBridge.seqEvents(fromTick, toTick)
+    override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) { NativeBridge.eventAdd(slot, tick, vel, durTicks) }
+    override fun eventRemove(slot: Int, tick: Int) { NativeBridge.eventRemove(slot, tick) }
+    override fun eventSetVel(slot: Int, tick: Int, vel: Int) { NativeBridge.eventSetVel(slot, tick, vel) }
+    override fun eventMove(slot: Int, tick: Int, newTick: Int) { NativeBridge.eventMove(slot, tick, newTick) }
+    override fun songSetMode(on: Boolean) { NativeBridge.songSetMode(on) }
+    override fun songSetLoop(on: Boolean) { NativeBridge.songSetLoop(on) }
+    override fun songInsert(pos: Int, seq: Int, reps: Int) { NativeBridge.songInsert(pos, seq, reps) }
+    override fun songRemove(pos: Int) { NativeBridge.songRemove(pos) }
+    override fun songSet(pos: Int, seq: Int, reps: Int) { NativeBridge.songSet(pos, seq, reps) }
+    override fun exportWav(what: String, loops: Int) { NativeBridge.exportWav(what, loops) }
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -221,6 +256,21 @@ object FakeBackend : Mk2Backend {
     override fun recStop() {}
     override fun recCancel() {}
     override fun recPeaks(buckets: Int): FloatArray = FakeData.recWave(buckets)
+    override fun seqSelect(index: Int) {}
+    override fun seqCopy(src: Int, dst: Int) {}
+    override fun seqClear(index: Int) {}
+    override fun seqSetLength(bars: Int) {}
+    override fun seqEvents(fromTick: Int, toTick: Int): IntArray = FakeData.seqEvents
+    override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) {}
+    override fun eventRemove(slot: Int, tick: Int) {}
+    override fun eventSetVel(slot: Int, tick: Int, vel: Int) {}
+    override fun eventMove(slot: Int, tick: Int, newTick: Int) {}
+    override fun songSetMode(on: Boolean) {}
+    override fun songSetLoop(on: Boolean) {}
+    override fun songInsert(pos: Int, seq: Int, reps: Int) {}
+    override fun songRemove(pos: Int) {}
+    override fun songSet(pos: Int, seq: Int, reps: Int) {}
+    override fun exportWav(what: String, loops: Int) {}
 }
 
 object FakeData {
@@ -386,6 +436,56 @@ object FakeData {
            "dev":$dev,"gain":6.0,"ch":"st","mode":"$mode","thresh":-24.0,"len":"2","cin":false,"mon":$mon,"monvol":-12.0,
            "dest":19,"trim":true,"norm":true,"peakL":${if (rec) 0.68 else 0.0},"peakR":${if (rec) 0.55 else 0.0},
            "seconds":${if (rec) 3.41 else 0.0},"maxSeconds":5.22,"permission":$permission,"error":"$error","lastSlot":19,"note":"","undoAvailable":${state == "done"}}}
+        """.trimIndent()
+    }
+
+    /**
+     * Eventos falsos de la secuencia activa (4 compases a 1/16, 7 enteros por evento: tick, slot, vel, dur, tune, cutoff,
+     * length), con los patrones del diseño. Los slots siguen el orden de [kit].
+     */
+    val seqEvents: IntArray by lazy {
+        val pats = listOf(
+            0 to "x...x.....x.x...", 1 to "....x.......x...", 2 to "............x..x", 4 to "x.x.x.x.x.x.x.x.",
+            5 to ".......x.......x", 6 to "..............x.", 9 to "...x............", 10 to ".xxx.xxx.xxx.xxx",
+            12 to "x.....x...x.....", 14 to "........x.....x.",
+        )
+        val out = ArrayList<IntArray>()
+        for (bar in 0 until 4) for ((li, p) in pats.withIndex()) {
+            val (slot, pat) = p
+            for (i in pat.indices) if (pat[i] == 'x') {
+                if (bar == 3 && slot == 2 && i == 12) continue
+                val vel = (60 + ((i * 7 + li * 3) % 5) * 17).coerceIn(1, 127)
+                out += intArrayOf(bar * 3840 + i * 240, slot, vel, 240, 0, 0, 0)
+            }
+        }
+        out.sortBy { it[0] }
+        IntArray(out.size * 7).also { a -> out.forEachIndexed { k, e -> e.copyInto(a, k * 7) } }
+    }
+
+    /**
+     * statusJson del secuenciador para el modo [mode] ("seq", "nextseq", "song" o "step"). Seq 01 activa (4 compases),
+     * Seq 05 en cola, una song de tres pasos sonando en el segundo.
+     */
+    fun seqStatusJson(mode: String = "seq", tick: Int = 5760, songMode: Boolean = true): String {
+        val title = when (mode) { "nextseq" -> "NEXT SEQ"; "song" -> "SONG"; "step" -> "STEP SEQ"; else -> "SEQ EDIT" }
+        val fields = if (mode == "step") """
+            {"id":"pad","label":"Pad","value":"A05 hat_closed","editable":true},
+            {"id":"bar","label":"Bar","value":"1","editable":true},
+            {"id":"grid","label":"Grid","value":"1/16","editable":true},
+            {"id":"vel","label":"Vel","value":"100","editable":true}""".trimIndent() else ""
+        val used = List(16) { it in setOf(0, 1, 2, 4, 7) }.joinToString(",")
+        val lens = List(16) { when (it) { 0 -> 4; 1 -> 2; 2 -> 4; 4 -> 8; 7 -> 1; else -> 0 } }.joinToString(",")
+        val names = List(16) { when (it) { 0 -> "Beat_031"; 1 -> "Break"; 2 -> "Verso"; 4 -> "Estribillo"; 7 -> "Outro"; else -> "" } }
+            .joinToString(",") { "\"$it\"" }
+        return """
+        {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,
+         "page":{"mode":"$mode","title":"$title","focus":0,"modeMenu":false,"fields":[$fields]},
+         "selectedSlot":4,"padMutes":[false,false,true,false,false,false,false,false,false,false,false,false,false,false,false,false],
+         "stripMode":"focus","levels16":false,"lcdPalette":0,
+         "seq":{"current":0,"next":4,"used":[$used],"lengths":[$lens],"names":[$names],"ppq":960,"loopTicks":15360,
+           "tick":$tick,"revision":7,"songMode":$songMode,"songLoop":true,
+           "song":[{"seq":0,"reps":2},{"seq":1,"reps":1},{"seq":4,"reps":4}],"songPos":1,"songRep":0,
+           "stepPad":4,"stepBar":0,"stepGrid":4,"exporting":false,"exportProgress":0,"exportPath":""}}
         """.trimIndent()
     }
 
