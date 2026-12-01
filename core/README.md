@@ -564,6 +564,15 @@ El estado de la song y las longitudes viven tambien en `Groovebox` (espejo inmed
 
 **Proyectos v3** (`kProjectVersion = 3`): se sustituyen `loopBars` y `sequence` por `"currentSeq"`, `"sequences"` (16 como maximo: `{"name","bars","events":[...]}`) y `"song": {"mode","loop","steps":[{"seq","reps"}]}`. Las versiones 1 y 2 se leen metiendo su secuencia unica (`loopBars` + `sequence`) en la secuencia 1. `ProjectData` pasa a `seqs[16]`, `currentSeq`, `song`, `songMode`, `songLoop` (ya no tiene `loopBars` ni `events`). Guardar lee cada secuencia con eventos por `copySequenceRange`; cargar usa `Engine::loadBank` (atomico). Cambiar un nombre, una longitud o la song marca el proyecto como modificado.
 
+## BEAT FX (M7-A)
+
+Contrato en `docs/m7-beatfx.md`. Es un modo de actuación: 15 efectos rítmicos (`BeatFxId`, `include/mk2/engine/beatfx.hpp`) sobre la suma de programas y AUX, **antes** de la cadena MASTER (el metrónomo y la preescucha no pasan por él; no se graba ni sale en el export). Un historial circular estéreo de 8 s con la entrada se escribe siempre (se reserva en `prepare`); sin efecto activo solo cuesta esa copia.
+
+- API del `Engine` (por la cola de comandos): `beatFxStart(fx, quantGrid)`, `beatFxStop()`, `setBeatFxWet(w)`, `setBeatFxCtl(x, touching)`, `beatFxActive()`, `beatFxPending()`. `beatFxId/beatFxName/beatFxForPad` dan los textos y la tabla pad → efecto.
+- Arranque cuantizado: con el transporte en marcha y `quantGrid > 0` (ticks, 960 PPQ) el efecto empieza en la muestra exacta del siguiente múltiplo de la rejilla (un límite más de los cortes del bloque, como un evento de la secuencia). Parado, en cuenta previa o con 0, al instante. Un `beatFxStart` nuevo sustituye a uno pendiente; `beatFxStop` lo cancela.
+- Entrar, salir o cambiar = crossfade de 5 ms (el ECHOOUT sale en 50 ms). Lecturas a velocidad variable con Hermite, siempre dentro de lo escrito; si la lectura queda a más de ~8 s se resincroniza con 10 ms de crossfade. Las rejillas siguen `FxContext::tick` (posición del transporte, o el reloj interno con el transporte parado) y el tempo en vivo.
+- Pruebas: `mk2_beatfx_tests` (efectos, cuantización con precisión de muestra, troceo, 0 reservas, metrónomo fuera, coste).
+
 ## LCD: compresión y límite de tamaño
 
 El MK2 **descarta los SysEx grandes del LCD**: en hardware, trozos de hasta 4231 B se muestran y

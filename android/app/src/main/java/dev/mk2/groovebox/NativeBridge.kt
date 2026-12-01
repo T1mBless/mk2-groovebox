@@ -235,6 +235,17 @@ object NativeBridge {
     /** 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu, fxUsed. */
     external fun mixerMeters(bank: Int): FloatArray
 
+    // BEAT FX (M7): implementado en jni_bridge.cpp (M7-B).
+    /** Pulsar o soltar el pad [pad] (0..15) en modo BEAT FX, igual que un pad del MK2. */
+    external fun beatFxPad(pad: Int, down: Boolean)
+    /** 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR. */
+    external fun beatFxSetQuant(index: Int)
+    external fun beatFxSetLatch(on: Boolean)
+    /** [wet] 0..1. */
+    external fun beatFxSetWet(wet: Float)
+    /** [x] 0..1 posición del strip; [touching] true mientras se toca. */
+    external fun beatFxSetCtl(x: Float, touching: Boolean)
+
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String
 }

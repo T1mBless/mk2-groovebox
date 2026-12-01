@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "mk2/engine/audio_ring.hpp"
+#include "mk2/engine/beatfx.hpp"
 #include "mk2/engine/fx.hpp"
 #include "mk2/engine/sampler.hpp"
 #include "mk2/engine/sequence.hpp"
@@ -256,6 +257,20 @@ public:
     float programVolDb(int bank) const;
     // Libera, en el hilo que llama, los efectos que el hilo de audio ya solto (cola de basura de setFx/swap).
     void collectGarbage();
+
+    // --- BEAT FX (M7; contrato docs/m7-beatfx.md; por la cola de comandos, seguros desde cualquier hilo de control) ---
+    // Efectos ritmicos sobre la suma de programas y AUX (antes de la cadena MASTER). beatFxStart: con el transporte en marcha
+    // y quantGrid > 0 (ticks de la rejilla, 960 PPQ) espera al siguiente multiplo de quantGrid del cabezal y empieza en esa
+    // muestra exacta (un limite mas de los cortes del bloque); con el transporte parado, en cuenta previa o con quantGrid <= 0
+    // empieza al instante. Off equivale a beatFxStop(). beatFxStop: inmediato (crossfade de 5 ms) y cancela un arranque
+    // pendiente. wet 0..1 (por defecto 1). ctl 0..1 = posicion del strip (touching: el dedo esta puesto; SCRATCH lo usa).
+    void beatFxStart(BeatFxId fx, int quantGrid);
+    void beatFxStop();
+    void setBeatFxWet(float wet);
+    void setBeatFxCtl(float x, bool touching);
+    // Publicados por el hilo de audio al final de cada process(): lo que suena y si hay un arranque esperando su rejilla.
+    BeatFxId beatFxActive() const { return static_cast<BeatFxId>(sBfxActive_.load(std::memory_order_relaxed)); }
+    bool beatFxPending() const { return sBfxPending_.load(std::memory_order_relaxed); }
     // Medidores (lineales, legibles desde cualquier hilo, caida de ~20 dB/s, actualizados una vez por callback).
     // slotMeter: pico post-fader del pad. auxMeter: salida del AUX tras el retorno. programMeter: salida del programa
     // tras su vol (con el programa en suma directa es el maximo de los slotMeter de sus 16 pads, igual en L y R).
@@ -358,7 +373,8 @@ private:
         PadDown, PadUp, PadPressure, Play, PlayFromStart, Stop, StopRewind, Arm, Tempo, Length,
         Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
         SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
-        EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol
+        EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol,
+        BfxStart, BfxStop, BfxWet, BfxCtl
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -621,6 +637,12 @@ private:
     int auxIdle_[kAux] = {};                // muestras seguidas sin envio y con salida < -90 dB
     int pgmIdle_[kBanks] = {};
     double fxFreeTick_ = 0.0;               // reloj del LFO con el transporte parado
+    BeatFx beatFx_;                         // BEAT FX (hilo de audio)
+    bool bfxPend_ = false;                  // arranque esperando su limite de rejilla
+    BeatFxId bfxPendId_ = BeatFxId::Off;
+    double bfxRemain_ = 0.0;                // ticks hasta ese limite (baja con el transporte en marcha)
+    std::atomic<uint8_t> sBfxActive_{0};
+    std::atomic<bool> sBfxPending_{false};
     static constexpr int kMeters = kAux * 2 + kBanks * 2 + 2;  // AUX L/R, PGM L/R, MASTER L/R
     float mtrPk_[kMeters] = {};             // picos del callback actual
     float mtrVal_[kMeters] = {};

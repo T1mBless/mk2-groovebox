@@ -133,6 +133,26 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
 - Técnica: un búfer circular de los últimos compases de la salida master, que se manipula en el hilo de audio sin reservas de memoria.
 - El nombre de la función será genérico (BEAT FX), no "Flex Beat".
 
+### Pulido pedido por el usuario (2026-12-01, después de M7)
+La app ya es funcional. Estos son ajustes de flujo que el usuario irá detallando:
+- **SONG con los pads**: armar la canción añadiendo secuencias al golpear pads (como en NEXT SEQ, pero escribiendo en la lista de la canción).
+- **Exportar por stems**: un WAV por pad, por programa o por AUX, además de la mezcla.
+- **COMP con ataque**: el ataque es fijo (5 ms). Hay que darle un parámetro propio o un segundo nivel de parámetros.
+- **PIANO ROLL** (para las notas tocadas con 16 LEVELS en TUNE):
+  - **Tablet**: vista ROLL de un pad en SEQ EDIT.
+    - Filas = notas (las de la escala elegida o las 12 cromáticas, con la tónica resaltada).
+    - Las notas se dibujan con su duración.
+    - Tocar añade o borra.
+    - Arrastre vertical = tono; horizontal = mover en el tiempo; desde el borde = duración.
+    - Carril de velocity y acordes.
+  - **Núcleo**: funciones para añadir una nota con tono y para cambiar el tono y la duración de una nota concreta. La nota se identifica por pad, tick y tono, para que los acordes funcionen.
+  - **MK2**: en STEP, el nombre de la nota de cada paso, y mantener un paso + jog cambia su tono.
+- **STEP como en la SP-404 o el Pocket Operator**:
+  - Mantener SAMPLE SELECT (o el botón que se decida) + pad elige el sonido a secuenciar, y el pad suena para oírlo.
+  - Al soltar, los pads vuelven a ser los 16 pasos, con el color de ese sonido y el cabezal visible.
+  - Extra: mantener un paso + jog ajusta la velocity o el tune de ese paso.
+- Otros que el usuario irá pasando.
+
 ### F7 – Modo vídeo-performance (idea del usuario, opcional)
 - Cada sample importado de un vídeo guarda la referencia a su origen (archivo, pista, IN/OUT).
 - Al disparar ese pad (a mano o desde la secuencia), una ventana de vídeo reproduce el fragmento correspondiente, sincronizado con el audio (MediaCodec/SurfaceView, varios decodificadores precargados para que la respuesta sea inmediata).

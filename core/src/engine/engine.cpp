@@ -184,6 +184,12 @@ void Engine::prepareFx() {
         sPgmDirect_[static_cast<size_t>(k)].store(true, std::memory_order_relaxed);
     }
     fxFreeTick_ = 0.0;
+    beatFx_.prepare(rate_);
+    bfxPend_ = false;
+    bfxPendId_ = BeatFxId::Off;
+    bfxRemain_ = 0.0;
+    sBfxActive_.store(0, std::memory_order_relaxed);
+    sBfxPending_.store(false, std::memory_order_relaxed);
     for (int i = 0; i < kMeters; ++i) {
         mtrPk_[i] = mtrVal_[i] = 0.0f;
         sMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
@@ -307,6 +313,35 @@ float Engine::programVolDb(int bank) const {
     if (bank < 0 || bank >= kBanks) return 0.0f;
     std::lock_guard<std::mutex> lk(ctlMutex_);
     return pgmVolDbCtl_[bank];
+}
+
+void Engine::beatFxStart(BeatFxId fx, int quantGrid) {
+    Cmd c;
+    c.type = CmdType::BfxStart;
+    c.i = static_cast<int>(fx);
+    c.i2 = quantGrid;
+    push(c);
+}
+
+void Engine::beatFxStop() {
+    Cmd c;
+    c.type = CmdType::BfxStop;
+    push(c);
+}
+
+void Engine::setBeatFxWet(float wet) {
+    Cmd c;
+    c.type = CmdType::BfxWet;
+    c.d = static_cast<double>(!(wet > 0.0f) ? 0.0f : (wet > 1.0f ? 1.0f : wet));
+    push(c);
+}
+
+void Engine::setBeatFxCtl(float x, bool touching) {
+    Cmd c;
+    c.type = CmdType::BfxCtl;
+    c.d = static_cast<double>(!(x > 0.0f) ? 0.0f : (x > 1.0f ? 1.0f : x));
+    c.b = touching;
+    push(c);
 }
 
 float Engine::auxMeter(int aux, int ch) const {
@@ -854,6 +889,9 @@ void Engine::renderChunk(float* out, int m, double lfoTick) {
         if (io.pgm[b]) mixBus(chains_[kChainPgm0 + b], io.pgm[b], ((io.pgmMask >> b) & 1) != 0, pgmCur_[b], pgmTgt_[b], pgmIdle_[b], kAux * 2 + b * 2);
     for (int a = 0; a < kAux; ++a)
         mixBus(chains_[kChainAux0 + a], io.aux[a], ((io.auxMask >> a) & 1) != 0, auxCur_[a], auxTgt_[a], auxIdle_[a], a * 2);
+
+    // BEAT FX: sobre la suma de programas y AUX, antes de la cadena MASTER (el metronomo y la preescucha quedan fuera).
+    beatFx_.process(out, m, ctx);
 
     FxChain& mc = chains_[kChainMaster];
     if (mc.active()) mc.process(out, out, m, ctx);
@@ -1747,6 +1785,33 @@ void Engine::exec(const BlockCmd& bc) {
                 pgmIdle_[c.i] = 0;
             }
             break;
+        case CmdType::BfxStart: {
+            const BeatFxId fx = c.i >= 0 && c.i < kBeatFxCount ? static_cast<BeatFxId>(c.i) : BeatFxId::Off;
+            bfxPend_ = false;
+            if (fx == BeatFxId::Off) {
+                beatFx_.stop();
+                break;
+            }
+            const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
+            if (!running || c.i2 <= 0) {
+                beatFx_.start(fx);  // transporte parado o sin cuantizar: al instante
+                break;
+            }
+            // Siguiente multiplo de la rejilla desde el cabezal; si ya estamos en el limite (dentro de la tolerancia), ahora.
+            const double g = static_cast<double>(c.i2);
+            const double m = std::fmod(tickPos_, g);
+            bfxPendId_ = fx;
+            const double epsT = kEpsDue * tps_;  // el cabezal puede caer en el limite con un error de redondeo de +-1e-10 ticks
+            bfxRemain_ = m <= epsT ? 0.0 : g - m;
+            bfxPend_ = true;  // fireDue lo lanza en su muestra (en esta misma si ya vencio)
+            break;
+        }
+        case CmdType::BfxStop:
+            bfxPend_ = false;
+            beatFx_.stop();
+            break;
+        case CmdType::BfxWet: beatFx_.setWet(static_cast<float>(c.d)); break;
+        case CmdType::BfxCtl: beatFx_.setCtl(static_cast<float>(c.d), c.b); break;
         case CmdType::Quantize:
             quantOn_ = c.b;
             quantGrid_ = c.g;
@@ -1836,6 +1901,14 @@ bool Engine::fireDue() {
     refreshRepeat();
     const double eps = kEpsDue * tps_;
     const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
+
+    // BEAT FX con arranque cuantizado: empieza en la muestra en que vence su limite de rejilla (nextSourceOffset corta el
+    // bloque justo ahi) o al instante si el transporte ya no esta en marcha.
+    if (bfxPend_ && (!running || bfxRemain_ <= eps)) {
+        bfxPend_ = false;
+        beatFx_.start(bfxPendId_);
+        any = true;
+    }
 
     if (running) {
         const double L = static_cast<double>(loopTicks());
@@ -1940,6 +2013,7 @@ int Engine::nextSourceOffset() const {
         if (clickActive() && clickNext_ < L) cand(clickNext_ - tickPos_);
         if (repArmed_ && repNext_ < L) cand(repNext_ - tickPos_);
         if (barNext_ < L) cand(barNext_ - tickPos_);
+        if (bfxPend_) cand(bfxRemain_);
     } else if (state_ == Transport::CountIn) {
         const double bar = static_cast<double>(kTicksPerBar);
         if (ciClickNext_ < bar) cand(ciClickNext_ - ciPos_);
@@ -1954,6 +2028,7 @@ void Engine::advance(int n) {
     if (state_ == Transport::Playing || state_ == Transport::Recording) {
         tickPos_ += dt;
         for (int i = 0; i < nPending_; ++i) pending_[i].remain -= dt;
+        if (bfxPend_) bfxRemain_ -= dt;
     } else {
         if (state_ == Transport::CountIn) ciPos_ += dt;
         if (repArmed_) freeRemain_ -= dt;
@@ -2090,6 +2165,8 @@ void Engine::publishStatus() {
     sSwing_.store(swing_, rx);
     sSeqRev_.store(seqRev_, rx);
     sPreviewActive_.store(prevA_.s != nullptr, rx);
+    sBfxActive_.store(static_cast<uint8_t>(beatFx_.active()), rx);
+    sBfxPending_.store(bfxPend_, rx);
     sCur_.store(cur_, rx);
     sNext_.store(next_, rx);
     for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {

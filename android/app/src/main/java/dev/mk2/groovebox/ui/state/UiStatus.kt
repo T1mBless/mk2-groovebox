@@ -72,6 +72,8 @@ data class UiStatus(
     val seq: SeqInfo? = null,
     /** Bloque `mixer` (MIXER y FX); con valores por defecto seguros si el núcleo no lo informa. */
     val mixer: MixerInfo = MixerInfo(),
+    /** Bloque `beatfx` (BEAT FX, M7); con valores por defecto seguros si el núcleo no lo informa. */
+    val beatFx: BeatFxInfo = BeatFxInfo(),
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -544,6 +546,70 @@ private fun parseMixer(o: JSONObject?): MixerInfo {
     )
 }
 
+/** Un pad de BEAT FX: [id] ("rep8"), [name] corto del LCD ("RPT 1/8") y [fam] 0..7 (OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI). */
+@androidx.compose.runtime.Immutable
+data class BeatFxPad(val id: String, val name: String, val fam: Int)
+
+/** Los 16 pads de BEAT FX según el contrato M7 §2 (el pad 1 es el índice 0). */
+object BeatFxDefaults {
+    val pads: List<BeatFxPad> = listOf(
+        BeatFxPad("off", "OFF", 0), BeatFxPad("rep4", "RPT 1/4", 1), BeatFxPad("rep8", "RPT 1/8", 1),
+        BeatFxPad("rep16", "RPT 1/16", 1), BeatFxPad("rep32", "RPT 1/32", 1), BeatFxPad("rep16t", "RPT 16T", 1),
+        BeatFxPad("rev", "REVERSE", 2), BeatFxPad("tstop", "TAPESTP", 2), BeatFxPad("half", "HALF", 2),
+        BeatFxPad("scr", "SCRATCH", 2), BeatFxPad("gate8", "GATE 8", 3), BeatFxPad("gate16", "GATE16", 3),
+        BeatFxPad("chop", "CHOP", 4), BeatFxPad("djflt", "DJ FILT", 5), BeatFxPad("echo", "ECHOOUT", 6),
+        BeatFxPad("crush", "LO-FI", 7),
+    )
+    val QUANT_LABELS = listOf("OFF", "1/16", "1/8", "1/4", "BAR")
+}
+
+/**
+ * Bloque `beatfx` de statusJson. [active] y [pending] son índices de pad 0..15 (-1 = ninguno); [held] los pads
+ * mantenidos; [quant] 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR; [wet] 0..1; [ctlLabel] lo que controla la tira.
+ */
+@androidx.compose.runtime.Immutable
+data class BeatFxInfo(
+    val active: Int = -1,
+    val pending: Int = -1,
+    val held: Set<Int> = emptySet(),
+    val quant: Int = 1,
+    val latch: Boolean = false,
+    val wet: Float = 1f,
+    val pads: List<BeatFxPad> = BeatFxDefaults.pads,
+    val ctlLabel: String = "WET",
+) {
+    fun pad(i: Int): BeatFxPad = pads.getOrElse(i) { BeatFxDefaults.pads[i.coerceIn(0, 15)] }
+
+    /** Nombre del efecto activo o "-". */
+    val activeName: String get() = if (active in 0..15) pad(active).name else "-"
+}
+
+private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
+    o ?: return BeatFxInfo()
+    val arr = o.optJSONArray("pads")
+    val pads = List(16) { i ->
+        val d = BeatFxDefaults.pads[i]
+        val p = arr?.optJSONObject(i)
+        if (p == null) d else BeatFxPad(
+            id = p.optString("id", d.id).ifEmpty { d.id },
+            name = p.optString("name", d.name).ifEmpty { d.name },
+            fam = p.optInt("fam", d.fam).coerceIn(0, 7),
+        )
+    }
+    val hA = o.optJSONArray("held")
+    val wet = o.optDouble("wet", 1.0).let { if (it.isNaN()) 1.0 else if (it > 1.5) it / 100.0 else it }
+    return BeatFxInfo(
+        active = o.optInt("active", -1).let { if (it in 0..15) it else -1 },
+        pending = o.optInt("pending", -1).let { if (it in 0..15) it else -1 },
+        held = if (hA == null) emptySet() else (0 until hA.length()).map { hA.optInt(it, -1) }.filter { it in 0..15 }.toSet(),
+        quant = o.optInt("quant", 1).coerceIn(0, 4),
+        latch = o.optBoolean("latch"),
+        wet = wet.toFloat().coerceIn(0f, 1f),
+        pads = pads,
+        ctlLabel = o.optString("ctlLabel", "WET").ifEmpty { "WET" },
+    )
+}
+
 /** Slots de una cadena (contrato M6.1 §2): pad y programa 2, AUX 3, MASTER 4. */
 fun chainSlotCount(chain: Int): Int = when { chain < 136 -> 2; chain < 140 -> 3; else -> 4 }
 
@@ -757,6 +823,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             recIn = parseRecIn(o.optJSONObject("recIn")),
             seq = parseSeq(o.optJSONObject("seq")),
             mixer = parseMixer(o.optJSONObject("mixer")),
+            beatFx = parseBeatFx(o.optJSONObject("beatfx")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,
