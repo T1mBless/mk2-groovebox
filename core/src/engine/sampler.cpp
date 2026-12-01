@@ -98,6 +98,12 @@ void Sampler::prepare(int sampleRate, int /*maxBlockFrames*/) {
     ctlCoefBend_ = 1.0f - std::exp(-static_cast<float>(kCtlPeriod) / (0.005f * static_cast<float>(sampleRate_)));
     machWetStep_ = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.004 * sampleRate_)));
     for (auto& b : slotBend_) b = 0.0f;
+    for (int i = 0; i < kSlots; ++i) {
+        sendMute_[i] = false;
+        slotPk_[i] = 0.0f;
+        slotMeterVal_[i] = 0.0f;
+        slotMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
+    }
     for (auto& v : voices_) v.active = false;
     activeVoices_.store(0, std::memory_order_relaxed);
 }
@@ -137,6 +143,8 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     if (p.machine < kMachineGlobal || p.machine >= kMachineCount) p.machine = kMachineGlobal;
     p.gainDb = clampf(p.gainDb, -96.0f, 24.0f);
     p.pan = clampf(p.pan, -1.0f, 1.0f);
+    p.sendA = clampf(p.sendA, 0.0f, 1.0f);
+    p.sendB = clampf(p.sendB, 0.0f, 1.0f);
     p.tuneSemis = clampf(p.tuneSemis, -24.0f, 24.0f);
     p.attackMs = clampf(p.attackMs, 0.0f, 60000.0f);
     p.decayMs = clampf(p.decayMs, 0.0f, 60000.0f);
@@ -404,6 +412,22 @@ void Sampler::applyCommand(Command& c) {
 void Sampler::updateVoiceCtl(Voice& v) {
     const PadParams& p = slots_[v.slot].params;
 
+    // Envios a los buses FX (suavizados ~5 ms; un slot silenciado no envia).
+    {
+        const bool mu = sendMute_[v.slot];
+        const float tA = mu ? 0.0f : p.sendA, tB = mu ? 0.0f : p.sendB;
+        if (!v.sInit) {
+            v.sInit = true;
+            v.sa = tA;
+            v.sb = tB;
+        } else {
+            v.sa += (tA - v.sa) * ctlCoefBend_;
+            v.sb += (tB - v.sb) * ctlCoefBend_;
+            if (std::fabs(tA - v.sa) < 1e-4f) v.sa = tA;
+            if (std::fabs(tB - v.sb) < 1e-4f) v.sb = tB;
+        }
+    }
+
     const float tb = slotBend_[v.slot];
     if (v.bend != tb) {
         v.bend += (tb - v.bend) * ctlCoefBend_;
@@ -609,7 +633,7 @@ void Sampler::renderMachine(Voice& v, const float* d, int64_t n, int ch, bool st
     }
 }
 
-void Sampler::renderVoice(Voice& v, float* out, int frames) {
+void Sampler::renderVoice(Voice& v, float* dry, float* sendA, float* sendB, int frames) {
     const Sample* s = v.sample;
     const float* d = s->data.data();
     const int64_t n = static_cast<int64_t>(s->frames());
@@ -691,8 +715,22 @@ void Sampler::renderVoice(Voice& v, float* out, int frames) {
             l = svfTick(v.fl, v.fc, v.fType, l);
             r = stereo ? svfTick(v.fr, v.fc, v.fType, r) : l;
         }
-        out[2 * i] += l * g * v.gl;
-        out[2 * i + 1] += r * g * v.gr;
+        const float ol = l * g * v.gl;  // post-fader, post-pan
+        const float orr = r * g * v.gr;
+        dry[2 * i] += ol;
+        dry[2 * i + 1] += orr;
+        const float ap = std::max(std::fabs(ol), std::fabs(orr));
+        if (ap > slotPk_[v.slot]) slotPk_[v.slot] = ap;
+        if (sendA && v.sa > 0.0f) {
+            sendA[2 * i] += ol * v.sa;
+            sendA[2 * i + 1] += orr * v.sa;
+            sendMask_ |= 1;
+        }
+        if (sendB && v.sb > 0.0f) {
+            sendB[2 * i] += ol * v.sb;
+            sendB[2 * i + 1] += orr * v.sb;
+            sendMask_ |= 2;
+        }
         v.pos += v.step;
         if (!v.active) return;
     }
@@ -738,18 +776,32 @@ void Sampler::beginBlock() {
 void Sampler::render(float* out, int frames) {
     beginBlock();
     renderPart(out, frames);
+    publishMeters(frames);
 }
 
 void Sampler::renderPart(float* out, int frames) {
     if (!out || frames <= 0) return;
-    std::fill(out, out + static_cast<size_t>(frames) * 2, 0.0f);
+    renderBuses(out, nullptr, nullptr, frames);
+    finishMix(out, frames);
+}
 
-    // 1) Voces.
+int Sampler::renderBuses(float* dry, float* sendA, float* sendB, int frames) {
+    if (!dry || frames <= 0) return 0;
+    const size_t n = static_cast<size_t>(frames) * 2;
+    std::fill(dry, dry + n, 0.0f);
+    if (sendA) std::fill(sendA, sendA + n, 0.0f);
+    if (sendB) std::fill(sendB, sendB + n, 0.0f);
+    sendMask_ = 0;
     for (auto& v : voices_)
-        if (v.active) renderVoice(v, out, frames);
+        if (v.active) renderVoice(v, dry, sendA, sendB, frames);
     sweepRetired();
+    activeVoices_.store(liveVoices(), std::memory_order_relaxed);
+    return sendMask_;
+}
 
-    // 2) Master: pendiente fija por muestra + soft-clip.
+// Master: pendiente fija por muestra + soft-clip, in situ, y estadisticas de la salida final.
+void Sampler::finishMix(float* out, int frames, float* peakOutL, float* peakOutR) {
+    if (!out || frames <= 0) return;
     const float target = masterTarget_.load(std::memory_order_relaxed);
     float g = masterCur_;
     float pkL = 0.0f, pkR = 0.0f, pre = 0.0f;
@@ -775,7 +827,27 @@ void Sampler::renderPart(float* out, int frames) {
     blkPkR_ = std::max(blkPkR_, pkR);
     peakL_.store(blkPkL_, std::memory_order_relaxed);
     peakR_.store(blkPkR_, std::memory_order_relaxed);
-    activeVoices_.store(liveVoices(), std::memory_order_relaxed);
+    if (peakOutL) *peakOutL = pkL;
+    if (peakOutR) *peakOutR = pkR;
+}
+
+void Sampler::setSlotSendMuteNow(int slot, bool muted) {
+    if (slot < 0 || slot >= kSlots) return;
+    sendMute_[slot] = muted;
+}
+
+void Sampler::publishMeters(int frames) {
+    const float decay = std::pow(10.0f, -static_cast<float>(frames) / static_cast<float>(sampleRate_));  // 20 dB/s
+    for (int i = 0; i < kSlots; ++i) {
+        float m = slotMeterVal_[i] * decay;
+        if (slotPk_[i] > m) m = slotPk_[i];
+        slotPk_[i] = 0.0f;
+        if (m < 1e-6f) m = 0.0f;
+        if (m != slotMeterVal_[i]) {
+            slotMeterVal_[i] = m;
+            slotMeter_[static_cast<size_t>(i)].store(m, std::memory_order_relaxed);
+        }
+    }
 }
 
 }  // namespace mk2

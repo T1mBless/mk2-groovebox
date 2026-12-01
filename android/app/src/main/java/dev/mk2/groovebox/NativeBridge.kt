@@ -210,6 +210,25 @@ object NativeBridge {
     /** [what] = "seq" (la secuencia activa x [loops], 1..16) o "song"; render offline en el nucleo, 2 s de cola. */
     external fun exportWav(what: String, loops: Int)
 
+    // M6 Mixer y FX (docs/m6-mixer-fx.md §4). implementado en jni_bridge.cpp (M6-B)
+    /** Vol del pad en dB (-60..+6). */
+    external fun mixSetVol(slot: Int, db: Float)
+    /** Pan -1..1. */
+    external fun mixSetPan(slot: Int, pan: Float)
+    /** [bus] 0 = A, 1 = B; [amount] 0..1. */
+    external fun mixSetSend(slot: Int, bus: Int, amount: Float)
+    external fun mixSetSolo(slot: Int, on: Boolean)
+    /** [unit] 0 A, 1 B, 2 MST; [type] "off"|"delay"|"reverb"|"filter"|"vinyl"|"comp". */
+    external fun fxSetType(unit: Int, type: String)
+    /** [index] 0..3 = p, 4 = mix; [value] 0..1. */
+    external fun fxSetParam(unit: Int, index: Int, value: Float)
+    /** [unit] 0/1 = retorno del bus; 2 = vol master (dB). */
+    external fun fxSetReturn(unit: Int, db: Float)
+    /** Unidad de FX que muestra la página FX (0 A, 1 B, 2 MST). */
+    external fun fxSelectUnit(unit: Int)
+    /** 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R. */
+    external fun mixerMeters(bank: Int): FloatArray
+
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String
 }

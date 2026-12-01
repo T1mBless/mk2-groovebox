@@ -11,7 +11,7 @@ import dev.mk2.groovebox.ui.theme.Mk2Colors
 /** Modos de la app (la tecla DIAG vive aparte, en la cabecera). */
 enum class Mode(val label: String, val id: String) {
     PADS("PADS", "main"), SAMPLE("SAMPLE", "sample"), SEQ("SEQ", "seq"), BROWSE("BROWSE", "browse"),
-    MIXER("MIXER", "mixer"), REC_IN("REC IN", "recin"), PGM("PGM", "program"),
+    MIXER("MIXER", "mixer"), FX("FX", "fx"), REC_IN("REC IN", "recin"), PGM("PGM", "program"),
 }
 
 /** Fila de modos con el LED ámbar del modo activo ([selected] = null: ninguno, p. ej. en DIAG). */

@@ -36,7 +36,8 @@ Engine::Engine()
       importBuf_(new Sequence()),
       importBank_(new Sequence[kSequenceCount]),
       seqs_(new Sequence[kSequenceCount]),
-      blockCmds_(new BlockCmd[kCmdCap]) {
+      blockCmds_(new BlockCmd[kCmdCap]),
+      mixBuf_(new float[static_cast<size_t>(4 * 2 * kMixChunk)]) {
     undo_.buf.reset(new Sequence[kUndoLevels]);
     redo_.buf.reset(new Sequence[kUndoLevels]);
     tap_.reserve(1 << 17);
@@ -49,7 +50,9 @@ Engine::Engine()
     for (auto& a : sViewOn_) a.store(0, std::memory_order_relaxed);
     for (auto& a : sViewAcc_) a.store(0, std::memory_order_relaxed);
     for (auto& a : sViewCnt_) a.store(0, std::memory_order_relaxed);
+    for (auto& a : sFxMeter_) a.store(0.0f, std::memory_order_relaxed);
     recomputeTps();
+    prepareFx();
 }
 
 Engine::~Engine() = default;
@@ -66,6 +69,7 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
     tap_.reset();
     barNext_ = 0.0;
     sampler_.prepare(rate_, maxBlockFrames);
+    prepareFx();
     Cmd c;
     while (cmdQ_.try_pop(c)) {
     }
@@ -145,6 +149,66 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
 // ---------------------------------------------------------------------------
 // Control (cualquier hilo)
 // ---------------------------------------------------------------------------
+// Mezclador y FX por defecto (A = REVERB, B = DELAY, MASTER = OFF, retornos 0 dB). Con el audio parado.
+void Engine::prepareFx() {
+    fxCtl_[0] = fxDefaults(FxType::Reverb);
+    fxCtl_[1] = fxDefaults(FxType::Delay);
+    fxCtl_[2] = FxParams();
+    retDbCtl_[0] = retDbCtl_[1] = 0.0f;
+    for (int u = 0; u < kFxUnits; ++u) {
+        fx_[u].prepare(rate_, 0);
+        fx_[u].setInsert(u == kFxUnits - 1);
+        fx_[u].setParams(fxCtl_[u], true);
+    }
+    retCur_[0] = retCur_[1] = retTgt_[0] = retTgt_[1] = 1.0f;
+    retStep_ = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.005 * rate_)));
+    busIdle_[0] = busIdle_[1] = 2 * rate_;  // sin envios no procesan hasta que llegue senal
+    fxFreeTick_ = 0.0;
+    for (int i = 0; i < kFxUnits * 2; ++i) {
+        fxPk_[i] = fxMeterVal_[i] = 0.0f;
+        sFxMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
+    }
+}
+
+void Engine::setFx(int unit, const FxParams& params) {
+    if (unit < 0 || unit >= kFxUnits) return;
+    FxParams p = params;
+    if (static_cast<uint8_t>(p.type) > static_cast<uint8_t>(FxType::Comp)) p.type = FxType::Off;
+    for (float& v : p.p) v = !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+    p.mix = !(p.mix > 0.0f) ? 0.0f : (p.mix > 1.0f ? 1.0f : p.mix);
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    fxCtl_[unit] = p;
+    Cmd c;
+    c.type = CmdType::FxSet;
+    c.i = unit;
+    c.fx = p;
+    if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+}
+
+FxParams Engine::fx(int unit) const {
+    if (unit < 0 || unit >= kFxUnits) return FxParams();
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    return fxCtl_[unit];
+}
+
+void Engine::setBusReturnDb(int bus, float db) {
+    if (bus < 0 || bus > 1) return;
+    db = !(db > -60.0f) ? -60.0f : (db > 6.0f ? 6.0f : db);
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    retDbCtl_[bus] = db;
+    Cmd c;
+    c.type = CmdType::BusRet;
+    c.i = bus;
+    c.d = static_cast<double>(db);
+    if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+}
+
+float Engine::busReturnDb(int bus) const {
+    if (bus < 0 || bus > 1) return 0.0f;
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    return retDbCtl_[bus];
+}
+
 void Engine::push(const Cmd& c) {
     std::lock_guard<std::mutex> lk(ctlMutex_);
     if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
@@ -605,8 +669,75 @@ void Engine::mixClick(float* out, int n) {
     for (int i = 0; i < m; ++i, ++clickN_) {
         const double env = 1.0 - static_cast<double>(clickN_) / static_cast<double>(clickLen_);
         const float s = static_cast<float>(kClickAmp * env * std::sin(w * static_cast<double>(clickN_)));
-        out[2 * i] = std::max(-1.0f, std::min(1.0f, out[2 * i] + s));
-        out[2 * i + 1] = std::max(-1.0f, std::min(1.0f, out[2 * i + 1] + s));
+        out[2 * i] += s;  // sin recorte: el soft-clip final (Sampler::finishMix) acota la mezcla
+        out[2 * i + 1] += s;
+    }
+}
+
+// Un trozo de hasta kMixChunk frames: voces -> buses -> FX A/B -> suma -> FX MASTER -> click -> master + soft-clip.
+void Engine::renderChunk(float* out, int m, double lfoTick) {
+    FxContext ctx;
+    ctx.bpm = tempo_;
+    ctx.tick = lfoTick;
+    ctx.ticksPerSample = tps_;
+    float* bus[2] = {mixBuf_.get(), mixBuf_.get() + 2 * kMixChunk};
+    float* ret[2] = {mixBuf_.get() + 4 * kMixChunk, mixBuf_.get() + 6 * kMixChunk};
+    const int mask = sampler_.renderBuses(out, fx_[0].active() ? bus[0] : nullptr, fx_[1].active() ? bus[1] : nullptr, m);
+    const int idleLimit = 2 * rate_;
+    constexpr float kSilence = 3.1623e-5f;  // -90 dB
+    for (int b = 0; b < 2; ++b) {
+        FxUnit& u = fx_[b];
+        const float tgt = retTgt_[b];
+        float g = retCur_[b];
+        bool run = false;
+        if (u.active()) {
+            if ((mask >> b) & 1) busIdle_[b] = 0;
+            run = busIdle_[b] < idleLimit;
+        }
+        if (!run) {  // FX apagado o cola extinta: no procesa (el retorno sigue su rampa)
+            const float mv = static_cast<float>(m) * retStep_;
+            g = g < tgt ? std::min(tgt, g + mv) : std::max(tgt, g - mv);
+            retCur_[b] = g;
+            continue;
+        }
+        u.process(bus[b], ret[b], m, ctx);
+        float pkL = 0.0f, pkR = 0.0f, raw = 0.0f;
+        for (int i = 0; i < m; ++i) {
+            if (g < tgt) g = std::min(tgt, g + retStep_);
+            else if (g > tgt) g = std::max(tgt, g - retStep_);
+            const float l = ret[b][2 * i], r = ret[b][2 * i + 1];
+            raw = std::max(raw, std::max(std::fabs(l), std::fabs(r)));
+            out[2 * i] += l * g;
+            out[2 * i + 1] += r * g;
+            pkL = std::max(pkL, std::fabs(l * g));
+            pkR = std::max(pkR, std::fabs(r * g));
+        }
+        retCur_[b] = g;
+        fxPk_[b * 2] = std::max(fxPk_[b * 2], pkL);
+        fxPk_[b * 2 + 1] = std::max(fxPk_[b * 2 + 1], pkR);
+        if (!((mask >> b) & 1)) {
+            if (raw < kSilence) busIdle_[b] = std::min(idleLimit, busIdle_[b] + m);
+            else busIdle_[b] = 0;
+        }
+    }
+    if (fx_[kFxUnits - 1].active()) fx_[kFxUnits - 1].process(out, out, m, ctx);
+    mixClick(out, m);
+    float pkL = 0.0f, pkR = 0.0f;
+    sampler_.finishMix(out, m, &pkL, &pkR);
+    fxPk_[4] = std::max(fxPk_[4], pkL);
+    fxPk_[5] = std::max(fxPk_[5], pkR);
+}
+
+void Engine::renderSegment(float* out, int n) {
+    const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
+    const double t0 = running ? tickPos_ : fxFreeTick_;
+    for (int off = 0; off < n; off += kMixChunk) {
+        const int m = std::min(kMixChunk, n - off);
+        renderChunk(out + 2 * static_cast<size_t>(off), m, t0 + static_cast<double>(off) * tps_);
+    }
+    if (!running) {
+        fxFreeTick_ += static_cast<double>(n) * tps_;
+        if (fxFreeTick_ >= 61440.0) fxFreeTick_ = std::fmod(fxFreeTick_, 61440.0);  // multiplo de todos los periodos del LFO
     }
 }
 
@@ -1434,6 +1565,18 @@ void Engine::exec(const BlockCmd& bc) {
         case CmdType::EvMove: evMoveNow(c.i, c.u, c.u2); break;
         case CmdType::StepToggle: stepToggleNow(c); break;
         case CmdType::StepAccent: stepAccentNow(c); break;
+        case CmdType::FxSet:
+            if (c.i >= 0 && c.i < kFxUnits) {
+                fx_[c.i].setParams(c.fx);
+                if (c.i < 2) busIdle_[c.i] = 0;
+            }
+            break;
+        case CmdType::BusRet:
+            if (c.i >= 0 && c.i < 2) {
+                const float db = static_cast<float>(c.d);
+                retTgt_[c.i] = db <= -59.9f ? 0.0f : std::pow(10.0f, db / 20.0f);
+            }
+            break;
         case CmdType::Quantize:
             quantOn_ = c.b;
             quantGrid_ = c.g;
@@ -1468,6 +1611,7 @@ void Engine::exec(const BlockCmd& bc) {
         case CmdType::Mute: {
             if (c.i < 0 || c.i >= kSlots) break;
             muted_[c.i] = c.b;
+            sampler_.setSlotSendMuteNow(c.i, c.b);
             const uint64_t bit = 1ull << (c.i & 63);
             auto& w = sMute_[static_cast<size_t>(c.i >> 6)];
             if (c.b) {
@@ -1712,14 +1856,27 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
         if (src < frames - curPos_) next = std::min(next, curPos_ + src);
         const int n = next - curPos_;
         float* seg = out + 2 * static_cast<size_t>(curPos_);
-        sampler_.renderPart(seg, n);
-        mixClick(seg, n);
+        renderSegment(seg, n);
         mixPreview(seg, n);
         advance(n);
         curPos_ = next;
         if (curPos_ >= frames) break;
     }
     samplesDone_ += frames;
+    sampler_.publishMeters(frames);
+    {
+        const float decay = std::pow(10.0f, -static_cast<float>(frames) / static_cast<float>(rate_));  // 20 dB/s
+        for (int i = 0; i < kFxUnits * 2; ++i) {
+            float v = fxMeterVal_[i] * decay;
+            if (fxPk_[i] > v) v = fxPk_[i];
+            fxPk_[i] = 0.0f;
+            if (v < 1e-6f) v = 0.0f;
+            if (v != fxMeterVal_[i]) {
+                fxMeterVal_[i] = v;
+                sFxMeter_[static_cast<size_t>(i)].store(v, std::memory_order_relaxed);
+            }
+        }
+    }
     if (tapOn_.load(std::memory_order_relaxed)) tap_.write(out, 2, static_cast<size_t>(frames));
     publishStatus();
 }

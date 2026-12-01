@@ -28,6 +28,7 @@ add_library(mk2 STATIC
   src/engine/sample_edit.cpp
   src/engine/sequence.cpp
   src/engine/engine.cpp
+  src/engine/fx.cpp
   src/engine/test_kit.cpp
   src/engine/kit_loader.cpp
   app/groovebox.cpp
@@ -49,6 +50,7 @@ add_library(mk2 STATIC
   include/mk2/engine/sample_edit.hpp
   include/mk2/engine/sequence.hpp
   include/mk2/engine/engine.hpp
+  include/mk2/engine/fx.hpp
   include/mk2/engine/test_kit.hpp
   include/mk2/engine/kit_loader.hpp
   include/mk2/app/groovebox.hpp
@@ -101,6 +103,15 @@ if(MK2_BUILD_TESTS)
     MK2_TEST_OUT_DIR="${CMAKE_BINARY_DIR}")
   mk2_set_warnings(mk2_engine_tests)
   add_test(NAME mk2_engine_tests COMMAND mk2_engine_tests)
+
+  add_executable(mk2_fx_tests tests/test_fx.cpp)
+  target_link_libraries(mk2_fx_tests PRIVATE mk2)
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mk2_fx_tests PRIVATE Threads::Threads)
+  endif()
+  mk2_set_warnings(mk2_fx_tests)
+  add_test(NAME mk2_fx_tests COMMAND mk2_fx_tests)
 
   add_executable(mk2_sequencer_tests tests/test_sequencer.cpp)
   target_link_libraries(mk2_sequencer_tests PRIVATE mk2)

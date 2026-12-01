@@ -886,7 +886,7 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
     // Paginas provisionales: sin campos
-    for (const char* id : {"browse", "mixer", "trackmute", "settings", "padmute"}) {
+    for (const char* id : {"browse", "trackmute", "settings", "padmute"}) {
         CHECK(r.gb.setModeById(id));
         pg = r.gb.page();
         CHECK(pg.fields.empty());
@@ -909,14 +909,14 @@ TEST(mode_plus_pad_switches_page_without_sound) {
     CHECK(!r.gb.page().modeMenu);
     CHECK_EQ(countNoteOn(r), 0);  // los pads no suenan con MODE mantenido
     CHECK_EQ(r.gb.triggerCount(4), 0u);
-    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, -1, -1, 12};
+    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, -1, 12};
     for (int p = 0; p < 16; ++p) {
         r.press(Button::MAIN);
         r.down(Button::MODE);
         r.padHit(p, 100);
         r.up(Button::MODE);
         if (expect[p] >= 0) CHECK(r.gb.page().mode == static_cast<Mode>(expect[p]));
-        else CHECK(r.gb.page().mode == Mode::Main);  // pads 14 y 15 sin uso
+        else CHECK(r.gb.page().mode == Mode::Main);  // el pad 15 sin uso (el 14 es FX)
     }
     r.render(2);
     CHECK_EQ(countNoteOn(r), 0);
@@ -1411,7 +1411,7 @@ TEST(lcd_frames_are_two_tone_and_small) {
                           {"PROGRAM", Mode::Program, false},
                           {"MODE", Mode::Main, true},
                           {"PADMUTE", Mode::PadMute, false},
-                          {"STUB", Mode::Mixer, false}};
+                          {"STUB", Mode::TrackMute, false}};
     for (int pal = 0; pal < 3; ++pal)
         for (const Case& c : cases) {
             r.gb.setMode(c.mode);
@@ -3660,7 +3660,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
         std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    CHECK(text.find("\"version\": 3") != std::string::npos);
+    CHECK(text.find("\"version\": 4") != std::string::npos);
     CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
     // Cambiarlo todo y recargar
     r.gb.setModeById("machine");
@@ -5420,7 +5420,7 @@ TEST(project_v3_roundtrips_16_sequences_song_and_names_and_v2_loads_into_sequenc
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v3" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 3") != std::string::npos);
+        CHECK(text.find("\"version\": 4") != std::string::npos);
         CHECK(text.find("\"sequences\"") != std::string::npos);
         // un cambio en las secuencias lo marca como modificado
         r.gb.seqSetName(2, "otra");
@@ -5682,6 +5682,573 @@ TEST(seq_step_next_song_lcd_frames_stay_within_the_png_budget) {
     }
     CHECK(!r.t.sysex.empty());
 }
+
+
+// ---------------------------------------------------------------------------
+// M6-B: MIXER, SOLO, FX, proyecto v4 y LCD
+namespace {
+// Canal `i` (0..15) del banco visible (el A por defecto) segun status().
+app::MixerChStatus chOf(Rig& r, int i) { return r.gb.status().mixer.ch[static_cast<size_t>(i)]; }
+
+struct Heard {
+    float peakL = 0.0f, peakR = 0.0f;
+    double energy = 0.0;
+};
+// Golpea el slot 0 con la configuracion de `setup` y mide lo que sale durante ~1,5 s.
+template <class F>
+Heard hitAndMeasure(F setup) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    setup(r);
+    r.render(2);
+    r.gb.hostPadDown(0, 100);
+    Heard h;
+    for (int b = 0; b < 280; ++b) {
+        r.gb.renderAudio(r.buf.data(), kBlock);
+        r.samples += kBlock;
+        for (int k = 0; k < kBlock; ++k) {
+            const float l = r.buf[static_cast<size_t>(2 * k)], rr = r.buf[static_cast<size_t>(2 * k + 1)];
+            h.peakL = std::max(h.peakL, std::fabs(l));
+            h.peakR = std::max(h.peakR, std::fabs(rr));
+            h.energy += static_cast<double>(l) * l + static_cast<double>(rr) * rr;
+        }
+    }
+    return h;
+}
+}  // namespace
+
+TEST(mode_plus_pad_14_opens_fx_and_mixer_page_has_its_fields) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.down(Button::MODE);
+    r.padHit(13, 100);  // pad 14
+    r.up(Button::MODE);
+    CHECK(r.gb.page().mode == Mode::Fx);
+    CHECK_EQ(r.gb.page().title, std::string("FX"));
+    CHECK_EQ(std::string(app::modeId(Mode::Fx)), std::string("fx"));
+    CHECK_EQ(app::lcdc::padOfMode(Mode::Fx), 13);
+    CHECK_EQ(std::string(app::lcdc::modeAbbrev(13)), std::string("FX"));
+    CHECK(static_cast<int>(Mode::Fx) == app::kModeCount - 1 && static_cast<int>(Mode::Machine) == app::kModeCount - 2);
+    const char* fids[] = {"unit", "type", "p1", "p2", "p3", "p4", "mix", "ret"};
+    const auto fp = r.gb.page();
+    CHECK_EQ(fp.fields.size(), static_cast<size_t>(8));
+    for (size_t i = 0; i < fp.fields.size() && i < 8; ++i) CHECK_EQ(fp.fields[i].id, std::string(fids[i]));
+    CHECK_EQ(fieldValue(r, "unit"), std::string("A"));
+    CHECK_EQ(fieldValue(r, "type"), std::string("REVERB"));
+    r.down(Button::MODE);
+    r.padHit(8, 100);  // pad 9
+    r.up(Button::MODE);
+    CHECK(r.gb.page().mode == Mode::Mixer);
+    const char* mids[] = {"ch", "vol", "pan", "snda", "sndb", "mute", "solo"};
+    const auto mp = r.gb.page();
+    CHECK_EQ(mp.fields.size(), static_cast<size_t>(7));
+    for (size_t i = 0; i < mp.fields.size() && i < 7; ++i) CHECK_EQ(mp.fields[i].id, std::string(mids[i]));
+    CHECK_EQ(mp.focus, 1);
+    r.render(2);
+    r.padHit(2, 100);  // los pads suenan y seleccionan el canal
+    r.render(2);
+    CHECK_EQ(r.lastNoteOnSlot(), 2);
+    CHECK_EQ(fieldValue(r, "ch"), std::string("A03"));
+}
+
+TEST(mixer_fields_edit_vol_pan_and_sends_and_the_engine_receives_them) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(5);
+    r.jog(-3);  // foco en vol (por defecto): -3 dB
+    CHECK_EQ(fieldValue(r, "vol"), std::string("-3.0dB"));
+    CHECK(std::fabs(chOf(r, 5).vol + 3.0f) < 1e-4f);
+    r.press(Button::NUDGE_RIGHT);  // pan
+    CHECK_EQ(focusId(r), std::string("pan"));
+    r.jog(5);
+    CHECK_EQ(fieldValue(r, "pan"), std::string("R10"));
+    CHECK(std::fabs(chOf(r, 5).pan - 0.2f) < 1e-4f);
+    r.press(Button::NUDGE_RIGHT);  // snda
+    r.jog(2);
+    CHECK_EQ(fieldValue(r, "snda"), std::string("10%"));
+    CHECK(std::fabs(chOf(r, 5).sendA - 0.10f) < 1e-4f);
+    r.press(Button::NUDGE_RIGHT);  // sndb
+    r.jog(3);
+    CHECK(std::fabs(chOf(r, 5).sendB - 0.15f) < 1e-4f);
+    r.jog(-40);
+    CHECK_EQ(chOf(r, 5).sendB, 0.0f);  // se recorta
+    // ch recorre 0..127 y el banco visible lo sigue
+    r.gb.focusField(0);
+    r.jog(40);
+    CHECK_EQ(r.gb.status().selectedSlot, 45);
+    CHECK_EQ(r.gb.status().bank, 2);
+    r.gb.adjustField(0, 200, false);
+    CHECK_EQ(r.gb.status().selectedSlot, 127);
+    CHECK_EQ(r.gb.status().bank, 7);
+    // por la API publica (como la tablet)
+    r.gb.mixSetVol(9, -12.0f);
+    r.gb.mixSetPan(9, -0.5f);
+    r.gb.mixSetSend(9, 0, 0.4f);
+    r.gb.mixSetSend(9, 1, 0.7f);
+    r.gb.setBank(0);
+    CHECK(std::fabs(chOf(r, 9).vol + 12.0f) < 1e-4f && std::fabs(chOf(r, 9).pan + 0.5f) < 1e-4f);
+    CHECK(std::fabs(chOf(r, 9).sendA - 0.4f) < 1e-4f && std::fabs(chOf(r, 9).sendB - 0.7f) < 1e-4f);
+    r.gb.mixSetVol(9, 40.0f);
+    CHECK_EQ(chOf(r, 9).vol, 6.0f);
+    const auto st = r.gb.status();
+    CHECK(std::fabs(st.mixer.ch[9].sendB - 0.7f) < 1e-4f);
+}
+
+TEST(mixer_changes_reach_the_audio_engine) {
+    const Heard base = hitAndMeasure([](Rig&) {});
+    CHECK(base.peakL > 0.05f && base.peakR > 0.05f);
+    const Heard quiet = hitAndMeasure([](Rig& r) { r.gb.mixSetVol(0, -12.0f); });
+    CHECK(quiet.peakL > base.peakL * 0.2f && quiet.peakL < base.peakL * 0.32f);
+    const Heard left = hitAndMeasure([](Rig& r) { r.gb.mixSetPan(0, -1.0f); });
+    CHECK(left.peakL > 0.05f && left.peakR < left.peakL * 0.02f);
+    // el envio A llena el bus del FX A (REVERB por defecto): sale mas energia que sin envio
+    const Heard dry = hitAndMeasure([](Rig&) {});
+    const Heard sent = hitAndMeasure([](Rig& r) { r.gb.mixSetSend(0, 0, 0.6f); });
+    CHECK(sent.energy > dry.energy * 1.02);
+    // y con retorno al minimo (-60 dB) el envio ya no se oye
+    const Heard muted = hitAndMeasure([](Rig& r) {
+        r.gb.mixSetSend(0, 0, 0.6f);
+        r.gb.fxSetReturn(0, -60.0f);
+    });
+    CHECK(muted.energy < dry.energy * 1.002);
+}
+
+TEST(solo_silences_the_rest_and_removing_it_restores_the_users_mutes) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto& e = r.gb.engine();
+    r.gb.toggleSlotMute(2);  // mute del usuario
+    r.render(2);
+    CHECK(e.slotMuted(2) && !e.slotMuted(0) && !e.slotMuted(1));
+    r.gb.mixSetSolo(0, true);
+    r.render(2);
+    CHECK(!e.slotMuted(0));
+    CHECK(e.slotMuted(1) && e.slotMuted(2) && e.slotMuted(127));
+    CHECK(r.gb.status().mixer.anySolo && r.gb.status().mixer.ch[0].solo);
+    CHECK(!r.gb.status().slotMutes[1] && r.gb.status().slotMutes[2]);  // el mute del usuario no cambia
+    r.gb.mixSetSolo(2, true);  // un pad silenciado por el usuario en solo sigue silenciado
+    r.render(2);
+    CHECK(e.slotMuted(2) && !e.slotMuted(0) && e.slotMuted(1));
+    r.gb.mixSetSolo(0, false);
+    r.gb.mixSetSolo(2, false);
+    r.render(2);
+    CHECK(!r.gb.status().mixer.anySolo);
+    CHECK(!e.slotMuted(0) && !e.slotMuted(1) && e.slotMuted(2) && !e.slotMuted(127));
+    // por el campo `solo` de MIXER (enter alterna)
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(4);
+    r.gb.focusField(6);
+    r.gb.pressEnter();
+    r.render(2);
+    CHECK_EQ(fieldValue(r, "solo"), std::string("ON"));
+    CHECK(e.slotMuted(1) && !e.slotMuted(4));
+    r.gb.pressEnter();
+    r.render(2);
+    CHECK(!e.slotMuted(1));
+    // mute por el campo
+    r.gb.focusField(5);
+    r.gb.pressEnter();
+    r.render(2);
+    CHECK(e.slotMuted(4) && r.gb.status().slotMutes[4]);
+}
+
+TEST(solo_is_audible_only_for_the_soloed_pad) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.mixSetSolo(0, true);
+    r.render(1);
+    r.gb.hostPadDown(1, 127);  // silenciado por el solo de otro pad
+    r.render(4);
+    float peak = 0;
+    for (float v : r.capture(4)) peak = std::max(peak, std::fabs(v));
+    CHECK(peak < 1e-6f);
+    r.gb.hostPadDown(0, 127);
+    r.render(1);
+    peak = 0;
+    for (float v : r.capture(4)) peak = std::max(peak, std::fabs(v));
+    CHECK(peak > 0.01f);
+}
+
+TEST(fx_page_changes_type_params_mix_and_return_by_fields_and_by_the_api) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto& e = r.gb.engine();
+    r.gb.setMode(Mode::Fx);
+    r.render(2);
+    CHECK(e.fx(0).type == FxType::Reverb && e.fx(1).type == FxType::Delay && e.fx(2).type == FxType::Off);
+    CHECK_EQ(e.busReturnDb(0), 0.0f);
+    // tipo de la unidad A por el campo (foco en `unit`: pasar a `type`)
+    r.gb.focusField(1);
+    r.gb.adjustField(1, 1, false);  // REVERB -> FILTER
+    CHECK_EQ(fieldValue(r, "type"), std::string("FILTER"));
+    CHECK(e.fx(0).type == FxType::Filter);
+    CHECK_EQ(fieldValue(r, "p1"), std::string(fxParamText(FxType::Filter, 0, e.fx(0).p[0], 90.0)));
+    const FxParams def = fxDefaults(FxType::Filter);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(e.fx(0).p[i], def.p[i]);
+    // mix se conserva al cambiar de tipo
+    r.gb.fxSetParam(0, 4, 0.5f);
+    r.gb.adjustField(1, 1, false);  // FILTER -> VINYL
+    CHECK(e.fx(0).type == FxType::Vinyl);
+    CHECK_EQ(e.fx(0).mix, 0.5f);
+    CHECK_EQ(fieldValue(r, "mix"), std::string("50%"));
+    // parametro continuo por el campo (paso 2 %)
+    const float p2 = e.fx(0).p[1];
+    r.gb.adjustField(3, 2, false);
+    CHECK(std::fabs(e.fx(0).p[1] - (p2 + 0.04f)) < 1e-3f);
+    // retorno del bus A
+    r.gb.adjustField(7, -5, false);
+    CHECK_EQ(e.busReturnDb(0), -5.0f);
+    CHECK_EQ(fieldValue(r, "ret"), std::string("-5.0dB"));
+    r.gb.fieldDefault(7);
+    CHECK_EQ(e.busReturnDb(0), 0.0f);
+    // unidad B y MASTER (ret = vol master)
+    r.gb.adjustField(0, 1, false);
+    CHECK_EQ(fieldValue(r, "unit"), std::string("B"));
+    CHECK_EQ(fieldValue(r, "type"), std::string("DELAY"));
+    CHECK_EQ(r.gb.status().mixer.fxUnit, 1);
+    r.gb.fxSelectUnit(2);
+    CHECK_EQ(fieldValue(r, "unit"), std::string("MST"));
+    CHECK_EQ(fieldValue(r, "type"), std::string("OFF"));
+    CHECK(!r.gb.page().fields[2].editable);  // con OFF los parametros no se editan
+    r.gb.adjustField(7, -6, false);
+    CHECK_EQ(r.gb.status().volumeDb, -6);
+    CHECK_EQ(r.gb.status().mixer.fx[2].ret, -6.0f);
+    r.gb.fxSetType(2, FxType::Comp);
+    CHECK(e.fx(2).type == FxType::Comp);
+    // API publica
+    CHECK(r.gb.fxSetTypeById(1, "reverb"));
+    CHECK(!r.gb.fxSetTypeById(1, "nada"));
+    r.gb.fxSetParam(1, 2, 0.75f);
+    r.gb.fxSetReturn(1, -9.0f);
+    r.gb.fxSetReturn(1, -99.0f);
+    CHECK(e.fx(1).type == FxType::Reverb && std::fabs(e.fx(1).p[2] - 0.75f) < 1e-6f);
+    CHECK_EQ(e.busReturnDb(1), -60.0f);
+    const auto st = r.gb.status();
+    CHECK(st.mixer.fx[1].fx.type == FxType::Reverb && st.mixer.fx[1].ret == -60.0f && st.mixer.fx[1].unit == 1);
+    // el strip (FOCO) mueve el campo con foco
+    r.gb.fxSelectUnit(0);
+    r.gb.focusField(6);
+    r.gb.fxSetParam(0, 4, 1.0f);
+    CHECK_EQ(e.fx(0).mix, 1.0f);
+}
+
+TEST(fx_stepped_params_move_one_step_per_jog_click) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    auto& e = r.gb.engine();
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSetType(0, FxType::Delay);
+    const int n = fxParamSteps(FxType::Delay, 0);
+    CHECK_EQ(n, 10);
+    r.gb.focusField(2);  // TIME
+    r.gb.fxSetParam(0, 0, 0.0f);
+    std::string prev = fieldValue(r, "p1");
+    CHECK_EQ(prev, std::string("1/32"));
+    for (int k = 1; k < n; ++k) {
+        r.gb.adjustField(2, 1, false);
+        const std::string now = fieldValue(r, "p1");
+        CHECK(now != prev);
+        CHECK(std::fabs(e.fx(0).p[0] - static_cast<float>(k) / static_cast<float>(n - 1)) < 1e-5f);
+        prev = now;
+    }
+    CHECK_EQ(prev, std::string("1 BAR"));
+    r.gb.adjustField(2, 1, false);  // tope
+    CHECK_EQ(fieldValue(r, "p1"), std::string("1 BAR"));
+    r.gb.adjustField(2, -1, false);
+    CHECK_EQ(fieldValue(r, "p1"), std::string("1/2"));
+    // un valor de la API se ajusta al paso mas cercano
+    r.gb.fxSetParam(0, 0, 0.5f);
+    CHECK(std::fabs(e.fx(0).p[0] - 4.0f / 9.0f) < 1e-5f || std::fabs(e.fx(0).p[0] - 5.0f / 9.0f) < 1e-5f);
+    // FILTER TYPE (3 pasos) con el jog del MK2
+    r.gb.fxSetType(0, FxType::Filter);
+    r.gb.focusField(4);
+    r.gb.fxSetParam(0, 2, 0.0f);
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "p3"), std::string(fxParamText(FxType::Filter, 2, 0.5f, 90.0)));
+    r.jog(1);
+    r.jog(1);
+    CHECK(std::fabs(e.fx(0).p[2] - 1.0f) < 1e-6f);
+}
+
+TEST(fx_are_reapplied_after_prepare_so_ctl_and_engine_agree) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.fxSetType(1, FxType::Comp);
+    r.gb.fxSetParam(1, 4, 0.3f);
+    r.gb.fxSetReturn(0, -7.0f);
+    r.render(2);
+    CHECK(r.gb.engine().fx(1).type == FxType::Comp);
+    r.gb.prepareAudio(kRate, kBlock, 10.0);  // restablece el Engine: se vuelven a aplicar
+    r.render(2);
+    const auto st = r.gb.status();
+    CHECK(r.gb.engine().fx(0).type == FxType::Reverb && r.gb.engine().fx(1).type == FxType::Delay);
+    CHECK(st.mixer.fx[0].fx.type == FxType::Reverb && st.mixer.fx[1].fx.type == FxType::Delay);  // ctl y Engine coinciden
+    CHECK_EQ(r.gb.engine().busReturnDb(0), st.mixer.fx[0].ret);
+}
+
+namespace {
+void fxExportSetup(Rig& r) {
+    r.gb.fxSetType(0, FxType::Delay);
+    r.gb.fxSetParam(0, 0, 4.0f / 9.0f);
+    r.gb.fxSetParam(0, 1, 0.5f);
+    r.gb.fxSetParam(0, 3, 1.0f);
+    r.gb.fxSetType(1, FxType::Filter);  // (sin LFO: determinista)
+    r.gb.fxSetParam(1, 0, 0.55f);
+    r.gb.fxSetParam(1, 3, 0.0f);
+    r.gb.fxSetType(2, FxType::Comp);
+    r.gb.fxSetParam(2, 0, 0.3f);
+    r.gb.fxSetParam(2, 4, 0.8f);
+    r.gb.fxSetReturn(0, -3.0f);
+    for (int s : {0, 1, 2, 4, 12}) {
+        r.gb.mixSetSend(s, 0, 0.6f);
+        r.gb.mixSetSend(s, 1, 0.3f);
+    }
+    r.gb.mixSetSolo(0, true);  // el export usa los mutes efectivos: suenan solo 0 y 4
+    r.gb.mixSetSolo(4, true);
+    r.render(60);  // deja asentar el cambio de tipo y los suavizados (el export lo hace con su pre-roll de 0,25 s)
+}
+}  // namespace
+
+TEST(export_with_fx_sends_and_solo_matches_the_live_engine) {
+    Lib l("export_fx");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    exportScene(r);
+    fxExportSetup(r);
+    r.gb.exportWav("seq", 1);
+    settle(r);
+    const auto st = r.gb.status();
+    CHECK(st.message.rfind("EXPORTED ", 0) == 0);
+    std::vector<float> file;
+    std::uint32_t frames = 0;
+    CHECK(readWavLeft(st.seq.exportPath, file, frames));
+    Rig live;
+    exportScene(live);
+    fxExportSetup(live);
+    live.gb.hostPlayFromStart();
+    std::vector<float> lv = live.capture(96000 / kBlock);
+    live.gb.stop();
+    const std::vector<float> tail = live.capture(2 * kRate / kBlock + 1);
+    lv.insert(lv.end(), tail.begin(), tail.end());
+    double maxDiff = 0.0, peak = 0.0;
+    const size_t n = std::min<size_t>(file.size(), lv.size());
+    CHECK(n >= file.size() - kBlock);
+    for (size_t i = 0; i < n; ++i) {
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(file[i] - lv[i])));
+        peak = std::max(peak, static_cast<double>(std::fabs(file[i])));
+    }
+    std::printf("  EXPORT con FX: pico %.3f, diferencia maxima con el motor en vivo %.3g\n", peak, maxDiff);
+    CHECK(peak > 0.05);
+    CHECK(maxDiff < 1e-4);
+    // con los FX por defecto (sin envios ni solo) el resultado es otro: el export aplico lo de la escena
+    Rig plain;
+    plain.gb.setMediaLibrary(l.lib);
+    exportScene(plain);
+    plain.gb.exportWav("seq", 1);
+    settle(plain);
+    std::vector<float> pf;
+    std::uint32_t pframes = 0;
+    CHECK(readWavLeft(plain.gb.status().seq.exportPath, pf, pframes));
+    double diff = 0.0;
+    for (size_t i = 0; i < std::min(pf.size(), file.size()); ++i) diff = std::max(diff, static_cast<double>(std::fabs(pf[i] - file[i])));
+    CHECK(diff > 0.01);
+}
+
+TEST(project_v4_roundtrips_sends_fx_and_returns_and_v3_loads_defaults) {
+    Lib l("proj_v4");
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.gb.setMediaLibrary(l.lib);
+        r.render(4);
+        r.gb.mixSetSend(2, 0, 0.35f);
+        r.gb.mixSetSend(2, 1, 0.8f);
+        r.gb.mixSetVol(2, -7.0f);
+        r.gb.fxSetType(0, FxType::Delay);
+        r.gb.fxSetParam(0, 0, 4.0f / 9.0f);
+        r.gb.fxSetParam(0, 1, 0.6f);
+        r.gb.fxSetParam(0, 4, 0.9f);
+        r.gb.fxSetType(1, FxType::Filter);
+        r.gb.fxSetParam(1, 3, 1.0f);
+        r.gb.fxSetType(2, FxType::Vinyl);
+        r.gb.fxSetParam(2, 4, 0.25f);
+        r.gb.fxSetReturn(0, -3.5f);
+        r.gb.fxSetReturn(1, 2.0f);
+        r.gb.mixSetSolo(1, true);  // no se guarda
+        CHECK(r.gb.status().project.dirty);
+        CHECK_EQ(r.gb.saveProject("v4"), std::string("v4"));
+        settle(r);
+        CHECK(!r.gb.status().project.dirty);
+        std::ifstream f(fs::path(l.projDir) / "v4" / "project.json", std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(text.find("\"version\": 4") != std::string::npos);
+        CHECK(text.find("\"sendA\"") != std::string::npos && text.find("\"fx\"") != std::string::npos);
+        r.gb.fxSetReturn(0, -20.0f);  // un cambio de FX marca el proyecto como modificado
+        CHECK(r.gb.status().project.dirty);
+    }
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.gb.setMediaLibrary(l.lib);
+        r.render(4);
+        CHECK(r.gb.loadProject("v4"));
+        settle(r);
+        r.render(4);
+        auto& e = r.gb.engine();
+        CHECK(std::fabs(chOf(r, 2).sendA - 0.35f) < 1e-5f && std::fabs(chOf(r, 2).sendB - 0.8f) < 1e-5f);
+        CHECK(std::fabs(chOf(r, 2).vol + 7.0f) < 1e-5f);
+        CHECK(e.fx(0).type == FxType::Delay && std::fabs(e.fx(0).p[1] - 0.6f) < 1e-5f && std::fabs(e.fx(0).mix - 0.9f) < 1e-5f);
+        CHECK(std::fabs(e.fx(0).p[0] - 4.0f / 9.0f) < 1e-5f);
+        CHECK(e.fx(1).type == FxType::Filter && e.fx(1).p[3] == 1.0f);
+        CHECK(e.fx(2).type == FxType::Vinyl && std::fabs(e.fx(2).mix - 0.25f) < 1e-5f);
+        CHECK_EQ(e.busReturnDb(0), -3.5f);
+        CHECK_EQ(e.busReturnDb(1), 2.0f);
+        const auto st = r.gb.status();
+        CHECK(st.mixer.fx[0].fx.type == FxType::Delay && st.mixer.fx[0].ret == -3.5f);
+        CHECK(!st.mixer.anySolo);
+        CHECK(!st.project.dirty);
+    }
+    // v3 (sin sendA/sendB ni bloque fx): defaults
+    const fs::path v3 = fs::path(l.projDir) / "old3";
+    fs::create_directories(v3);
+    {
+        std::ofstream f(v3 / "project.json", std::ios::binary | std::ios::trunc);
+        f << "{\"version\": 3, \"name\": \"old3\", \"bpm\": 100, \"swing\": 50, \"slots\": [], \"mutes\": [], "
+             "\"sequences\": [], \"song\": {\"mode\": false, \"loop\": false, \"steps\": []}}";
+    }
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.fxSetType(0, FxType::Comp);
+    r.gb.fxSetReturn(1, -12.0f);
+    r.render(2);
+    CHECK(r.gb.loadProject("old3"));
+    settle(r);
+    r.render(4);
+    auto& e = r.gb.engine();
+    CHECK(e.fx(0).type == FxType::Reverb && e.fx(1).type == FxType::Delay && e.fx(2).type == FxType::Off);
+    CHECK_EQ(e.busReturnDb(0), 0.0f);
+    CHECK_EQ(e.busReturnDb(1), 0.0f);
+    CHECK(r.gb.status().bpm > 99.0 && r.gb.status().bpm < 101.0);
+}
+
+TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
+    // Textos mas largos de FX: cada etiqueta cabe en 32 px y cada valor en 56 px sin recortarse.
+    for (int t = 1; t <= static_cast<int>(FxType::Comp); ++t) {
+        const FxType ty = static_cast<FxType>(t);
+        for (int i = 0; i < kFxParams; ++i) {
+            CHECK(Framebuffer::textWidth(fxParamName(ty, i), 1) <= 32);
+            const int n = fxParamSteps(ty, i);
+            for (int k = 0; k <= 20; ++k) {
+                const float v = n > 1 ? static_cast<float>(k % n) / static_cast<float>(n - 1) : static_cast<float>(k) / 20.0f;
+                const std::string vt = fxParamText(ty, i, std::min(v, 1.0f), 300.0);
+                if (Framebuffer::textWidth(vt, 1) > 56) std::fprintf(stderr, "valor largo: %s %d '%s'\n", fxTypeName(ty), i, vt.c_str());
+                CHECK(Framebuffer::textWidth(vt, 1) <= 56);
+            }
+        }
+    }
+    CHECK(Framebuffer::textWidth("FX MST: REVERB", 1) <= 100);
+    CHECK(Framebuffer::textWidth("RET -60.0dB", 1) + Framebuffer::textWidth("MIX 100%", 1) + 14 <= 158);
+    CHECK(Framebuffer::textWidth("MIXER A", 1) <= 100);
+    Rig r;
+    r.gb.loadTestKit(0);
+    for (int pal = 0; pal < 3; ++pal) {
+        // MIXER: peor caso = todos los faders/envios/pans extremos, M y S en varios, el ultimo canal seleccionado
+        {
+            r.gb.setMode(Mode::Mixer);
+            const auto pg = r.gb.page();
+            app::lcdc::Model m;
+            m.palette = pal;
+            m.mode = Mode::Mixer;
+            m.fields = pg.fields;
+            m.focus = 2;
+            m.titleLeft = "MIXER H";
+            m.titleRight = "H16 hat_open_x";
+            unsigned seed = 5u + static_cast<unsigned>(pal);
+            for (size_t i = 0; i < 16; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                m.mxVol[i] = static_cast<std::uint8_t>(i % 2 ? 100 : (seed >> 24) % 101);
+                m.mxPan[i] = static_cast<std::int8_t>(static_cast<int>((seed >> 16) % 201) - 100);
+                m.mxSa[i] = static_cast<std::uint8_t>((seed >> 8) % 101);
+                m.mxSb[i] = static_cast<std::uint8_t>(seed % 101);
+                m.mxFlag[i] = static_cast<std::uint8_t>(i % 4);
+            }
+            m.mxSel = 15;
+            m.message = "SOLO H16";
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            std::printf("  LCD MIXER paleta %d: %zu B de PNG\n", pal, png);
+            CHECK(png < 3200);
+            const auto pal2 = app::lcdc::palette(pal);
+            // dos tonos exactos
+            std::vector<std::array<std::uint8_t, 3>> colors;
+            for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+            }
+            CHECK_EQ(colors.size(), static_cast<size_t>(2));
+            (void)pal2;
+        }
+        // FX: cada tipo y cada foco, con los textos mas largos
+        for (int t = 0; t <= static_cast<int>(FxType::Comp); ++t) {
+            r.gb.setMode(Mode::Fx);
+            r.gb.fxSelectUnit(2);  // MST: el titulo mas largo
+            r.gb.fxSetType(2, static_cast<FxType>(t));
+            for (int i = 0; i < kFxParams; ++i) r.gb.fxSetParam(2, i, i % 2 ? 1.0f : 0.0f);
+            r.gb.fxSetParam(2, 4, 1.0f);
+            r.gb.fxSetReturn(2, -40.0f);
+            const auto pg = r.gb.page();
+            for (int foc = 0; foc < static_cast<int>(pg.fields.size()); ++foc) {
+                app::lcdc::Model m;
+                m.palette = pal;
+                m.mode = Mode::Fx;
+                m.fields = pg.fields;
+                m.focus = foc;
+                for (int i = 0; i < 4; ++i) m.fxBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(i % 2 ? 100 : 0);
+                m.message = "FX MST: COMP";
+                Framebuffer fb;
+                app::lcdc::draw(fb, m);
+                const auto msgs = fb.toLcdMessages();
+                CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+                std::size_t png = 0;
+                for (const auto& s : msgs) {
+                    CHECK(s.size() <= kLcdMaxSysexSafe);
+                    const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                    if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+                }
+                CHECK(png < 3200);
+                std::vector<std::array<std::uint8_t, 3>> colors;
+                for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                    const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                    if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+                }
+                CHECK_EQ(colors.size(), static_cast<size_t>(2));
+            }
+        }
+    }
+    // y el LCD real (hilo de UI) dibuja MIXER y FX con datos reales
+    CHECK(r.attach());
+    r.gb.mixSetSolo(3, true);
+    for (Mode md : {Mode::Mixer, Mode::Fx}) {
+        r.gb.setMode(md);
+        r.render(2);
+        r.advanceMs(1200);
+        r.gb.pumpUi();
+    }
+    CHECK(!r.t.sysex.empty());
+}
+
 
 // ---------------------------------------------------------------------------
 int main() {

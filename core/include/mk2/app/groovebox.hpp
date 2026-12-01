@@ -42,8 +42,8 @@ std::int64_t nowNs();
 const char* controlsHelp();
 
 // --- Modelo de paginas (como una MPC): cada modo es una pagina con campos y un foco ---
-enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings, Machine };
-constexpr int kModeCount = 14;
+enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings, Machine, Fx };
+constexpr int kModeCount = 15;
 const char* modeId(Mode m);     // "main", "sample", "recin", "browse", "program", "seq", "step", "song", ...
 const char* modeTitle(Mode m);  // "MAIN", "SAMPLE", ...
 bool modeFromId(const std::string& id, Mode& out);
@@ -232,6 +232,25 @@ struct SeqStatus {
     std::string exportPath;                // ruta del ultimo WAV exportado ("" = ninguno)
 };
 
+// Mezclador y FX (M6; ver docs/m6-mixer-fx.md). `ch` = los 16 pads del banco visible.
+struct MixerChStatus {
+    float vol = 0.0f;   // PadParams::gainDb
+    float pan = 0.0f;   // -1..1
+    float sendA = 0.0f, sendB = 0.0f;  // 0..1
+    bool solo = false;
+};
+struct FxUnitStatus {
+    int unit = 0;                      // 0 = A, 1 = B, 2 = MASTER
+    FxParams fx;                       // tipo, p[4] y mix
+    float ret = 0.0f;                  // A/B: retorno en dB (-60..+6); MASTER: vol master (dB)
+};
+struct MixerStatus {
+    bool anySolo = false;
+    int fxUnit = 0;                    // unidad que muestra la pagina FX
+    std::array<MixerChStatus, 16> ch{};
+    std::array<FxUnitStatus, kFxUnits> fx{};
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -294,6 +313,7 @@ struct GrooveboxStatus {
     BrowseStatus browse;
     ProjectStatus project;
     SeqStatus seq;
+    MixerStatus mixer;
 };
 
 // Datos del sample de un slot (valid = false si esta vacio).
@@ -414,6 +434,21 @@ public:
     void fieldDefault(int index);                            // valor por defecto (tambien enfoca)
     void pressEnter();                                       // "enter" del campo con foco
     void toggleSlotMute(int slot);                           // slot absoluto
+
+    // --- Mezclador y FX (M6-B; pagina MIXER y FX; cualquier hilo salvo el de audio) ---
+    // Los cambios de pad van por el mismo camino que PROGRAM (proyecto, dirty y autosave se comportan igual).
+    void mixSetVol(int slot, float db);                      // -60..+6
+    void mixSetPan(int slot, float pan);                     // -1..1
+    void mixSetSend(int slot, int bus, float amount);        // bus 0 = A, 1 = B; 0..1
+    void mixSetSolo(int slot, bool on);                      // el solo no se guarda en el proyecto
+    // Unidad 0 = A, 1 = B, 2 = MASTER. fxSetType carga fxDefaults(type) conservando el mix.
+    void fxSetType(int unit, FxType type);
+    bool fxSetTypeById(int unit, const std::string& id);     // "off" .. "comp"
+    void fxSetParam(int unit, int index, float value);       // index 0..3 = p, 4 = mix; value 0..1
+    void fxSetReturn(int unit, float db);                    // 0/1 = retorno del bus (-60..+6); 2 = vol master (-40..+6)
+    void fxSelectUnit(int unit);                             // unidad con foco en la pagina FX
+    // 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R (seguro desde cualquier hilo).
+    void mixerMeters(int bank, float* out22) const;
     void setLcdPalette(int palette);                         // 0 verde, 1 ambar, 2 azul
     void selectSlot(int slot);                               // selecciona sin sonar
     PageView page() const;

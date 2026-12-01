@@ -89,6 +89,12 @@ struct Model {
     std::string nsCurName, nsNextName;
     std::vector<std::string> sgLines;                      // SONG: hasta 5 lineas
     int sgSel = -1, sgPlay = -1;                           // fila del paso en edicion (inverso) y del que suena
+    // Paginas MIXER y FX (M6-B)
+    std::array<std::uint8_t, 16> mxVol{}, mxSa{}, mxSb{};  // MIXER: vol (-60..+6 dB -> 0..100), envios A y B (0..100)
+    std::array<std::int8_t, 16> mxPan{};                   // pan -100..100
+    std::array<std::uint8_t, 16> mxFlag{};                 // bit 0 = mute, bit 1 = solo
+    int mxSel = -1;                                        // canal seleccionado del banco (0..15), -1 = otro banco
+    std::array<std::uint8_t, 4> fxBar{};                   // FX: los 4 parametros normalizados, 0..100
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -111,7 +117,8 @@ struct Model {
                riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
-               sgPlay == o.sgPlay;
+               sgPlay == o.sgPlay && mxVol == o.mxVol && mxSa == o.mxSa && mxSb == o.mxSb && mxPan == o.mxPan &&
+               mxFlag == o.mxFlag && mxSel == o.mxSel && fxBar == o.fxBar;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -119,12 +126,12 @@ struct Model {
 // Abreviaturas del mapa de modos por pad (indice 0..15); "" = sin uso.
 inline const char* modeAbbrev(int pad) {
     static const char* const a[16] = {"MAIN", "SMPL", "REC",  "BRWS", "PGM", "SEQ", "STEP", "SONG",
-                                      "MIX",  "PMUT", "TMUT", "NEXT", "MACH", "",    "",     "SET"};
+                                      "MIX",  "PMUT", "TMUT", "NEXT", "MACH", "FX",  "",     "SET"};
     return pad >= 0 && pad < 16 ? a[pad] : "";
 }
 // Modo del pad (0..15) del mapa MODE; false si el pad no tiene modo.
 inline bool modeFromPad(int pad, Mode& out) {
-    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, -1, -1, 12};
+    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, -1, 12};
     if (pad < 0 || pad > 15 || map[pad] < 0) return false;
     out = static_cast<Mode>(map[pad]);
     return true;
@@ -631,6 +638,92 @@ inline void drawSong(Ctx& c, const Model& m) {
     }
 }
 
+// Pagina MIXER: 16 faders mini del banco visible (barra = vol; a su derecha dos lineas finas = envios A y B; debajo una
+// marca de pan y la M / S), el canal seleccionado en video inverso y una linea con el campo con foco.
+inline void drawMixer(Ctx& c, const Model& m) {
+    bar(c, m.titleLeft, m.titleRight);
+    constexpr int kTop = 12, kBot = 61, kFaderBottom = 45, kFaderH = 32;
+    for (int i = 0; i < 16; ++i) {
+        const auto k = static_cast<size_t>(i);
+        const int x0 = i * 10;
+        const bool sel = i == m.mxSel;
+        const Rgb ink = sel ? c.bg : c.ink;
+        if (sel) c.fb.fillRect(x0, kTop, 10, kBot - kTop + 1, c.ink);
+        const int h = 1 + std::min<int>(m.mxVol[k], 100) * (kFaderH - 1) / 100;
+        c.fb.fillRect(x0 + 1, kFaderBottom + 1 - h, 4, h, ink);
+        const int ha = std::min<int>(m.mxSa[k], 100) * kFaderH / 100, hb = std::min<int>(m.mxSb[k], 100) * kFaderH / 100;
+        if (ha > 0) c.fb.fillRect(x0 + 6, kFaderBottom + 1 - ha, 1, ha, ink);
+        if (hb > 0) c.fb.fillRect(x0 + 8, kFaderBottom + 1 - hb, 1, hb, ink);
+        // pan: linea de 8 px con una marca de 2 px (izquierda ... derecha)
+        c.fb.hline(x0 + 1, 49, 8, ink);
+        const int px = x0 + 1 + (std::min(std::max<int>(m.mxPan[k], -100), 100) + 100) * 6 / 200;
+        c.fb.fillRect(px, 47, 2, 5, ink);
+        const bool mu = (m.mxFlag[k] & 1) != 0, so = (m.mxFlag[k] & 2) != 0;
+        if (mu || so) {
+            c.fb.drawText(x0 + 2, 53, mu ? "M" : "S", ink, 1);
+            if (mu && so) c.fb.hline(x0 + 1, 60, 8, ink);  // silenciado Y en solo
+        }
+    }
+    if (m.focus >= 0 && m.focus < static_cast<int>(m.fields.size())) {
+        const PageField& f = m.fields[static_cast<size_t>(m.focus)];
+        inv(c, 2, 64, mk2playui::fitText(f.label + " " + f.value, 1, 150));
+    }
+}
+
+// Pagina FX: titulo "FX A: DELAY" (unidad y tipo; el que tiene el foco, en inverso), 4 barras con nombre y valor, y
+// debajo MIX y RET (en MASTER, el vol master).
+inline void drawFx(Ctx& c, const Model& m) {
+    c.fb.fillRect(0, 0, 160, 11, c.ink);
+    {
+        int x = 2;
+        auto piece = [&](const std::string& t, bool foc) {
+            const int w = Framebuffer::textWidth(t, 1);
+            if (foc) {
+                c.fb.fillRect(x - 1, 1, w + 2, 9, c.bg);
+                c.fb.drawText(x, 2, t, c.ink, 1);
+            } else {
+                c.fb.drawText(x, 2, t, c.bg, 1);
+            }
+            x += w;
+        };
+        piece("FX ", false);
+        piece(mk2playui::fitText(val(m, "unit"), 1, 30), focused(m, "unit"));
+        piece(": ", false);
+        piece(mk2playui::fitText(val(m, "type"), 1, 90), focused(m, "type"));
+    }
+    static const char* const ids[4] = {"p1", "p2", "p3", "p4"};
+    if (val(m, "type") == "OFF") {
+        const int w = Framebuffer::textWidth("OFF", 2);
+        c.fb.drawText((160 - w) / 2, 26, "OFF", c.ink, 2);
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            const PageField* f = find(m, ids[i]);
+            if (!f) continue;
+            const int y = 14 + i * 10;
+            const bool foc = focused(m, ids[i]);
+            const Rgb col = foc ? c.bg : c.ink;
+            if (foc) c.fb.fillRect(0, y - 1, 160, 9, c.ink);
+            c.fb.drawText(2, y, mk2playui::fitText(f->label, 1, 32), col, 1);
+            c.fb.drawRect(36, y, 64, 7, col);
+            const int w = std::min<int>(m.fxBar[static_cast<size_t>(i)], 100) * 62 / 100;
+            if (w > 0) c.fb.fillRect(37, y + 1, w, 5, col);
+            const std::string v = mk2playui::fitText(f->value, 1, 56);
+            c.fb.drawText(158 - Framebuffer::textWidth(v, 1), y, v, col, 1);
+        }
+    }
+    {
+        int x = 2;
+        x += seg(c, x, 57, "MIX " + val(m, "mix"), focused(m, "mix"));
+        std::string lab = "RET";
+        if (const PageField* r = find(m, "ret")) {
+            lab = r->label;
+            for (char& ch : lab)
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        seg(c, x, 57, lab + " " + val(m, "ret"), focused(m, "ret"));
+    }
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -655,6 +748,8 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (m.mode == Mode::StepSeq && !m.fields.empty()) detail::drawStep(c, m);
     else if (m.mode == Mode::NextSeq && !m.fields.empty()) detail::drawNextSeq(c, m);
     else if (m.mode == Mode::Song && !m.fields.empty()) detail::drawSong(c, m);
+    else if (m.mode == Mode::Mixer && !m.fields.empty()) detail::drawMixer(c, m);
+    else if (m.mode == Mode::Fx && !m.fields.empty()) detail::drawFx(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

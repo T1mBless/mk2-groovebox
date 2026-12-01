@@ -21,7 +21,9 @@ Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2
 | Botón | Función |
 |---|---|
 | **MAIN** | Ir a MAIN (tocar y secuencia) |
-| **MODE** (mantener) + pad | Menú de modos: cada pad abre un modo, como en la MPC. 1 MAIN · 2 SAMPLE EDIT · 3 REC IN (samplear) · 4 BROWSE · 5 PROGRAM (pad edit) · 6 SEQ EDIT (rejilla) · 7 STEP SEQ · 8 SONG · 9 MIXER · 10 PAD MUTE · 11 TRACK MUTE · 12 NEXT SEQ · 16 AJUSTES. El LCD muestra el mapa mientras MODE esté pulsado |
+| **MODE** (mantener) + pad | Menú de modos: cada pad abre un modo, como en la MPC. 1 MAIN · 2 SAMPLE EDIT · 3 REC IN (samplear) · 4 BROWSE · 5 PROGRAM (pad edit) · 6 SEQ EDIT (rejilla) · 7 STEP SEQ · 8 SONG · 9 MIXER · 10 PAD MUTE · 11 TRACK MUTE · 12 NEXT SEQ · 13 MACHINE · 14 FX · 16 AJUSTES. El LCD muestra el mapa mientras MODE esté pulsado |
+| **MIXER** (MODE + 9) | Campos `ch` (sigue al pad seleccionado; el jog recorre 0..127), `vol` (-60..+6 dB), `pan`, `snda`, `sndb` (envíos 0..100 %), `mute` y `solo`. Los pads suenan y seleccionan el canal. El LCD muestra los 16 faders del banco (barra = vol, línea fina = envíos, marca de pan, M/S) y el campo con foco. **SOLO**: mute efectivo = mute del usuario o (hay algún solo y el pad no lo tiene); no se guarda en el proyecto |
+| **FX** (MODE + 14) | Campos `unit` (A/B/MST), `type` (OFF, DELAY, REVERB, FILTER, VINYL, COMP), `p1`..`p4`, `mix` y `ret` (en MST, el vol master). Los parámetros escalonados avanzan de paso en paso con el jog; el strip actúa sobre el foco |
 | **SHIFT + BROWSE** | En BROWSE: carpeta anterior (como en la MPC del usuario). En cualquier otra página: GUARDAR con confirmación |
 | **SHIFT + MAIN** | GUARDAR con confirmación, desde cualquier página (también BROWSE) |
 | **BROWSE** | Browser. El jog navega con preescucha automática, pulsar el jog abre la carpeta o carga en el pad seleccionado, y golpear un pad carga el archivo en ese pad |

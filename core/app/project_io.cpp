@@ -148,6 +148,7 @@ void writeParams(json::Writer& w, const PadParams& p) {
     w.kvF("velSens", p.velSens).kvInt("sampleStart", p.sampleStart).kvInt("sampleEnd", p.sampleEnd);
     w.kvInt("filterType", static_cast<int>(p.filterType)).kvF("cutoffHz", p.cutoffHz).kvF("reso", p.reso);
     w.kvF("filterEnvAmt", p.filterEnvAmt).kvF("filterEnvDecayMs", p.filterEnvDecayMs);
+    w.kvF("sendA", p.sendA).kvF("sendB", p.sendB);
     w.kv("machine", p.machine < 0 ? "global" : machinePreset(p.machine).id);
     w.endObject();
 }
@@ -180,6 +181,8 @@ PadParams readParams(Reader& r, const Value& o) {
     p.reso = static_cast<float>(r.num(o, "reso", p.reso, 0, 1));
     p.filterEnvAmt = static_cast<float>(r.num(o, "filterEnvAmt", p.filterEnvAmt, -4, 4));
     p.filterEnvDecayMs = static_cast<float>(r.num(o, "filterEnvDecayMs", p.filterEnvDecayMs, 1, 60000));
+    p.sendA = static_cast<float>(r.num(o, "sendA", 0.0, 0, 1));  // ausente (v3) = 0
+    p.sendB = static_cast<float>(r.num(o, "sendB", 0.0, 0, 1));
     if (const Value* mv = o.get("machine")) {  // ausente (version 1) = GLOBAL
         int idx = kMachineGlobal;
         if (!mv->isString() || (mv->s != "global" && !machinePresetFromId(mv->s.c_str(), idx)))
@@ -248,6 +251,22 @@ std::string projectToJson(const ProjectData& d) {
         w.kv("preset", machinePreset(m.preset).id).kvF("rate", m.rate).kvInt("bits", m.bits);
         w.kv("interp", machineInterpId(m.interp)).kvBool("aa", m.aa).kvF("outlp", m.outLpHz).kvF("drive", m.drive);
         w.kvInt("res", m.res).kvBool("dither", m.dither).kvF("outq", m.outQ);
+        w.endObject();
+    }
+    {
+        w.key("fx").beginObject();
+        w.key("units").beginArray();
+        for (const FxParams& u : d.fx) {
+            w.beginObject();
+            w.kv("type", fxTypeId(u.type));
+            w.key("p").beginArray();
+            for (float v : u.p) w.numF(v);
+            w.endArray();
+            w.kvF("mix", u.mix);
+            w.endObject();
+        }
+        w.endArray();
+        w.key("ret").beginArray().numF(d.retDb[0]).numF(d.retDb[1]).endArray();
         w.endObject();
     }
     w.key("slots").beginArray();
@@ -354,6 +373,53 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
             m.dither = r.boolean(*mo, "dither", false);
             m.outQ = static_cast<float>(r.num(*mo, "outq", kMachineDefaultOutQ, kMachineMinOutQ, kMachineMaxOutQ));  // falta = defecto
             d.machine = machineClamp(m);
+        }
+    }
+    if (const Value* fo = root.get("fx")) {  // ausente (v3 o anterior) = defaults
+        if (!fo->isObject()) {
+            r.fail("fx no es un objeto");
+        } else {
+            if (const Value* un = fo->get("units")) {
+                if (!un->isArray() || un->items.size() > static_cast<size_t>(kFxUnits)) {
+                    r.fail("fx.units no valido");
+                } else {
+                    for (size_t i = 0; i < un->items.size() && r.ok(); ++i) {
+                        const Value& e = un->items[i];
+                        if (!e.isObject()) {
+                            r.fail("fx.units no valido");
+                            break;
+                        }
+                        FxParams u;
+                        const Value* tv = e.get("type");
+                        if (!tv || !tv->isString() || !fxTypeFromId(tv->s, u.type)) {
+                            r.fail("fx.type no valido");
+                            break;
+                        }
+                        if (const Value* pv = e.get("p")) {
+                            if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxParams)) {
+                                r.fail("fx.p no valido");
+                                break;
+                            }
+                            for (int k = 0; k < kFxParams; ++k) {
+                                const Value& x = pv->items[static_cast<size_t>(k)];
+                                if (!x.isNumber()) {
+                                    r.fail("fx.p no valido");
+                                    break;
+                                }
+                                u.p[k] = static_cast<float>(std::min(std::max(x.n, 0.0), 1.0));
+                            }
+                        }
+                        u.mix = static_cast<float>(r.num(e, "mix", 1.0, 0, 1));
+                        d.fx[i] = u;
+                    }
+                }
+            }
+            if (const Value* rv = fo->get("ret")) {
+                if (!rv->isArray() || rv->items.size() != 2 || !rv->items[0].isNumber() || !rv->items[1].isNumber())
+                    r.fail("fx.ret no valido");
+                else
+                    for (size_t k = 0; k < 2; ++k) d.retDb[k] = static_cast<float>(std::min(std::max(rv->items[k].n, -60.0), 6.0));
+            }
         }
     }
 

@@ -101,6 +101,19 @@ interface Mk2Backend {
     fun songSet(pos: Int, seq: Int, reps: Int)
     /** [what]: "seq" o "song". */
     fun exportWav(what: String, loops: Int)
+
+    // Mixer y FX (M6). unit: 0 = A, 1 = B, 2 = MASTER.
+    fun mixSetVol(slot: Int, db: Float)
+    fun mixSetPan(slot: Int, pan: Float)
+    fun mixSetSend(slot: Int, bus: Int, amount: Float)
+    fun mixSetSolo(slot: Int, on: Boolean)
+    fun fxSetType(unit: Int, type: String)
+    /** [index] 0..3 = parámetro, 4 = mix; [value] 0..1. */
+    fun fxSetParam(unit: Int, index: Int, value: Float)
+    fun fxSetReturn(unit: Int, db: Float)
+    fun fxSelectUnit(unit: Int)
+    /** 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R. */
+    fun mixerMeters(bank: Int): FloatArray
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -186,6 +199,15 @@ object NativeBackend : Mk2Backend {
     override fun songRemove(pos: Int) { NativeBridge.songRemove(pos) }
     override fun songSet(pos: Int, seq: Int, reps: Int) { NativeBridge.songSet(pos, seq, reps) }
     override fun exportWav(what: String, loops: Int) { NativeBridge.exportWav(what, loops) }
+    override fun mixSetVol(slot: Int, db: Float) { NativeBridge.mixSetVol(slot, db) }
+    override fun mixSetPan(slot: Int, pan: Float) { NativeBridge.mixSetPan(slot, pan) }
+    override fun mixSetSend(slot: Int, bus: Int, amount: Float) { NativeBridge.mixSetSend(slot, bus, amount) }
+    override fun mixSetSolo(slot: Int, on: Boolean) { NativeBridge.mixSetSolo(slot, on) }
+    override fun fxSetType(unit: Int, type: String) { NativeBridge.fxSetType(unit, type) }
+    override fun fxSetParam(unit: Int, index: Int, value: Float) { NativeBridge.fxSetParam(unit, index, value) }
+    override fun fxSetReturn(unit: Int, db: Float) { NativeBridge.fxSetReturn(unit, db) }
+    override fun fxSelectUnit(unit: Int) { NativeBridge.fxSelectUnit(unit) }
+    override fun mixerMeters(bank: Int): FloatArray = NativeBridge.mixerMeters(bank)
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -271,6 +293,15 @@ object FakeBackend : Mk2Backend {
     override fun songRemove(pos: Int) {}
     override fun songSet(pos: Int, seq: Int, reps: Int) {}
     override fun exportWav(what: String, loops: Int) {}
+    override fun mixSetVol(slot: Int, db: Float) {}
+    override fun mixSetPan(slot: Int, pan: Float) {}
+    override fun mixSetSend(slot: Int, bus: Int, amount: Float) {}
+    override fun mixSetSolo(slot: Int, on: Boolean) {}
+    override fun fxSetType(unit: Int, type: String) {}
+    override fun fxSetParam(unit: Int, index: Int, value: Float) {}
+    override fun fxSetReturn(unit: Int, db: Float) {}
+    override fun fxSelectUnit(unit: Int) {}
+    override fun mixerMeters(bank: Int): FloatArray = FakeData.meters(System.nanoTime() / 1_000_000L)
 }
 
 object FakeData {
@@ -501,6 +532,50 @@ object FakeData {
         val x = f.toFloat() / total
         val local = (x * 8f) % 1f
         (kotlin.math.exp(-local * 5f) * (0.65f + 0.35f * kotlin.math.abs(kotlin.math.sin(x * 900f))) + 0.05f).coerceIn(0f, 1f)
+    }
+
+    /** 22 medidores falsos (16 pads, A L/R, B L/R, MST L/R) con movimiento según [ms]. */
+    fun meters(ms: Long): FloatArray = FloatArray(22) { i ->
+        val t = ms / 1000.0
+        val base = if (i < 16) 0.75 - (i % 8) * 0.07 else 0.5
+        val wob = 0.5 + 0.5 * kotlin.math.sin(t * (2.0 + i * 0.37) + i)
+        (base * wob * wob).toFloat().coerceIn(0f, 1.2f)
+    }
+
+    private val fxNames = mapOf(
+        "off" to "OFF", "delay" to "DELAY", "reverb" to "REVERB", "filter" to "FILTER", "vinyl" to "VINYL", "comp" to "COMP",
+    )
+
+    /**
+     * statusJson del mixer para el modo [mode] ("mixer" o "fx"): banco A, pad 6 seleccionado, un mute, un solo opcional;
+     * FX A = REVERB, FX B = DELAY (TIME escalonado) y MASTER = FILTER (TYPE escalonado).
+     */
+    fun mixerStatusJson(mode: String = "mixer", anySolo: Boolean = false, fxUnit: Int = 0): String {
+        val ch = (0 until 16).joinToString(",") { i ->
+            val vol = when (i) { 0 -> -4.0; 1 -> -7.5; 2 -> -60.0; 4 -> -10.0; 5 -> 0.0; 9 -> 3.0; 12 -> -2.0; else -> -6.0 - (i % 4) }
+            val pan = when (i) { 4 -> -0.4; 5 -> 0.55; 10 -> 0.3; else -> 0.0 }
+            val sa = if (i % 3 == 0) 0.25 else if (i == 5) 0.6 else 0.0
+            val sb = if (i == 1 || i == 4) 0.4 else 0.0
+            "{\"vol\":$vol,\"pan\":$pan,\"sa\":$sa,\"sb\":$sb,\"solo\":${anySolo && i == 1}}"
+        }
+        fun fx(unit: String, type: String, p: String, pn: String, pv: String, steps: String, mix: Double, ret: Double, pl: String = "[[],[],[],[]]") =
+            "{\"unit\":\"$unit\",\"type\":\"$type\",\"name\":\"${fxNames[type]}\",\"p\":$p,\"pn\":$pn,\"pv\":$pv," +
+                "\"steps\":$steps,\"pl\":$pl,\"mix\":$mix,\"ret\":$ret}"
+        val fxs = listOf(
+            fx("A", "reverb", "[0.5,0.4,0.1,0.8]", "[\"SIZE\",\"DAMP\",\"PRE\",\"WIDTH\"]", "[\"2.1s\",\"40%\",\"20ms\",\"80%\"]", "[0,0,0,0]", 1.0, 0.0),
+            fx("B", "delay", "[0.44,0.35,0.6,0.5]", "[\"TIME\",\"FDBK\",\"TONE\",\"PING\"]", "[\"1/8\",\"33%\",\"8.2k\",\"50%\"]", "[10,0,0,0]", 1.0, -3.0,
+                "[[\"1/32\",\"1/16T\",\"1/16\",\"1/8T\",\"1/8\",\"1/8D\",\"1/4\",\"1/4D\",\"1/2\",\"1 BAR\"],[],[],[]]"),
+            fx("M", "filter", "[0.62,0.3,0.0,0.43]", "[\"CUT\",\"RES\",\"TYPE\",\"LFO\"]", "[\"2.4k\",\"3.1\",\"LP\",\"1/2\"]", "[0,0,3,8]", 0.8, -4.0,
+                "[[],[],[\"LP\",\"BP\",\"HP\"],[\"OFF\",\"4 BAR\",\"2 BAR\",\"1 BAR\",\"1/2\",\"1/4\",\"1/8\",\"1/16\"]]"),
+        ).joinToString(",")
+        val title = if (mode == "fx") "FX" else "MIXER"
+        val mutes = (0 until 16).joinToString(",") { (it == 2).toString() }
+        return """
+        {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,
+         "page":{"mode":"$mode","title":"$title","focus":0,"modeMenu":false,"fields":[]},
+         "selectedSlot":5,"padMutes":[$mutes],"stripMode":"focus","levels16":false,"lcdPalette":0,
+         "mixer":{"anySolo":$anySolo,"fxUnit":$fxUnit,"ch":[$ch],"fx":[$fxs]}}
+        """.trimIndent()
     }
 
     val kit = listOf(

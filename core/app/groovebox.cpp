@@ -42,7 +42,7 @@ std::int64_t nowNs() {
 const char* controlsHelp() {
     return "Controles (MK2, canal 1):\n"
            "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
-           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 13 MACH .. 16 AJUSTES); el LCD muestra el mapa\n"
+           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 9 MIXER .. 13 MACH, 14 FX .. 16 AJUSTES); el LCD muestra el mapa\n"
            "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
            "  BROWSE          jog = mueve (SHIFT o jog pulsado +-8); pulsar jog (al soltar) = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
            "                  carga el proyecto); SHIFT + pulsar jog = preescucha on/off; < > = carpeta padre / entra;\n"
@@ -77,13 +77,13 @@ const char* controlsHelp() {
 
 const char* modeId(Mode m) {
     static const char* const n[kModeCount] = {"main",  "sample", "recin",     "browse",   "program", "seq",     "step",
-                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings", "machine"};
+                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings", "machine", "fx"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "main";
 }
 const char* modeTitle(Mode m) {
     static const char* const n[kModeCount] = {"MAIN", "SAMPLE", "REC IN",   "BROWSE",     "PROGRAM",  "SEQ EDIT", "STEP SEQ",
-                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS", "MACHINE"};
+                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS", "MACHINE", "FX"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "MAIN";
 }
@@ -518,7 +518,7 @@ struct Ctl {
     int volDb = 0;
     // Paginas y pads
     Mode mode = Mode::Main, prevMode = Mode::Main;
-    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune)
+    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune; MIXER: vol)
     int selectedSlot = 0;
     StripMode strip = StripMode::Tune;
     bool levels16 = false;
@@ -536,7 +536,12 @@ struct Ctl {
     bool modeHeld = false, modeUsed = false, copyHeld = false, tuneHeld = false, eraseHeld = false;
     int copyA = -1;
     int lastTuneMsg = 1000;
-    std::array<bool, kSlots> muted{};
+    std::array<bool, kSlots> muted{};  // mute del usuario (lo que se guarda y se muestra)
+    // Mezclador y FX (M6-B). El solo no se guarda; effMute = ultimo mute EFECTIVO enviado al Engine.
+    std::array<bool, kSlots> solo{}, effMute{};
+    int fxUnit = 0;                        // unidad que muestra la pagina FX (0 A, 1 B, 2 MST)
+    FxParams fx[kFxUnits];                 // las 3 unidades (resetCtl pone A = REVERB, B = DELAY, MST = OFF)
+    float retDb[2] = {0.0f, 0.0f};         // retornos de los buses A y B
     ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
     // Jog pulsado (nota 111): mantenerlo y girar = paso grueso; "pulsar" actua AL SOLTAR y solo si no se giro.
     bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
@@ -609,7 +614,8 @@ struct PageSnap {
     bool levels16 = false, tuneHeld = false, copyHeld = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
-    std::array<bool, kSlots> muted{}, noteOn{};
+    std::array<bool, kSlots> muted{}, noteOn{}, solo{};
+    bool anySolo = false;
     PadParams selParams;
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
@@ -684,6 +690,9 @@ struct Groovebox::Impl {
         ctl = Ctl{};
         ctl.bpm = opt.bpm > 0.0 ? opt.bpm : kDefaultTempo;
         ctl.lastPressure.fill(-1);
+        ctl.fx[0] = fxDefaults(FxType::Reverb);  // como Engine::prepare
+        ctl.fx[1] = fxDefaults(FxType::Delay);
+        ctl.fx[2] = FxParams();
         for (int i = 0; i < kSequenceCount; ++i) {
             char nm[16];
             std::snprintf(nm, sizeof nm, "SEQ%02d", i + 1);
@@ -696,6 +705,8 @@ struct Groovebox::Impl {
         if (opt.bpm > 0.0) engine.setTempo(opt.bpm);
         engine.setMetronome(ClickMode::RecOnly, true);  // como la MPC: click al grabar y en la cuenta previa
         applyMachineDefaults();
+        std::lock_guard<std::mutex> lk(ctlMu);
+        applyFxAllLocked();  // Engine::prepare restablece los FX: se vuelven a aplicar los de ctl
     }
 
     // ---- Audio ----
@@ -1182,6 +1193,234 @@ struct Groovebox::Impl {
         PadParams& p = padParams[static_cast<size_t>(slot)];
         f(p);
         engine.sampler().setPadParams(slot, p);
+    }
+
+    // ---- Mezclador, SOLO y FX (M6-B; ctlMu) ----
+    bool anySoloLocked() const {
+        for (bool b : ctl.solo)
+            if (b) return true;
+        return false;
+    }
+    // Mute efectivo = mute del usuario o (hay algun solo y este slot no lo tiene). Solo se envia al Engine lo que cambia.
+    void refreshMutesLocked() {
+        const bool any = anySoloLocked();
+        for (int i = 0; i < kSlots; ++i) {
+            const auto k = static_cast<size_t>(i);
+            const bool eff = ctl.muted[k] || (any && !ctl.solo[k]);
+            if (eff != ctl.effMute[k]) {
+                ctl.effMute[k] = eff;
+                engine.setSlotMute(i, eff);
+            }
+        }
+    }
+    void setMuteLocked(int slot, bool m) {
+        if (slot < 0 || slot >= kSlots) return;
+        ctl.muted[static_cast<size_t>(slot)] = m;
+        refreshMutesLocked();
+        say(std::string(m ? "MUTE " : "UNMUTE ") + slotLabel(slot));
+    }
+    void setSoloLocked(int slot, bool on) {
+        if (slot < 0 || slot >= kSlots) return;
+        ctl.solo[static_cast<size_t>(slot)] = on;
+        refreshMutesLocked();
+        say(std::string(on ? "SOLO " : "UNSOLO ") + slotLabel(slot));
+    }
+    void selectChannelLocked(int slot) {  // ch de MIXER: el banco visible sigue al canal
+        slot = std::min(std::max(slot, 0), kSlots - 1);
+        ctl.selectedSlot = slot;
+        if (slot / kPadsPerBank != bank.load()) setBankLocked(slot / kPadsPerBank);
+    }
+    // PadParams de MIXER por editPad (el mismo camino que PROGRAM).
+    void mixVolLocked(int slot, float db) {
+        editPad(slot, [&](PadParams& q) { q.gainDb = std::min(6.0f, std::max(-60.0f, std::round(db * 10.0f) / 10.0f)); });
+    }
+    void mixPanLocked(int slot, float pan) {
+        editPad(slot, [&](PadParams& q) { q.pan = std::min(1.0f, std::max(-1.0f, std::round(pan * 50.0f) / 50.0f)); });
+    }
+    void mixSendLocked(int slot, int bus, float v) {
+        v = std::min(1.0f, std::max(0.0f, std::round(v * 100.0f) / 100.0f));
+        editPad(slot, [&](PadParams& q) { (bus == 0 ? q.sendA : q.sendB) = v; });
+    }
+
+    void applyFxAllLocked() {
+        for (int u = 0; u < kFxUnits; ++u) engine.setFx(u, ctl.fx[u]);
+        engine.setBusReturnDb(0, ctl.retDb[0]);
+        engine.setBusReturnDb(1, ctl.retDb[1]);
+    }
+    static const char* fxUnitName(int u) {
+        static const char* const n[kFxUnits] = {"A", "B", "MST"};
+        return n[std::min(std::max(u, 0), kFxUnits - 1)];
+    }
+    // Cambiar de tipo carga los valores de arranque del tipo y conserva el mix.
+    void setFxTypeLocked(int u, FxType t) {
+        if (u < 0 || u >= kFxUnits) return;
+        FxParams np = fxDefaults(t);
+        np.mix = ctl.fx[u].mix;
+        ctl.fx[u] = np;
+        engine.setFx(u, np);
+        say(std::string("FX ") + fxUnitName(u) + ": " + fxTypeName(t));
+    }
+    // index 0..3 = p, 4 = mix. Los escalonados se ajustan al paso mas cercano.
+    void setFxParamLocked(int u, int index, float v) {
+        if (u < 0 || u >= kFxUnits || index < 0 || index > kFxParams) return;
+        v = !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+        FxParams np = ctl.fx[u];
+        if (index == kFxParams) {
+            np.mix = v;
+        } else {
+            const int n = fxParamSteps(np.type, index);
+            if (n > 1) v = static_cast<float>(std::lround(static_cast<double>(v) * (n - 1))) / static_cast<float>(n - 1);
+            np.p[index] = v;
+        }
+        ctl.fx[u] = np;
+        engine.setFx(u, np);
+    }
+    void stepFxParamLocked(int u, int i, int d, Gran g) {
+        const FxParams cur = ctl.fx[u];
+        const int n = fxParamSteps(cur.type, i);
+        float v;
+        if (n > 1) {  // escalonado: de paso en paso (el grueso salta 4)
+            const int idx = std::min(std::max(static_cast<int>(std::lround(cur.p[i] * (n - 1))) + enumStep(d, g), 0), n - 1);
+            v = static_cast<float>(idx) / static_cast<float>(n - 1);
+        } else {
+            const int pm = static_cast<int>(std::lround(cur.p[i] * 1000.0f)) + d * pick(g, 20, 5, 100);
+            v = static_cast<float>(std::min(std::max(pm, 0), 1000)) / 1000.0f;
+        }
+        setFxParamLocked(u, i, v);
+    }
+    // A/B: retorno del bus en dB; MASTER: vol master (entero, -40..+6).
+    void setFxReturnLocked(int u, float db) {
+        if (u == 2) {
+            setVolDb(static_cast<int>(std::lround(db)));
+        } else if (u == 0 || u == 1) {
+            ctl.retDb[u] = std::min(6.0f, std::max(-60.0f, std::round(db * 10.0f) / 10.0f));
+            engine.setBusReturnDb(u, ctl.retDb[u]);
+        }
+    }
+    float fxReturnLocked(int u) const { return u == 2 ? static_cast<float>(ctl.volDb) : ctl.retDb[u == 1 ? 1 : 0]; }
+
+    // Pagina MIXER: canal (el pad seleccionado) con vol, pan, envios, mute y solo.
+    void mixerFields(std::vector<Field>& f) {
+        const int s = ctl.selectedSlot;
+        const PadParams p = padParams[static_cast<size_t>(s)];
+        {
+            Field x = mk("ch", "Ch", slotLabel(s));
+            x.adjust = [this](int d, Gran g) { selectChannelLocked(ctl.selectedSlot + d * pick(g, 1, 1, 16)); };
+            x.norm = [this](double v) { selectChannelLocked(std::min(kSlots - 1, static_cast<int>(v * kSlots))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("vol", "Vol", fmt("%+.1fdB", p.gainDb));
+            x.adjust = [this, s](int d, Gran g) {
+                mixVolLocked(s, padParams[static_cast<size_t>(s)].gainDb + static_cast<float>(d) * pick(g, 1.0f, 0.1f, 10.0f));
+            };
+            x.setDefault = [this, s] { mixVolLocked(s, 0.0f); };
+            x.norm = [this, s](double v) { mixVolLocked(s, static_cast<float>(std::round(-60.0 + v * 66.0))); };
+            f.push_back(std::move(x));
+        }
+        {
+            const int u = static_cast<int>(std::lround(p.pan * 50.0));
+            Field x = mk("pan", "Pan", u == 0 ? std::string("C") : (u < 0 ? "L" : "R") + std::to_string(std::abs(u)));
+            x.adjust = [this, s](int d, Gran g) {
+                const int cu = static_cast<int>(std::lround(padParams[static_cast<size_t>(s)].pan * 50.0));
+                mixPanLocked(s, static_cast<float>(std::min(50, std::max(-50, cu + d * pick(g, 2, 1, 20)))) / 50.0f);
+            };
+            x.setDefault = [this, s] { mixPanLocked(s, 0.0f); };
+            x.norm = [this, s](double v) { mixPanLocked(s, static_cast<float>(std::round(-50.0 + v * 100.0)) / 50.0f); };
+            f.push_back(std::move(x));
+        }
+        auto sendField = [&](const char* id, const char* label, int bus) {
+            const float cur = bus == 0 ? p.sendA : p.sendB;
+            Field x = mk(id, label, fmt("%.0f%%", static_cast<double>(cur) * 100.0));
+            x.adjust = [this, s, bus](int d, Gran g) {
+                const PadParams& q = padParams[static_cast<size_t>(s)];
+                const int pc = static_cast<int>(std::lround((bus == 0 ? q.sendA : q.sendB) * 100.0f)) + d * pick(g, 5, 1, 25);
+                mixSendLocked(s, bus, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
+            };
+            x.setDefault = [this, s, bus] { mixSendLocked(s, bus, 0.0f); };
+            x.norm = [this, s, bus](double v) { mixSendLocked(s, bus, static_cast<float>(v)); };
+            return x;
+        };
+        f.push_back(sendField("snda", "SndA", 0));
+        f.push_back(sendField("sndb", "SndB", 1));
+        {
+            Field x = mk("mute", "Mute", ctl.muted[static_cast<size_t>(s)] ? "ON" : "OFF");
+            x.adjust = [this, s](int d, Gran) { setMuteLocked(s, d > 0); };
+            x.setDefault = [this, s] { setMuteLocked(s, false); };
+            x.enter = [this, s] { setMuteLocked(s, !ctl.muted[static_cast<size_t>(s)]); };
+            x.norm = [this, s](double v) { setMuteLocked(s, v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("solo", "Solo", ctl.solo[static_cast<size_t>(s)] ? "ON" : "OFF");
+            x.adjust = [this, s](int d, Gran) { setSoloLocked(s, d > 0); };
+            x.setDefault = [this, s] { setSoloLocked(s, false); };
+            x.enter = [this, s] { setSoloLocked(s, !ctl.solo[static_cast<size_t>(s)]); };
+            x.norm = [this, s](double v) { setSoloLocked(s, v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    // Pagina FX: la unidad con foco (A, B o MASTER), su tipo, 4 parametros, mix y retorno (en MASTER, el vol master).
+    void fxFields(std::vector<Field>& f) {
+        const int u = std::min(std::max(ctl.fxUnit, 0), kFxUnits - 1);
+        const FxParams fp = ctl.fx[u];
+        const double bpm = currentBpm(clock());
+        {
+            Field x = mk("unit", "Unit", fxUnitName(u));
+            x.adjust = [this](int d, Gran g) { ctl.fxUnit = std::min(std::max(ctl.fxUnit + enumStep(d, g), 0), kFxUnits - 1); };
+            x.setDefault = [this] { ctl.fxUnit = 0; };
+            x.norm = [this](double v) { ctl.fxUnit = std::min(kFxUnits - 1, static_cast<int>(v * kFxUnits)); };
+            f.push_back(std::move(x));
+        }
+        {
+            constexpr int kTypes = static_cast<int>(FxType::Comp) + 1;
+            Field x = mk("type", "Type", fxTypeName(fp.type));
+            x.adjust = [this, u](int d, Gran g) {
+                const int t = std::min(std::max(static_cast<int>(ctl.fx[u].type) + enumStep(d, g), 0), kTypes - 1);
+                setFxTypeLocked(u, static_cast<FxType>(t));
+            };
+            x.setDefault = [this, u] { setFxTypeLocked(u, u == 0 ? FxType::Reverb : (u == 1 ? FxType::Delay : FxType::Off)); };
+            x.norm = [this, u](double v) {
+                setFxTypeLocked(u, static_cast<FxType>(std::min(kTypes - 1, static_cast<int>(v * kTypes))));
+            };
+            f.push_back(std::move(x));
+        }
+        for (int i = 0; i < kFxParams; ++i) {
+            const std::string nm = fxParamName(fp.type, i);
+            const bool ok = fp.type != FxType::Off && !nm.empty();
+            const char id[3] = {'p', static_cast<char>('1' + i), 0};
+            Field x = mk(id, ok ? nm.c_str() : "-", ok ? fxParamText(fp.type, i, fp.p[i], bpm) : std::string("-"), ok);
+            if (ok) {
+                x.adjust = [this, u, i](int d, Gran g) { stepFxParamLocked(u, i, d, g); };
+                x.setDefault = [this, u, i] { setFxParamLocked(u, i, fxDefaults(ctl.fx[u].type).p[i]); };
+                x.norm = [this, u, i](double v) { setFxParamLocked(u, i, static_cast<float>(v)); };
+            }
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("mix", "Mix", fmt("%.0f%%", static_cast<double>(fp.mix) * 100.0));
+            x.adjust = [this, u](int d, Gran g) {
+                const int pc = static_cast<int>(std::lround(ctl.fx[u].mix * 100.0f)) + d * pick(g, 5, 1, 25);
+                setFxParamLocked(u, kFxParams, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
+            };
+            x.setDefault = [this, u] { setFxParamLocked(u, kFxParams, 1.0f); };
+            x.norm = [this, u](double v) { setFxParamLocked(u, kFxParams, static_cast<float>(v)); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("ret", u == 2 ? "Vol" : "Ret", fmt("%+.1fdB", static_cast<double>(fxReturnLocked(u))));
+            x.adjust = [this, u](int d, Gran g) {
+                if (u == 2) setFxReturnLocked(2, static_cast<float>(ctl.volDb + d * pick(g, 1, 1, 10)));
+                else setFxReturnLocked(u, ctl.retDb[u] + static_cast<float>(d) * pick(g, 1.0f, 0.1f, 10.0f));
+            };
+            x.setDefault = [this, u] { setFxReturnLocked(u, 0.0f); };
+            x.norm = [this, u](double v) {
+                if (u == 2) setFxReturnLocked(2, static_cast<float>(std::round(-40.0 + v * 46.0)));
+                else setFxReturnLocked(u, static_cast<float>(std::round(-60.0 + v * 66.0)));
+            };
+            f.push_back(std::move(x));
+        }
     }
 
     static Field mk(const char* id, const char* label, std::string value, bool editable = true) {
@@ -1972,14 +2211,20 @@ struct Groovebox::Impl {
         MachineParams gm;
         std::array<bool, kSlots> mut{};
         int volDb = 0;
+        FxParams fxu[kFxUnits];
+        float retDb[2] = {0.0f, 0.0f};
         std::string proj, dir;
         std::vector<SongStep> song;
         {
             std::lock_guard<std::mutex> lk(ctlMu);
             pads = padParams;
             gm = ctl.mach;
-            mut = ctl.muted;
+            for (int i = 0; i < kSlots; ++i)  // mutes EFECTIVOS (con solo)
+                mut[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(i)] || (anySoloLocked() && !ctl.solo[static_cast<size_t>(i)]);
             volDb = ctl.volDb;
+            for (int u = 0; u < kFxUnits; ++u) fxu[u] = ctl.fx[u];
+            retDb[0] = ctl.retDb[0];
+            retDb[1] = ctl.retDb[1];
             song = ctl.song;
             dir = projDir;
             proj = sanitizeProjectName(!curProject.empty() ? curProject : (autoName.empty() ? std::string("PROJ") : autoName));
@@ -2049,6 +2294,9 @@ struct Groovebox::Impl {
         }
         for (int i = 0; i < kSlots; ++i)
             if (mut[static_cast<size_t>(i)]) eng->setSlotMute(i, true);
+        for (int u = 0; u < kFxUnits; ++u) eng->setFx(u, fxu[u]);  // despues de prepare (que restablece los FX)
+        eng->setBusReturnDb(0, retDb[0]);
+        eng->setBusReturnDb(1, retDb[1]);
         eng->setTempo(st.tempo);
         eng->setMetronome(ClickMode::Off, false);
         eng->loadBank(sbank);
@@ -3557,6 +3805,8 @@ struct Groovebox::Impl {
         if (m == Mode::Main) mainFields(f);
         else if (m == Mode::Program) programFields(f);
         else if (m == Mode::Machine) machineFields(f);
+        else if (m == Mode::Mixer) mixerFields(f);
+        else if (m == Mode::Fx) fxFields(f);
         else if (m == Mode::SampleEdit) sampleFields(f);
         else if (m == Mode::RecIn) recFields(f);
         else if (m == Mode::SeqEdit) seqFields(f);
@@ -3594,7 +3844,7 @@ struct Groovebox::Impl {
     static bool accelField(const std::string& id) {
         static const char* const k[] = {"tempo", "swing", "vol",  "rate",   "outlp", "outq", "drive", "tune",  "pan",
                                         "atk",   "dec",   "rel",  "sus",    "start", "end",  "velsens", "cutoff", "reso",
-                                        "fenv",  "fdecay"};
+                                        "fenv",  "fdecay", "snda", "sndb"};
         for (const char* c : k)
             if (id == c) return true;
         return false;
@@ -3651,10 +3901,7 @@ struct Groovebox::Impl {
     // ---- Pads: mute, copia, borrado, afinacion ----
     void toggleMute(int slot) {
         if (slot < 0 || slot >= kSlots) return;
-        const bool m = !ctl.muted[static_cast<size_t>(slot)];
-        ctl.muted[static_cast<size_t>(slot)] = m;
-        engine.setSlotMute(slot, m);
-        say(std::string(m ? "MUTE " : "UNMUTE ") + slotLabel(slot));
+        setMuteLocked(slot, !ctl.muted[static_cast<size_t>(slot)]);
     }
     void copyPad(int slot) {
         if (ctl.copyA < 0) {
@@ -4296,6 +4543,35 @@ struct Groovebox::Impl {
         rt.msgUntil = now + ms * kMs;
     }
 
+    // Datos del LCD de MIXER (16 faders del banco visible) y de FX (ctlMu).
+    void fillMixerLcdLocked(PageSnap& ps) {
+        const int bk = bank.load();
+        lcdc::Model& m = ps.sm;
+        for (int i = 0; i < 16; ++i) {
+            const auto k = static_cast<size_t>(i);
+            const auto slot = static_cast<size_t>(bk * kPadsPerBank + i);
+            const PadParams& p = padParams[slot];
+            m.mxVol[k] = static_cast<std::uint8_t>(std::min(std::max(std::lround((p.gainDb + 60.0f) / 66.0f * 100.0f), 0L), 100L));
+            m.mxPan[k] = static_cast<std::int8_t>(std::min(std::max(std::lround(p.pan * 100.0f), -100L), 100L));
+            m.mxSa[k] = static_cast<std::uint8_t>(std::min(std::max(std::lround(p.sendA * 100.0f), 0L), 100L));
+            m.mxSb[k] = static_cast<std::uint8_t>(std::min(std::max(std::lround(p.sendB * 100.0f), 0L), 100L));
+            m.mxFlag[k] = static_cast<std::uint8_t>((ctl.muted[slot] ? 1 : 0) | (ctl.solo[slot] ? 2 : 0));
+        }
+        m.mxSel = ctl.selectedSlot / kPadsPerBank == bk ? ctl.selectedSlot % kPadsPerBank : -1;
+        m.titleLeft = std::string("MIXER ") + static_cast<char>('A' + bk);
+        m.titleRight = slotLabel(ctl.selectedSlot) + " " + nameAt(ctl.selectedSlot);
+    }
+    void fillFxLcdLocked(PageSnap& ps) {
+        const int u = std::min(std::max(ctl.fxUnit, 0), kFxUnits - 1);
+        const FxParams& fp = ctl.fx[u];
+        lcdc::Model& m = ps.sm;
+        for (int i = 0; i < kFxParams; ++i)
+            m.fxBar[static_cast<size_t>(i)] =
+                fp.type == FxType::Off ? 0 : static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[i] * 100.0f), 0L), 100L));
+        m.titleLeft = std::string("FX ") + fxUnitName(u) + ": " + fxTypeName(fp.type);
+        m.titleRight.clear();
+    }
+
     void snapshotPage(PageSnap& ps) {
         std::lock_guard<std::mutex> lk(ctlMu);
         ps.view = view();
@@ -4311,6 +4587,10 @@ struct Groovebox::Impl {
         ps.recThreshDb = ctl.rp.threshDb;
         ps.recDevIdx = std::min(std::max(ctl.rp.devIdx, 0), static_cast<int>(recDevListLocked().size()) - 1);
         ps.muted = ctl.muted;
+        ps.solo = ctl.solo;
+        ps.anySolo = anySoloLocked();
+        if (ctl.mode == Mode::Mixer) fillMixerLcdLocked(ps);
+        if (ctl.mode == Mode::Fx) fillFxLcdLocked(ps);
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
         ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
         if (ctl.confirm.kind != 0) {
@@ -4374,6 +4654,8 @@ struct Groovebox::Impl {
         if (!has) return Rgb{};
         if (ps.muted[static_cast<size_t>(bk * 16 + p)]) return scaled(hue, 0.04f);
         if (v.flash) return scaled(hue, 0.35f + 0.65f * static_cast<float>(v.vel) / 127.0f);
+        if (ps.view.mode == Mode::Mixer && ps.anySolo)  // MIXER: los pads no soleados, atenuados (el mute del usuario manda)
+            return scaled(hue, ps.solo[static_cast<size_t>(bk * 16 + p)] ? 0.6f : 0.08f);
         return scaled(hue, ps.view.mode == Mode::PadMute ? 0.6f : 0.25f);
     }
 
@@ -4630,6 +4912,16 @@ struct Groovebox::Impl {
             m.sgLines = ps.sm.sgLines;
             m.sgSel = ps.sm.sgSel;
             m.sgPlay = ps.sm.sgPlay;
+        } else if (m.mode == Mode::Mixer || m.mode == Mode::Fx) {
+            m.titleLeft = ps.sm.titleLeft;
+            m.titleRight = ps.sm.titleRight;
+            m.mxVol = ps.sm.mxVol;
+            m.mxPan = ps.sm.mxPan;
+            m.mxSa = ps.sm.mxSa;
+            m.mxSb = ps.sm.mxSb;
+            m.mxFlag = ps.sm.mxFlag;
+            m.mxSel = ps.sm.mxSel;
+            m.fxBar = ps.sm.fxBar;
         } else {
             m.titleLeft = ps.view.title;
         }
@@ -4801,6 +5093,28 @@ struct Groovebox::Impl {
             }
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             for (int i = 0; i < kSlots; ++i) s.slotMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(i)];
+            {
+                MixerStatus& mx = s.mixer;
+                mx.anySolo = anySoloLocked();
+                mx.fxUnit = std::min(std::max(ctl.fxUnit, 0), kFxUnits - 1);
+                const int bk = bank.load();
+                for (int i = 0; i < 16; ++i) {
+                    const auto slot = static_cast<size_t>(bk * kPadsPerBank + i);
+                    const PadParams& p = padParams[slot];
+                    MixerChStatus& c = mx.ch[static_cast<size_t>(i)];
+                    c.vol = p.gainDb;
+                    c.pan = p.pan;
+                    c.sendA = p.sendA;
+                    c.sendB = p.sendB;
+                    c.solo = ctl.solo[slot];
+                }
+                for (int u = 0; u < kFxUnits; ++u) {
+                    FxUnitStatus& x = mx.fx[static_cast<size_t>(u)];
+                    x.unit = u;
+                    x.fx = ctl.fx[u];
+                    x.ret = fxReturnLocked(u);
+                }
+            }
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
             s.project.dirty = dirtyLocked();
@@ -5492,7 +5806,16 @@ struct Groovebox::Impl {
             f.d(p.filterEnvAmt);
             f.d(p.filterEnvDecayMs);
             f.u(static_cast<std::uint64_t>(p.machine + 1));
+            f.d(p.sendA);
+            f.d(p.sendB);
         }
+        for (const FxParams& u : ctl.fx) {
+            f.u(static_cast<std::uint64_t>(u.type));
+            for (float v : u.p) f.d(v);
+            f.d(u.mix);
+        }
+        f.d(ctl.retDb[0]);
+        f.d(ctl.retDb[1]);
         return f.h;
     }
     bool dirtyLocked() { return computeSigLocked() != savedSig; }
@@ -5521,6 +5844,9 @@ struct Groovebox::Impl {
         d.oct = ctl.oct;
         d.levels16Type = static_cast<int>(ctl.lv16);
         d.volumeDb = ctl.volDb;
+        for (int u = 0; u < kFxUnits; ++u) d.fx[static_cast<size_t>(u)] = ctl.fx[u];
+        d.retDb[0] = ctl.retDb[0];
+        d.retDb[1] = ctl.retDb[1];
         d.machine = ctl.mach;
         {
             std::lock_guard<std::mutex> lk(smpMu);
@@ -5675,11 +6001,13 @@ struct Groovebox::Impl {
         }
         std::array<bool, kSlots> mu{};
         for (int m : d.mutes) mu[static_cast<size_t>(m)] = true;
-        for (int i = 0; i < kSlots; ++i) {
-            const auto k = static_cast<size_t>(i);
-            if (ctl.muted[k] != mu[k]) engine.setSlotMute(i, mu[k]);
-            ctl.muted[k] = mu[k];
-        }
+        ctl.muted = mu;
+        ctl.solo.fill(false);  // el solo no se guarda: un proyecto nuevo empieza sin solos
+        refreshMutesLocked();
+        for (int u = 0; u < kFxUnits; ++u) ctl.fx[u] = d.fx[static_cast<size_t>(u)];
+        ctl.retDb[0] = d.retDb[0];
+        ctl.retDb[1] = d.retDb[1];
+        applyFxAllLocked();
         ctl.confirm = ConfirmState();
     }
 
@@ -6014,6 +6342,58 @@ void Groovebox::pressEnter() {
 void Groovebox::toggleSlotMute(int slot) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->toggleMute(slot);
+}
+void Groovebox::mixSetVol(int slot, float db) {
+    if (slot < 0 || slot >= kSlots) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->mixVolLocked(slot, db);
+}
+void Groovebox::mixSetPan(int slot, float pan) {
+    if (slot < 0 || slot >= kSlots) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->mixPanLocked(slot, pan);
+}
+void Groovebox::mixSetSend(int slot, int bus, float amount) {
+    if (slot < 0 || slot >= kSlots || (bus != 0 && bus != 1)) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->mixSendLocked(slot, bus, amount);
+}
+void Groovebox::mixSetSolo(int slot, bool on) {
+    if (slot < 0 || slot >= kSlots) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setSoloLocked(slot, on);
+}
+void Groovebox::fxSetType(int unit, FxType type) {
+    if (unit < 0 || unit >= kFxUnits || static_cast<int>(type) > static_cast<int>(FxType::Comp)) return;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setFxTypeLocked(unit, type);
+}
+bool Groovebox::fxSetTypeById(int unit, const std::string& id) {
+    FxType t;
+    if (unit < 0 || unit >= kFxUnits || !fxTypeFromId(id, t)) return false;
+    fxSetType(unit, t);
+    return true;
+}
+void Groovebox::fxSetParam(int unit, int index, float value) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setFxParamLocked(unit, index, value);
+}
+void Groovebox::fxSetReturn(int unit, float db) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setFxReturnLocked(unit, db);
+}
+void Groovebox::fxSelectUnit(int unit) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.fxUnit = std::min(std::max(unit, 0), kFxUnits - 1);
+}
+void Groovebox::mixerMeters(int bank, float* out22) const {
+    if (!out22) return;
+    const int b = std::min(std::max(bank, 0), kBanks - 1);
+    for (int i = 0; i < 16; ++i) out22[i] = p_->engine.slotMeter(b * kPadsPerBank + i);
+    for (int u = 0; u < kFxUnits; ++u) {
+        out22[16 + u * 2] = p_->engine.fxMeter(u, 0);
+        out22[17 + u * 2] = p_->engine.fxMeter(u, 1);
+    }
 }
 void Groovebox::setLcdPalette(int palette) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

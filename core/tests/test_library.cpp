@@ -363,7 +363,7 @@ TEST(project_save_load_roundtrip_exact) {
     CHECK(o.scale == 5 && o.root == 7 && o.oct == -1 && o.levels16Type == 1 && o.volumeDb == -6);
     CHECK(o.mutes == d.mutes);
     CHECK_EQ(o.version, kProjectVersion);
-    CHECK_EQ(o.version, 3);
+    CHECK_EQ(o.version, 4);
     CHECK(o.seqs[5].bars == 16 && o.seqs[5].name == "bass" && o.seqs[5].events.size() == 1 && o.seqs[5].events[0].tick == 4000);
     CHECK(o.currentSeq == 5 && o.songMode && o.songLoop && o.song.size() == 2 && o.song[1].first == 5 && o.song[0].second == 2);
     CHECK(o.machine.preset == 1 && o.machine.rate == 26040.0f && o.machine.bits == 12 &&
@@ -431,7 +431,7 @@ TEST(project_corrupt_inputs_are_rejected_with_a_message) {
     CHECK(!loadProjectDir(dir, "p", o, err));
     // version futura
     std::string t = good;
-    t.replace(t.find("\"version\": 3"), 12, "\"version\": 99");
+    t.replace(t.find("\"version\": 4"), 12, "\"version\": 99");
     writeAll(t);
     CHECK(!loadProjectDir(dir, "p", o, err));
     // ruta con ..
@@ -500,7 +500,7 @@ TEST(project_machine_v2_roundtrip_all_presets_and_custom_fields) {
     // El JSON lleva el bloque y los ids de preset por pad
     ProjectData d = sampleProject();
     const std::string js = projectToJson(d);
-    CHECK(js.find("\"version\": 3") != std::string::npos);
+    CHECK(js.find("\"version\": 4") != std::string::npos);
     CHECK(js.find("\"machine\": {") != std::string::npos);
     CHECK(js.find("\"preset\": \"v1226\"") != std::string::npos);
     CHECK(js.find("\"machine\": \"global\"") != std::string::npos);
@@ -653,6 +653,7 @@ int main() {
     for (const auto& t : registry()) {
         const int before = g_failures;
         std::printf("[ RUN  ] %s\n", t.name);
+        std::fflush(stdout);
         t.fn();
         std::printf("[ %s ] %s\n", g_failures == before ? " OK " : "FAIL", t.name);
     }

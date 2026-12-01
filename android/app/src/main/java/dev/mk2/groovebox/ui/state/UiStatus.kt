@@ -69,6 +69,8 @@ data class UiStatus(
     val recIn: RecInInfo? = null,
     /** Bloque `seq` (secuenciador, NEXT SEQ y SONG); null si el núcleo no lo informa. El cabezal (`tick`) va aparte: [ParsedStatus.seqTick]. */
     val seq: SeqInfo? = null,
+    /** Bloque `mixer` (MIXER y FX); con valores por defecto seguros si el núcleo no lo informa. */
+    val mixer: MixerInfo = MixerInfo(),
 ) {
     /** Slot absoluto del último pad tocado o -1. */
     val lastSlot: Int get() = if (lastPad < 0) -1 else lastBank * 16 + lastPad
@@ -390,6 +392,90 @@ private fun parseSeq(o: JSONObject?): SeqInfo? {
     )
 }
 
+/** Canal del mixer (un pad del banco visible): [vol] en dB (-60..+6), [pan] -1..1, envíos [sa]/[sb] 0..1. */
+@androidx.compose.runtime.Immutable
+data class MixerChannel(
+    val vol: Float = 0f,
+    val pan: Float = 0f,
+    val sa: Float = 0f,
+    val sb: Float = 0f,
+    val solo: Boolean = false,
+)
+
+/**
+ * Unidad de FX (A, B o MASTER). [p] normalizados 0..1; [pn] nombres y [pv] textos de los 4 parámetros tal como los
+ * da el núcleo; [steps] > 0 = parámetro escalonado de N valores; [ret] en dB (en MASTER es el vol master).
+ */
+@androidx.compose.runtime.Immutable
+data class FxUnitInfo(
+    val unit: String = "A",
+    val type: String = "off",
+    val name: String = "OFF",
+    val p: List<Float> = List(4) { 0.5f },
+    val pn: List<String> = List(4) { "" },
+    val pv: List<String> = List(4) { "" },
+    val steps: List<Int> = List(4) { 0 },
+    /** Etiquetas de todos los pasos de cada parámetro escalonado (vacío si es continuo o el núcleo no las manda). */
+    val pl: List<List<String>> = List(4) { emptyList() },
+    val mix: Float = 1f,
+    val ret: Float = 0f,
+)
+
+/** Bloque `mixer` de statusJson: 16 canales del banco visible y las 3 unidades de FX (A, B, MASTER). */
+@androidx.compose.runtime.Immutable
+data class MixerInfo(
+    val anySolo: Boolean = false,
+    /** Unidad de FX que muestra la página FX (0 A, 1 B, 2 MASTER). */
+    val fxUnit: Int = 0,
+    val ch: List<MixerChannel> = List(16) { MixerChannel() },
+    val fx: List<FxUnitInfo> = listOf(FxUnitInfo("A"), FxUnitInfo("B"), FxUnitInfo("M")),
+) {
+    fun channel(i: Int): MixerChannel = ch.getOrElse(i) { MixerChannel() }
+    fun unit(i: Int): FxUnitInfo = fx.getOrElse(i) { FxUnitInfo() }
+}
+
+private fun parseMixer(o: JSONObject?): MixerInfo {
+    o ?: return MixerInfo()
+    fun JSONObject.f(k: String, d: Double): Float = optDouble(k, d).let { if (it.isNaN()) d.toFloat() else it.toFloat() }
+    val chA = o.optJSONArray("ch")
+    val ch = List(16) { i ->
+        val c = chA?.optJSONObject(i)
+        if (c == null) MixerChannel() else MixerChannel(
+            vol = c.f("vol", 0.0).coerceIn(-60f, 6f),
+            pan = c.f("pan", 0.0).coerceIn(-1f, 1f),
+            sa = c.f("sa", 0.0).coerceIn(0f, 1f),
+            sb = c.f("sb", 0.0).coerceIn(0f, 1f),
+            solo = c.optBoolean("solo"),
+        )
+    }
+    val fxA = o.optJSONArray("fx")
+    val ids = listOf("A", "B", "M")
+    val fx = List(3) { u ->
+        val f = fxA?.optJSONObject(u)
+        if (f == null) FxUnitInfo(ids[u]) else {
+            val pA = f.optJSONArray("p")
+            val nA = f.optJSONArray("pn")
+            val vA = f.optJSONArray("pv")
+            val sA = f.optJSONArray("steps")
+            val plA = f.optJSONArray("pl")
+            val type = f.optString("type", "off").lowercase().ifEmpty { "off" }
+            FxUnitInfo(
+                unit = f.optString("unit", ids[u]).ifEmpty { ids[u] },
+                type = type,
+                name = f.optString("name").ifEmpty { type.uppercase() },
+                p = List(4) { i -> (pA?.optDouble(i, 0.5)?.takeUnless { it.isNaN() } ?: 0.5).toFloat().coerceIn(0f, 1f) },
+                pn = List(4) { i -> nA?.optString(i).orEmpty() },
+                pv = List(4) { i -> vA?.optString(i).orEmpty() },
+                steps = List(4) { i -> (sA?.optInt(i, 0) ?: 0).coerceAtLeast(0) },
+                pl = List(4) { i -> plA?.optJSONArray(i)?.let { a -> List(a.length()) { k -> a.optString(k) } } ?: emptyList() },
+                mix = f.f("mix", 1.0).coerceIn(0f, 1f),
+                ret = f.f("ret", 0.0).coerceIn(-60f, 6f),
+            )
+        }
+    }
+    return MixerInfo(anySolo = o.optBoolean("anySolo"), fxUnit = o.optInt("fxUnit", 0).coerceIn(0, 2), ch = ch, fx = fx)
+}
+
 private fun parseMachine(m: JSONObject?): MachineInfo? =
     if (m == null) null else MachineInfo(preset = m.optString("preset"), name = m.optString("name"))
 
@@ -599,6 +685,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             sampleEdit = parseSampleEdit(o.optJSONObject("sampleEdit")),
             recIn = parseRecIn(o.optJSONObject("recIn")),
             seq = parseSeq(o.optJSONObject("seq")),
+            mixer = parseMixer(o.optJSONObject("mixer")),
         ),
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,

@@ -22,6 +22,7 @@
 //     que la cola de basura nunca puede llenarse.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -68,6 +69,11 @@ struct PadParams {
     // Maquina de muestreo (ver machine.hpp): -1 = GLOBAL (la del Sampler); 0..7 = preset (7 = CUSTOM, que usa
     // los parametros CUSTOM globales). Las voces que ya suenan leen este valor vivo (con crossfade de ~4 ms).
     int machine = kMachineGlobal;
+
+    // Envios a los buses FX A y B (0..1 lineal; 0 = nada). Post-fader y post-pan. Las voces que ya suenan leen el valor
+    // vivo (suavizado ~5 ms).
+    float sendA = 0.0f;
+    float sendB = 0.0f;
 };
 
 // Modificadores por golpe (se graban con el evento de la secuencia).
@@ -142,7 +148,25 @@ public:
     // La ganancia master avanza por muestra con pendiente fija (~5 ms por unidad), por lo
     // que la salida no depende de cómo se trocee el bloque.
     void beginBlock();
-    void renderPart(float* outInterleavedStereo, int frames);
+    void renderPart(float* outInterleavedStereo, int frames);  // = renderBuses(out, nullptr, nullptr) + finishMix(out)
+
+    // Cadena partida (M6, la usa el Engine): renderBuses acumula las voces (post-fader, post-pan) en tres buses
+    // estereo intercalados que SOBRESCRIBE: dry, sendA y sendB (sendA/sendB pueden ser nullptr: ese envio se descarta y
+    // no cuesta nada). Devuelve una mascara: bit 0 = algun envio A > 0 sono en este trozo, bit 1 = idem B.
+    // Despues el Engine suma los retornos FX y el metronomo en `dry` y llama a finishMix(dry), que aplica la ganancia
+    // master (rampa fija por muestra) y el soft-clip in situ y acumula peakL/peakR/clippedBlocks (salida final).
+    // Nada de esto depende del troceo del bloque.
+    int renderBuses(float* dry, float* sendA, float* sendB, int frames);
+    void finishMix(float* inOutStereo, int frames, float* peakOutL = nullptr, float* peakOutR = nullptr);
+    // Una vez por callback (render() lo hace solo): publica los medidores por slot, con caida de 20 dB/s.
+    void publishMeters(int frames);
+    // Un slot silenciado no envia a los buses FX (sus voces ya sonando siguen en dry; ver Engine::setSlotMute).
+    void setSlotSendMuteNow(int slot, bool muted);
+    // Pico post-fader (lineal) del slot, legible desde cualquier hilo.
+    float slotMeter(int slot) const {
+        if (slot < 0 || slot >= kSlots) return 0.0f;
+        return slotMeter_[static_cast<size_t>(slot)].load(std::memory_order_relaxed);
+    }
     void noteOnNow(int slot, uint8_t velocity, const HitMods& mods = HitMods());  // velocity 0 = noteOffNow
     void noteOffNow(int slot);                   // suelta las voces NoteOn del slot
     void allNotesOffNow();
@@ -193,6 +217,8 @@ private:
         SvfCoef fc;
         SvfState fl, fr;
         float gl = 0.0f, gr = 0.0f;
+        float sa = 0.0f, sb = 0.0f;  // envios A/B suavizados
+        bool sInit = false;
         // --- Maquina (todo preasignado en la voz; ver renderMachine) ---
         bool mActive = false;        // estado inicializado (la voz pasa por la cadena)
         bool mSeen = false;          // ya paso por updateMachineCtl (la maquina de una voz nueva entra sin crossfade)
@@ -239,7 +265,7 @@ private:
     void fadeKill(Voice& v);
     void releaseVoice(Voice& v);
     void sweepRetired();
-    void renderVoice(Voice& v, float* out, int frames);
+    void renderVoice(Voice& v, float* dry, float* sendA, float* sendB, int frames);
     void updateMachineCtl(Voice& v);
     const MachineParams& resolveMachine(int padMachine, bool& active) const;
     void renderMachine(Voice& v, const float* d, int64_t n, int ch, bool stereo, float& l, float& r);
@@ -255,6 +281,10 @@ private:
     Slot slots_[kSlots];
     Voice voices_[kPool];
     float slotBend_[kSlots] = {};
+    bool sendMute_[kSlots] = {};
+    float slotPk_[kSlots] = {};        // pico acumulado en el callback actual
+    float slotMeterVal_[kSlots] = {};  // valor con caida
+    int sendMask_ = 0;                 // envios con senal en el renderBuses en curso
     MachineParams gMach_;           // maquina global tal como llego (campos CUSTOM)
     float machWetStep_ = 1.0f / 192.0f;  // pendiente del crossfade de la maquina (~4 ms)
     float ctlCoefCut_ = 0.15f;   // suavizado del corte por recalculo (~2 ms)
@@ -270,6 +300,7 @@ private:
     int fadeSamples_ = 144;  // 3 ms
     std::atomic<float> masterTarget_{1.0f};
 
+    std::array<std::atomic<float>, kSlots> slotMeter_{};
     std::atomic<int> activeVoices_{0};
     std::atomic<float> peakL_{0.0f}, peakR_{0.0f};
     std::atomic<uint64_t> clippedBlocks_{0};

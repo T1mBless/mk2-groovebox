@@ -30,7 +30,7 @@ import dev.mk2.groovebox.ui.theme.LocalLcdPalette
 /** Un modo del núcleo: [id] es el que entiende `setMode`; [pad] es su pad (1..16) en el menú MODE del MK2. */
 data class ModeEntry(val pad: Int, val id: String, val label: String)
 
-/** Las 14 opciones del mapa de modos (MODE + pad en el MK2). */
+/** Las 15 opciones del mapa de modos (MODE + pad en el MK2). */
 val ModeEntries = listOf(
     ModeEntry(13, "machine", "MACHINE"),
     ModeEntry(1, "main", "MAIN"),
@@ -45,6 +45,7 @@ val ModeEntries = listOf(
     ModeEntry(10, "padmute", "PAD MUTE"),
     ModeEntry(11, "trackmute", "TRACK MUTE"),
     ModeEntry(12, "nextseq", "NEXT SEQ"),
+    ModeEntry(14, "fx", "FX"),
     ModeEntry(16, "settings", "AJUSTES"),
 )
 

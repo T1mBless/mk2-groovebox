@@ -545,6 +545,48 @@ class Mk2Ui(
         seqEventsKey = key
     }
 
+    // ---- mixer y FX -----------------------------------------------------------------------------
+
+    /**
+     * Medidores lineales: 16 pads del banco visible, A L/R, B L/R, MST L/R. No es estado de Compose: los Canvas lo
+     * leen al dibujar junto con [meterTick] (que es lo que invalida el dibujo, sin recomponer).
+     */
+    val meters = FloatArray(METER_COUNT)
+    val meterTick = mutableIntStateOf(0)
+
+    private var fxUnitPending by mutableIntStateOf(-1)
+    private var fxUnitUntil = 0L
+
+    /** Unidad de FX visible (0 = A, 1 = B, 2 = MASTER): la del núcleo (`mixer.fxUnit`), o la pedida aquí hasta que se confirme. */
+    val fxUnit: Int get() = if (fxUnitPending >= 0) fxUnitPending else core.mixer.fxUnit
+
+    /** Elige la unidad de FX en el núcleo (y en el LCD del MK2) y la muestra ya, sin esperar la confirmación. */
+    fun selectFxUnit(u: Int) {
+        fxUnitPending = u.coerceIn(0, 2)
+        fxUnitUntil = SystemClock.uptimeMillis() + 800
+        cmd { fxSelectUnit(u) }
+    }
+
+    /**
+     * Pide `mixerMeters(bank)` cada ~50 ms fuera del hilo de UI y publica el resultado en [meters]. Llamar desde un
+     * LaunchedEffect de la pantalla MIXER o FX (solo mientras sea visible): ver `MetersEffect`.
+     */
+    suspend fun pollMeters() {
+        while (true) {
+            val t0 = SystemClock.uptimeMillis()
+            val m = withContext(Dispatchers.Default) {
+                try { backend.mixerMeters(bank) } catch (e: Throwable) { null }
+            }
+            if (m != null && m.size >= METER_COUNT) {
+                m.copyInto(meters, 0, 0, METER_COUNT)
+            } else {
+                meters.fill(0f)
+            }
+            meterTick.intValue++
+            delay((METER_MS - (SystemClock.uptimeMillis() - t0)).coerceAtLeast(1L))
+        }
+    }
+
     // ---- lectura periódica ------------------------------------------------------------------
 
     private class Snap(
@@ -602,6 +644,7 @@ class Mk2Ui(
             if (snap != null) {
                 val st = snap.parsed.ui
                 core = st
+                if (fxUnitPending >= 0 && (st.mixer.fxUnit == fxUnitPending || SystemClock.uptimeMillis() > fxUnitUntil)) fxUnitPending = -1
                 // Un cambio de página (tecla de modo local o MK2) cierra cualquier menú superpuesto.
                 val mode = st.page?.mode
                 if (mode != prevMode) { prevMode = mode; closeMenus() }
@@ -687,6 +730,8 @@ class Mk2Ui(
         )
         val ROOT_NAMES = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
         const val POLL_MS = 33L
+        const val METER_COUNT = 22
+        const val METER_MS = 50L
         const val FLASH_MS = 120L
         const val WAVE_BUCKETS = 128
         const val REC_DECAY = 0.86f
