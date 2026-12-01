@@ -89,7 +89,9 @@ struct Model {
     int nsPx = 0;                                          // posicion en el loop, 0..154
     std::string nsCurName, nsNextName;
     std::vector<std::string> sgLines;                      // SONG: hasta 5 lineas
-    int sgSel = -1, sgPlay = -1;                           // fila del paso en edicion (inverso) y del que suena
+    int sgSel = -1, sgPlay = -1;                           // fila del paso en edicion (inverso, con ">") y del que suena ("*")
+    std::array<bool, 16> sgUsed{};                         // SONG (pads): secuencias con eventos
+    int sgCurSeq = -1, sgPlaySeq = -1;                     // SONG (pads): secuencia del paso del cursor y la que suena
     // Paginas MIXER y FX (M6-B, M6.1-B)
     std::array<std::uint8_t, 16> mxVol{};                  // MIXER: vol (-60..+6 dB -> 0..100)
     std::array<std::array<std::uint8_t, 4>, 16> mxSnd{};   // envios A..D (0..100)
@@ -106,6 +108,9 @@ struct Model {
     int bfActive = -1, bfPending = -1;
     int bfPage = 1;
     bool bfBlink = false;
+    // M7.2: todos los efectos activos / pendientes (bit = id de efecto) y la cadena escrita ("RPT16>FILT>GATE8")
+    std::uint32_t bfActMask = 0, bfPendMask = 0;
+    std::string bfChain;
     // Pantalla de creditos (AJUSTES > ACERCA DE): logo + redes; sustituye a la pagina mientras este abierta
     bool about = false;
 
@@ -130,10 +135,11 @@ struct Model {
                riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
-               sgPlay == o.sgPlay && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
+               sgPlay == o.sgPlay && sgUsed == o.sgUsed && sgCurSeq == o.sgCurSeq && sgPlaySeq == o.sgPlaySeq && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
                mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
                fxUsed == o.fxUsed && fxMax == o.fxMax && bfActive == o.bfActive && bfPending == o.bfPending &&
-               bfPage == o.bfPage && bfBlink == o.bfBlink && about == o.about;
+               bfPage == o.bfPage && bfBlink == o.bfBlink && bfActMask == o.bfActMask && bfPendMask == o.bfPendMask &&
+               bfChain == o.bfChain && about == o.about;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -634,8 +640,9 @@ inline void drawSong(Ctx& c, const Model& m) {
         const bool sel = i == m.sgSel;
         if (sel) c.fb.fillRect(0, y - 1, 160, 9, c.ink);
         const Rgb col = sel ? c.bg : c.ink;
-        if (i == m.sgPlay) c.fb.drawText(2, y, ">", col, 1);
-        c.fb.drawText(10, y, mk2playui::fitText(m.sgLines[static_cast<size_t>(i)], 1, 146), col, 1);
+        if (sel) c.fb.drawText(2, y, ">", col, 1);                    // cursor
+        if (i == m.sgPlay) c.fb.drawText(152, y, "*", col, 1);        // el paso que suena
+        c.fb.drawText(10, y, mk2playui::fitText(m.sgLines[static_cast<size_t>(i)], 1, 140), col, 1);
     }
     {
         int x = 2;
@@ -776,16 +783,26 @@ inline const char* beatFxLcdName(int pad) {
     return pad >= 0 && pad < 16 ? n[pad] : "";
 }
 
-// Pagina 2 de BEAT FX (SHIFT): pad 1 = OFF, pad 2 = LOOPER, el resto vacios ("-").
+// Pagina 2 de BEAT FX: pad 1 = OFF, pad 2 = LOOPER y los 14 efectos de actuacion (como mucho 6 caracteres por celda).
 inline const char* beatFxLcdName2(int pad) {
-    if (pad == 0) return "OFF";
-    if (pad == 1) return "LOOPER";
-    return pad >= 0 && pad < 16 ? "-" : "";
+    static const char* const n[16] = {"OFF",    "LOOPER", "PSTUT+", "PSTUT-", "TALK",  "FLANG", "PHASER", "APAN",
+                                      "RISER",  "DOWN",   "BSPIN",  "STGATE", "OCT+",  "RING",  "FREEZE", "BROLL"};
+    return pad >= 0 && pad < 16 ? n[pad] : "";
 }
 
-// Pagina BEAT FX (M7 §4): titulo "BEAT FX P1|P2" con el efecto activo (o "-"), rejilla 4x4 con el pad 1 abajo a la izquierda (el
-// activo en inverso y el pendiente alternando con el parpadeo; con SHIFT se dibuja la pagina 2) y una linea con quant, latch y
-// wet (el campo con foco, en inverso). Con el LOOPER activo o pendiente la linea pasa a ser compacta y anade la longitud (L...).
+// Nombre corto de un efecto (id 0..30) para la cadena de la linea inferior: "RPT16>FILT>GATE8".
+inline const char* beatFxChainLabel(int id) {
+    static const char* const n[31] = {"OFF",   "RPT4",   "RPT8",   "RPT16", "RPT32",  "RP16T",  "REV",    "TAPE",
+                                      "HALF",  "SCR",    "GATE8",  "GATE16", "CHOP",  "FILT",   "ECHO",   "LOFI",
+                                      "LOOPER", "PSTUT+", "PSTUT-", "TALK",  "FLANG",  "PHASER", "APAN",   "RISER",
+                                      "DOWN",  "BSPIN",  "STGATE", "OCT+",  "RING",   "FREEZE", "BROLL"};
+    return id >= 0 && id < 31 ? n[id] : "";
+}
+
+// Pagina BEAT FX (M7 §4, M7.2): titulo "BEAT FX P1|P2" con el ultimo efecto pulsado (o "-"), rejilla 4x4 con el pad 1 abajo a la
+// izquierda (TODOS los activos en inverso y los pendientes alternando con el parpadeo; la pagina mostrada es la activa, o la
+// otra con SHIFT), una linea con quant, latch y wet (el campo con foco, en inverso) y, debajo, la cadena activa. Con el LOOPER
+// activo o pendiente la linea de campos pasa a ser compacta y anade la longitud (L...).
 inline void drawBeatFx(Ctx& c, const Model& m) {
     const bool p2 = m.bfPage == 2;
     bar(c, p2 ? "BEAT FX P2" : "BEAT FX P1", m.titleRight.empty() ? std::string("-") : m.titleRight);
@@ -794,20 +811,23 @@ inline void drawBeatFx(Ctx& c, const Model& m) {
         for (int col = 0; col < 4; ++col) {
             const int pad = (3 - r) * 4 + col;
             const int x = col * 40, y = 12 + r * 12;
-            // En la pagina 1 el id de efecto es el pad; en la 2 solo el pad 2 (indice 1) tiene efecto: el LOOPER.
-            const int id = p2 ? (pad == 1 ? kLooperId : -2) : pad;
-            const bool filled = id == m.bfActive || (id == m.bfPending && m.bfBlink);
+            // En la pagina 1 el id de efecto es el pad; en la 2 es 15 + pad (pad 1 = OFF, que nunca esta activo).
+            const int id = p2 ? (pad == 0 ? 0 : 15 + pad) : pad;
+            const bool on = id > 0 && (m.bfActMask >> id & 1u) != 0;
+            const bool pend = id > 0 && (m.bfPendMask >> id & 1u) != 0;
+            const bool filled = on || (pend && m.bfBlink);
             c.fb.drawRect(x, y, 41, 13, c.ink);
             if (filled) c.fb.fillRect(x, y, 41, 13, c.ink);
             const std::string t = p2 ? beatFxLcdName2(pad) : beatFxLcdName(pad);
             c.fb.drawText(x + (41 - Framebuffer::textWidth(t, 1)) / 2, y + 3, t, filled ? c.bg : c.ink, 1);
         }
     int x = 2;
-    const bool looper = m.bfActive == kLooperId || m.bfPending == kLooperId;
+    const bool looper = (m.bfActMask | m.bfPendMask) >> kLooperId & 1u;
     x += seg(c, x, 63, "Q" + val(m, "quant"), focused(m, "quant"));  // la caja inversa ocupa las filas 62..70
     x += seg(c, x, 63, (looper ? "LT " : "LATCH ") + val(m, "latch"), focused(m, "latch"));
     x += seg(c, x, 63, "W" + val(m, "wet"), focused(m, "wet"));
     if (looper) seg(c, x, 63, "L" + val(m, "len"), focused(m, "len"));
+    if (!m.bfChain.empty()) c.fb.drawText(2, 72, mk2playui::fitText(m.bfChain, 1, 156), c.ink, 1);
 }
 
 // Logo TIMBLESS con su esquina superior izquierda en (x0, y0). `limit` = pixeles visibles segun el orden de aparicion

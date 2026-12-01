@@ -110,6 +110,7 @@ void Sampler::prepare(int sampleRate, int /*maxBlockFrames*/) {
     panStep_ = 2.0f * masterStep_;
     sendStep_ = masterStep_;
     for (auto& v : voices_) v.active = false;
+    voiceCap_.store(kMaxVoices, std::memory_order_relaxed);
     for (int i = 0; i < kChannels; ++i) chan_[i].slot = -1;
     for (int i = 0; i < kSlots; ++i) {
         chanOf_[i] = -1;
@@ -243,6 +244,18 @@ void Sampler::collectGarbage() {
 // ---------------------------------------------------------------------------
 // Hilo de audio
 // ---------------------------------------------------------------------------
+void Sampler::setVoiceCap(int cap) {
+    cap = cap < 1 ? 1 : (cap > kMaxVoices ? kMaxVoices : cap);
+    voiceCap_.store(cap, std::memory_order_relaxed);
+    while (liveVoices() > cap) {  // las mas viejas salen con fundido
+        Voice* oldest = nullptr;
+        for (auto& v : voices_)
+            if (v.active && !v.fading && (!oldest || v.age < oldest->age)) oldest = &v;
+        if (!oldest) break;
+        fadeKill(*oldest);
+    }
+}
+
 int Sampler::liveVoices() const {
     int n = 0;
     for (const auto& v : voices_)
@@ -288,12 +301,14 @@ void Sampler::startVoice(int slot, uint8_t vel, const HitMods& mods) {
         else if (!p.poly && v.slot == slot) fadeKill(v);
     }
 
-    // Robo: como máximo kMaxVoices voces "vivas"; la más antigua pasa a fade de salida.
-    if (liveVoices() >= kMaxVoices) {
+    // Robo: como máximo voiceCap_ (<= kMaxVoices) voces "vivas"; la más antigua pasa a fade de salida.
+    const int cap = voiceCap_.load(std::memory_order_relaxed);
+    while (liveVoices() >= cap) {
         Voice* oldest = nullptr;
         for (auto& v : voices_)
             if (v.active && !v.fading && (!oldest || v.age < oldest->age)) oldest = &v;
-        if (oldest) fadeKill(*oldest);
+        if (!oldest) break;
+        fadeKill(*oldest);
     }
     // Hueco en el pool: uno libre, o si no hay (muchas voces en fade) se corta en seco la
     // voz en fade más antigua.

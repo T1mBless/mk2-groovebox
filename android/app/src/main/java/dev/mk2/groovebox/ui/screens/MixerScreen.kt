@@ -514,8 +514,10 @@ private fun EqRow(name: String, value: Float, defaultFrac: Float, text: (Float) 
 // ---------------------------------------------------------------------------------------------
 
 /** UI de preview con el mixer de [FakeData] y medidores con valores. */
-internal fun previewMixerUi(mode: String = "mixer", anySolo: Boolean = false, selChain: Int = 136, selSlot: Int = 0): Mk2Ui =
-    previewPageUi(FakeData.mixerStatusJson(mode, anySolo, selChain, selSlot)).also {
+internal fun previewMixerUi(
+    mode: String = "mixer", anySolo: Boolean = false, selChain: Int = 136, selSlot: Int = 0, fxPage: Int = 1,
+): Mk2Ui =
+    previewPageUi(FakeData.mixerStatusJson(mode, anySolo, selChain, selSlot, fxPage)).also {
         it.selectedSlot = 5
         it.names = FakeData.kit
         FakeData.meters(1700L).copyInto(it.meters)

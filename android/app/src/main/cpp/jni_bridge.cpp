@@ -865,6 +865,23 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songInsert(JNIEnv*, j
     if (g.gb) g.gb->songInsert(pos, seq, reps);
 }
 
+// M7.2: cursor y undo / redo de la cancion
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songSetCursor(JNIEnv*, jobject, jint pos) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songSetCursor(pos);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songMove(JNIEnv*, jobject, jint from, jint to) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songMove(from, to);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songUndo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songUndo();
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songRedo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->songRedo();
+}
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_songRemove(JNIEnv*, jobject, jint pos) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->songRemove(pos);
@@ -957,6 +974,15 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxPad(JNIEnv*, jo
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxPad2(JNIEnv*, jobject, jint pad, jboolean down) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->beatFxPad2(pad, down == JNI_TRUE);
+}
+// M7.2: pagina activa de BEAT FX (1 | 2) y MULTI (varios efectos a la vez)
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetPage(JNIEnv*, jobject, jint page) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetPage(page);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetMulti(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetMulti(on == JNI_TRUE);
 }
 // Longitud del LOOPER: 0 1/16, 1 1/8, 2 1/4, 3 1/2, 4 BAR
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetLen(JNIEnv*, jobject, jint index) {
@@ -1115,11 +1141,19 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += std::string(",\"spring\":") + jsonBool(s.stripSpring);
     j += ",\"throwAux\":" + std::to_string(s.throwAux);
     {
-        // BEAT FX (M7 §4): active / pending = id de efecto (0..16, -1 = ninguno); held = pads 0..15 (pagina 1) o 16..31 (pagina 2);
+        // BEAT FX (M7 §4): active / pending = id de efecto (0..30, -1 = ninguno); held = pads 0..15 (pagina 1) o 16..31 (pagina 2);
         // page = pagina mostrada (1 | 2); len = longitud del LOOPER (indice en lenLabels); wet 0..1
         const mk2::app::BeatFxStatus& b = s.beatFx;
         j += ",\"beatfx\":{\"active\":" + std::to_string(b.active);
         j += ",\"pending\":" + std::to_string(b.pending);
+        // M7.2: activeList / pendingList = ids en el orden de la cadena; multi; ctl 0..1 (posicion del strip) y ctlTouching
+        j += ",\"activeList\":[";
+        for (size_t i = 0; i < b.activeList.size(); ++i) j += (i ? "," : "") + std::to_string(b.activeList[i]);
+        j += "],\"pendingList\":[";
+        for (size_t i = 0; i < b.pendingList.size(); ++i) j += (i ? "," : "") + std::to_string(b.pendingList[i]);
+        j += std::string("],\"multi\":") + jsonBool(b.multi);
+        j += ",\"ctl\":" + jsonNum(b.ctl);
+        j += std::string(",\"ctlTouching\":") + jsonBool(b.ctlTouching);
         j += ",\"held\":[";
         for (size_t i = 0; i < b.held.size(); ++i) j += (i ? "," : "") + std::to_string(b.held[i]);
         j += "]";
@@ -1187,6 +1221,7 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
         j += "],\"songPos\":" + std::to_string(q.songPos);
         j += ",\"songRep\":" + std::to_string(q.songRep);
         j += ",\"songStep\":" + std::to_string(q.songStep);
+        j += ",\"songCursor\":" + std::to_string(q.songStep);  // M7.2: el cursor de SONG (MK2 y tablet comparten)
         j += ",\"stepPad\":" + std::to_string(q.stepPad);
         j += ",\"stepBar\":" + std::to_string(q.stepBar);
         j += ",\"stepGrid\":" + std::to_string(q.stepGrid);

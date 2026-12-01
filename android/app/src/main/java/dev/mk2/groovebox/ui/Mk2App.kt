@@ -220,7 +220,14 @@ private fun ProjectTag(ui: Mk2Ui) {
 @Composable
 private fun RowScope.AudioStatus(ui: Mk2Ui) {
     val a = ui.audio
-    val text = String.format(Locale.US, "%d kHz · %d ms · CPU %d%%", a.sampleRate / 1000, Math.round(a.latencyMs), a.cpu)
+    // M8: con el guard de voces activo (voiceCap < 32) se muestra el pico y el límite: "CPU 62% (16v)".
+    val ci = a.cpuInfo
+    val cpuText = if (ci.guardActive) {
+        String.format(Locale.US, "CPU %d%% (%dv)", Math.round(maxOf(ci.peak, ci.load) * 100f), ci.voiceCap)
+    } else {
+        String.format(Locale.US, "CPU %d%%", a.cpu)
+    }
+    val text = String.format(Locale.US, "%d kHz · %d ms · %s", a.sampleRate / 1000, Math.round(a.latencyMs), cpuText)
     val strip = when (ui.core.stripMode) {
         "tune" -> "TUNE"; "vol" -> "VOL"; "focus" -> "FOCO"; "filter" -> "FILTER"; "pitch" -> "PITCH"; "throw" -> "THROW"
         "fx" -> ui.core.stripTarget.let { if (it.isEmpty()) "FX" else "FX · $it" }

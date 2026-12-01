@@ -77,7 +77,9 @@ fun panText(pan: Float): String {
 
 /**
  * Control arrastrable de una dimensión con valor normalizado 0..1 ([value] viene del núcleo). Muestra al instante el
- * valor local mientras se arrastra y un rato después (patrón "pending": 600 ms o hasta que el núcleo confirma).
+ * valor local mientras se arrastra y un rato después (patrón "pending": hasta 800 ms o hasta que el núcleo confirma). Un control
+ * que no se está tocando refleja siempre el valor del núcleo (el MK2 puede cambiarlo con el strip o el jog): el valor local nunca
+ * sobrevive al tope, ni siquiera si el núcleo cambia otro valor mientras tanto.
  * [onSend] se llama como mucho cada ~30 ms durante el arrastre y una vez más al soltar con el valor final.
  * [absolute]: el valor sigue la posición del dedo (también al tocar); si no, el arrastre es relativo al valor de partida.
  * [defaultFrac] != null activa el doble toque = ese valor. [content] recibe el valor mostrado.
@@ -102,13 +104,13 @@ fun DragControl(
     val shownNow by rememberUpdatedState(shown)
     LaunchedEffect(settle) {
         if (settle > 0) {
-            delay(600)
+            delay(SETTLE_MS)
             if (!dragging) local = null
         }
     }
     LaunchedEffect(value) {
         val l = local
-        if (!dragging && l != null && abs(l - value) < 0.004f) local = null
+        if (!dragging && l != null && abs(l - value) < 0.01f) local = null
     }
     Box(
         modifier
@@ -176,6 +178,7 @@ fun DragControl(
 }
 
 private const val SEND_MS = 30L
+private const val SETTLE_MS = 800L
 
 /** Medidor vertical de un canal: lee `ui.meters[index]` al dibujar (no recompone). 0 dB marcado al 75 %. */
 @Composable

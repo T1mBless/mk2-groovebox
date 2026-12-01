@@ -185,17 +185,35 @@ void Engine::prepareFx() {
     }
     fxFreeTick_ = 0.0;
     beatFx_.prepare(rate_);
-    bfxPend_ = false;
-    bfxPendId_ = BeatFxId::Off;
-    bfxRemain_ = 0.0;
+    bfxPendMask_ = 0;
+    for (double& r : bfxRemain_) r = 0.0;
+    bfxOrdCtr_ = 0;
     sBfxActive_.store(0, std::memory_order_relaxed);
-    sBfxPending_.store(false, std::memory_order_relaxed);
+    sBfxMask_.store(0, std::memory_order_relaxed);
+    sBfxPendMask_.store(0, std::memory_order_relaxed);
     for (int i = 0; i < kMeters; ++i) {
         mtrPk_[i] = mtrVal_[i] = 0.0f;
         sMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
     }
     cpuSmooth_ = 0.0f;
     sCpu_.store(0.0f, std::memory_order_relaxed);
+    cpuPeakVal_ = 0.0f;
+    cpuPeakAge_ = 0.0;
+    overloadsN_ = guardN_ = 0;
+    guardHi_ = guardLo_ = 0.0;
+    guardCap_ = kMaxVoices;
+    sCpuPeak_.store(0.0f, std::memory_order_relaxed);
+    sOverloads_.store(0, std::memory_order_relaxed);
+    sGuardEvents_.store(0, std::memory_order_relaxed);
+    sVoiceCap_.store(kMaxVoices, std::memory_order_relaxed);
+    sCpuForce_.store(-1.0f, std::memory_order_relaxed);
+    for (auto& ga : sFxGr_) ga.store(0.0f, std::memory_order_relaxed);
+    for (float& gs : fxGrShadow_) gs = 0.0f;
+}
+
+float Engine::fxGr(int chain, int slot) const {
+    if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain)) return 0.0f;
+    return sFxGr_[static_cast<size_t>(chain) * kFxMaxSlots + static_cast<size_t>(slot)].load(std::memory_order_relaxed);
 }
 
 void Engine::drainFxGarbageLocked() {
@@ -323,9 +341,24 @@ void Engine::beatFxStart(BeatFxId fx, int quantGrid) {
     push(c);
 }
 
-void Engine::beatFxStop() {
+void Engine::beatFxStop(BeatFxId fx) {
     Cmd c;
     c.type = CmdType::BfxStop;
+    c.i = static_cast<int>(fx);
+    push(c);
+}
+
+void Engine::beatFxStopAll() {
+    Cmd c;
+    c.type = CmdType::BfxStop;
+    c.i = -1;
+    push(c);
+}
+
+void Engine::setBeatFxMulti(bool on) {
+    Cmd c;
+    c.type = CmdType::BfxMulti;
+    c.b = on;
     push(c);
 }
 
@@ -1794,11 +1827,14 @@ void Engine::exec(const BlockCmd& bc) {
             break;
         case CmdType::BfxStart: {
             const BeatFxId fx = c.i >= 0 && c.i < kBeatFxCount ? static_cast<BeatFxId>(c.i) : BeatFxId::Off;
-            bfxPend_ = false;
             if (fx == BeatFxId::Off) {
-                beatFx_.stop();
+                bfxPendMask_ = 0;
+                beatFx_.stopAll();
                 break;
             }
+            if (!beatFx_.multi()) bfxPendMask_ = 0;  // sin multi cada arranque sustituye a todo, tambien a los pendientes
+            const uint32_t bit = 1u << static_cast<unsigned>(c.i);
+            bfxPendMask_ &= ~bit;
             const bool running = state_ == Transport::Playing || state_ == Transport::Recording;
             if (!running || c.i2 <= 0) {
                 beatFx_.start(fx);  // transporte parado o sin cuantizar: al instante
@@ -1807,16 +1843,22 @@ void Engine::exec(const BlockCmd& bc) {
             // Siguiente multiplo de la rejilla desde el cabezal; si ya estamos en el limite (dentro de la tolerancia), ahora.
             const double g = static_cast<double>(c.i2);
             const double m = std::fmod(tickPos_, g);
-            bfxPendId_ = fx;
             const double epsT = kEpsDue * tps_;  // el cabezal puede caer en el limite con un error de redondeo de +-1e-10 ticks
-            bfxRemain_ = m <= epsT ? 0.0 : g - m;
-            bfxPend_ = true;  // fireDue lo lanza en su muestra (en esta misma si ya vencio)
+            bfxRemain_[c.i] = m <= epsT ? 0.0 : g - m;
+            bfxPendOrd_[c.i] = ++bfxOrdCtr_;
+            bfxPendMask_ |= bit;  // fireDue lo lanza en su muestra (en esta misma si ya vencio)
             break;
         }
         case CmdType::BfxStop:
-            bfxPend_ = false;
-            beatFx_.stop();
+            if (c.i <= 0 || c.i >= kBeatFxCount) {
+                bfxPendMask_ = 0;
+                beatFx_.stopAll();
+            } else {
+                bfxPendMask_ &= ~(1u << static_cast<unsigned>(c.i));
+                beatFx_.stop(static_cast<BeatFxId>(c.i));
+            }
             break;
+        case CmdType::BfxMulti: beatFx_.setMulti(c.b); break;
         case CmdType::BfxWet: beatFx_.setWet(static_cast<float>(c.d)); break;
         case CmdType::BfxCtl: beatFx_.setCtl(static_cast<float>(c.d), c.b); break;
         case CmdType::BfxLen: beatFx_.setLen(c.i); break;
@@ -1912,9 +1954,13 @@ bool Engine::fireDue() {
 
     // BEAT FX con arranque cuantizado: empieza en la muestra en que vence su limite de rejilla (nextSourceOffset corta el
     // bloque justo ahi) o al instante si el transporte ya no esta en marcha.
-    if (bfxPend_ && (!running || bfxRemain_ <= eps)) {
-        bfxPend_ = false;
-        beatFx_.start(bfxPendId_);
+    while (bfxPendMask_ != 0) {
+        int pick = -1;  // el vencido que se pidio antes (el orden de pedido manda si vencen a la vez)
+        for (int i = 1; i < kBeatFxCount; ++i)
+            if ((bfxPendMask_ >> i & 1u) && (!running || bfxRemain_[i] <= eps) && (pick < 0 || bfxPendOrd_[i] < bfxPendOrd_[pick])) pick = i;
+        if (pick < 0) break;
+        bfxPendMask_ &= ~(1u << static_cast<unsigned>(pick));
+        beatFx_.start(static_cast<BeatFxId>(pick));
         any = true;
     }
 
@@ -2021,7 +2067,8 @@ int Engine::nextSourceOffset() const {
         if (clickActive() && clickNext_ < L) cand(clickNext_ - tickPos_);
         if (repArmed_ && repNext_ < L) cand(repNext_ - tickPos_);
         if (barNext_ < L) cand(barNext_ - tickPos_);
-        if (bfxPend_) cand(bfxRemain_);
+        for (int i = 1; i < kBeatFxCount; ++i)
+            if (bfxPendMask_ >> i & 1u) cand(bfxRemain_[i]);
     } else if (state_ == Transport::CountIn) {
         const double bar = static_cast<double>(kTicksPerBar);
         if (ciClickNext_ < bar) cand(ciClickNext_ - ciPos_);
@@ -2036,7 +2083,8 @@ void Engine::advance(int n) {
     if (state_ == Transport::Playing || state_ == Transport::Recording) {
         tickPos_ += dt;
         for (int i = 0; i < nPending_; ++i) pending_[i].remain -= dt;
-        if (bfxPend_) bfxRemain_ -= dt;
+        for (int i = 1; i < kBeatFxCount; ++i)
+            if (bfxPendMask_ >> i & 1u) bfxRemain_[i] -= dt;
     } else {
         if (state_ == Transport::CountIn) ciPos_ += dt;
         if (repArmed_) freeRemain_ -= dt;
@@ -2137,8 +2185,65 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
         // Carga de CPU: tiempo de este callback / duracion del bloque, suavizada (constante de ~10 callbacks).
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - cpuT0).count();
         const double dur = static_cast<double>(frames) / static_cast<double>(rate_);
-        cpuSmooth_ += (static_cast<float>(el / dur) - cpuSmooth_) * 0.1f;
+        double raw = el / dur;
+        const float forced = sCpuForce_.load(std::memory_order_relaxed);
+        if (forced >= 0.0f) raw = static_cast<double>(forced);
+        if (raw > 1.0) sOverloads_.store(++overloadsN_, std::memory_order_relaxed);
+        cpuSmooth_ += (static_cast<float>(raw) - cpuSmooth_) * 0.1f;
         sCpu_.store(cpuSmooth_, std::memory_order_relaxed);
+        cpuPeakAge_ += dur;
+        if (cpuSmooth_ >= cpuPeakVal_ || cpuPeakAge_ >= 3.0) {
+            cpuPeakVal_ = cpuSmooth_;
+            cpuPeakAge_ = 0.0;
+        }
+        sCpuPeak_.store(cpuPeakVal_, std::memory_order_relaxed);
+        guardStep(cpuSmooth_, dur);
+    }
+    publishFxGr();
+}
+
+// Proteccion de voces (M8 §3): histeresis por tiempo sobre cpuLoad (suavizada). Hilo de audio.
+void Engine::guardStep(float cpu, double dur) {
+    if (cpu > 0.85f) {
+        guardLo_ = 0.0;
+        guardHi_ += dur;
+        if (guardHi_ > 0.3) {
+            guardHi_ = 0.0;
+            if (guardCap_ > 16) {
+                guardCap_ = guardCap_ > 24 ? 24 : 16;
+                sampler_.setVoiceCap(guardCap_);
+                sVoiceCap_.store(guardCap_, std::memory_order_relaxed);
+                sGuardEvents_.store(++guardN_, std::memory_order_relaxed);
+            }
+        }
+    } else if (cpu < 0.6f) {
+        guardHi_ = 0.0;
+        guardLo_ += dur;
+        if (guardLo_ >= 2.0) {
+            guardLo_ = 0.0;
+            if (guardCap_ < kMaxVoices) {
+                guardCap_ = guardCap_ < 24 ? 24 : kMaxVoices;
+                sampler_.setVoiceCap(guardCap_);
+                sVoiceCap_.store(guardCap_, std::memory_order_relaxed);
+            }
+        }
+    } else {
+        guardHi_ = guardLo_ = 0.0;
+    }
+}
+
+void Engine::publishFxGr() {
+    for (int c = 0; c < kChains; ++c) {
+        const FxChain& ch = chains_[c];
+        const int n = ch.slots();
+        for (int s = 0; s < n; ++s) {
+            const float g = ch.unit(s).grDb();
+            const size_t k = static_cast<size_t>(c) * kFxMaxSlots + static_cast<size_t>(s);
+            if (g != fxGrShadow_[k]) {
+                fxGrShadow_[k] = g;
+                sFxGr_[k].store(g, std::memory_order_relaxed);
+            }
+        }
     }
 }
 
@@ -2173,8 +2278,9 @@ void Engine::publishStatus() {
     sSwing_.store(swing_, rx);
     sSeqRev_.store(seqRev_, rx);
     sPreviewActive_.store(prevA_.s != nullptr, rx);
-    sBfxActive_.store(static_cast<uint8_t>(beatFx_.active()), rx);
-    sBfxPending_.store(bfxPend_, rx);
+    sBfxActive_.store(static_cast<uint8_t>(beatFx_.last()), rx);
+    sBfxMask_.store(beatFx_.activeMask(), rx);
+    sBfxPendMask_.store(bfxPendMask_, rx);
     sCur_.store(cur_, rx);
     sNext_.store(next_, rx);
     for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {

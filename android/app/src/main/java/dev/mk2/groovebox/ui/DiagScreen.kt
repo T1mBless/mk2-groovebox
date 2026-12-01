@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -49,6 +50,10 @@ import dev.mk2.groovebox.AppState
 import dev.mk2.groovebox.GrooveboxService
 import dev.mk2.groovebox.MidiUiState
 import dev.mk2.groovebox.NativeBridge
+import dev.mk2.groovebox.ui.state.CpuInfo
+import dev.mk2.groovebox.ui.state.StressInfo
+import dev.mk2.groovebox.ui.state.parseCpuAny
+import dev.mk2.groovebox.ui.state.parseStressInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -74,6 +79,9 @@ data class Status(
     val lastPadName: String = "",
     val voices: Int = 0,
     val cpuPercent: Int = 0,
+    /** M8: bloque `cpu` (carga, pico, overloads, xruns, límite de voces) y estado/informe de la prueba de estrés. */
+    val cpu: CpuInfo = CpuInfo(),
+    val stress: StressInfo = StressInfo(),
     val message: String = "",
     val audioRunning: Boolean = false,
     val sampleRate: Int = 0,
@@ -95,6 +103,7 @@ fun parseStatus(json: String): Status = try {
     } else {
         val a = o.getJSONObject("audio")
         val m = o.getJSONObject("midi")
+        val cpu = parseCpuAny(o)
         Status(
             initialized = true,
             transport = o.optString("transport", "stopped"),
@@ -110,7 +119,9 @@ fun parseStatus(json: String): Status = try {
             lastVelocity = o.optInt("lastVel"),
             lastPadName = o.optString("lastName"),
             voices = o.optInt("voices"),
-            cpuPercent = o.optInt("cpu"),
+            cpuPercent = Math.round(cpu.load * 100f),
+            cpu = cpu,
+            stress = parseStressInfo(o.optJSONObject("stress")) ?: StressInfo(),
             message = o.optString("message"),
             audioRunning = a.optBoolean("running"),
             sampleRate = a.optInt("sampleRate"),
@@ -167,6 +178,7 @@ fun DiagScreen(onAbout: () -> Unit = {}) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Mk2Card(status, midi)
                 AudioCard(status)
+                CpuCard(status, ::nativeCall)
                 LedProbeCard(status.initialized, ::nativeCall)
             }
         }
@@ -318,6 +330,52 @@ private fun AudioCard(s: Status) {
         Line("Underruns", s.underruns.toString(), if (s.underruns > 0) Warn else Color.Unspecified)
         Line("Modo", s.sharing)
         if (s.audioError.isNotEmpty()) Text(s.audioError, color = Warn, fontSize = 13.sp)
+    }
+}
+
+private fun pct(f: Float) = "${Math.round(f * 100f)} %"
+
+/** Duración de la prueba de estrés (s); el contrato M8 §4 la deja a elección de la tablet. */
+private const val STRESS_SECONDS = 10
+
+/**
+ * M8: carga de CPU del motor (actual y pico de 3 s), overloads (callbacks que tardaron más que el bloque), xruns reales del
+ * stream, límite de voces del guard (32/24/16) y cuántas veces ha bajado, más la PRUEBA DE ESTRÉS: 10 s disparando los 16 pads
+ * del banco visible a 1/16 (sin grabar), con progreso y el informe de la última prueba.
+ */
+@Composable
+private fun CpuCard(s: Status, call: (() -> Unit) -> Unit) {
+    val c = s.cpu
+    val st = s.stress
+    SectionCard("CPU") {
+        Line("Carga", pct(c.load), if (c.load >= 0.85f) Warn else Color.Unspecified)
+        Line("Pico (3 s)", pct(c.peak), if (c.peak >= 0.9f) Warn else Color.Unspecified)
+        Line("Overloads", c.overloads.toString(), if (c.overloads > 0) Warn else Color.Unspecified)
+        Line("Xruns", c.xruns.toString(), if (c.xruns > 0) Warn else Color.Unspecified)
+        Line("Límite de voces", "${c.voiceCap} / 32", if (c.guardActive) Warn else Color.Unspecified)
+        Line("Bajadas del guard", c.guardEvents.toString(), if (c.guardEvents > 0) Warn else Color.Unspecified)
+        Button(
+            onClick = { call { NativeBridge.stressTest(STRESS_SECONDS) } },
+            enabled = s.initialized && !st.running,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) { Text(if (st.running) "PROBANDO… ${Math.ceil(st.left.toDouble()).toInt()} s" else "PRUEBA DE ESTRÉS ($STRESS_SECONDS s)", fontWeight = FontWeight.Bold) }
+        if (st.running) {
+            LinearProgressIndicator(
+                progress = { (1f - st.left / STRESS_SECONDS).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (st.cpuPeak > 0f || st.overloads > 0 || st.xruns > 0 || st.guardEvents > 0) {
+            Text("Informe de la última prueba", color = Muted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Line("Pico de CPU", pct(st.cpuPeak), if (st.cpuPeak >= 0.9f) Warn else Color.Unspecified)
+            Line("Overloads", st.overloads.toString(), if (st.overloads > 0) Warn else Color.Unspecified)
+            Line("Xruns", st.xruns.toString(), if (st.xruns > 0) Warn else Color.Unspecified)
+            Line("Voces mínimas (voiceCap)", st.minVoiceCap.toString(), if (st.minVoiceCap < 32) Warn else Color.Unspecified)
+            Line("Bajadas del guard", st.guardEvents.toString(), if (st.guardEvents > 0) Warn else Color.Unspecified)
+        }
+        Text(
+            "Usa los efectos que tengas puestos; el resultado es el límite real de tu tablet.",
+            color = Muted, fontSize = 12.sp,
+        )
     }
 }
 

@@ -314,6 +314,8 @@ data class SeqInfo(
     val song: List<SongStep> = emptyList(),
     val songPos: Int = -1,
     val songRep: Int = 0,
+    /** M7.2: el cursor de SONG (paso en edicion); el MK2 y la tablet lo comparten. */
+    val songCursor: Int = 0,
     val stepPad: Int = -1,
     val stepBar: Int = 0,
     val stepGrid: Int = 4,
@@ -390,6 +392,7 @@ private fun parseSeq(o: JSONObject?): SeqInfo? {
         song = song,
         songPos = o.optInt("songPos", -1),
         songRep = o.optInt("songRep"),
+        songCursor = o.optInt("songCursor", o.optInt("songStep", 0)).coerceAtLeast(0),
         stepPad = o.optInt("stepPad", -1),
         stepBar = o.optInt("stepBar").coerceAtLeast(0),
         stepGrid = o.optInt("stepGrid", 4).coerceIn(0, 7),
@@ -445,7 +448,95 @@ data class FxSlotInfo(
     val steps: List<Int> = List(4) { 0 },
     val pl: List<List<String>> = List(4) { emptyList() },
     val mix: Float = 1f,
+    /** M8: parámetros que usa el tipo (las listas de arriba tienen al menos `max(count, 4)` entradas). */
+    val count: Int = 4,
+    /** M8: página activa (1..[pages]) y número de páginas de 4 parámetros. */
+    val page: Int = 1,
+    val pages: Int = 1,
+    /** M8: reducción de ganancia en dB (>= 0) de un LIMIT o COMP; 0 en el resto. */
+    val gr: Float = 0f,
+    /** M8: datos del ecualizador gráfico si el tipo es GEQ. */
+    val geq: GeqInfo? = null,
+) {
+    val isGeq: Boolean get() = type == "geq10" || type == "geq31"
+}
+
+/**
+ * M8: bloque `geq` de un slot GEQ. [freqs] en Hz de cada banda (10 o 31); [band] la seleccionada (compartida con el MK2);
+ * [curve] respuesta compuesta en dB, 64 puntos de 20 Hz a 20 kHz en escala log.
+ */
+@androidx.compose.runtime.Immutable
+data class GeqInfo(
+    val freqs: List<Float> = emptyList(),
+    val band: Int = 0,
+    val curve: List<Float> = emptyList(),
 )
+
+/** M8: bloque `cpu` de statusJson. [load] y [peak] son fracciones 0..1; [voiceCap] 32, 24 o 16. */
+@androidx.compose.runtime.Immutable
+data class CpuInfo(
+    val load: Float = 0f,
+    val peak: Float = 0f,
+    val overloads: Long = 0,
+    val xruns: Long = 0,
+    val voiceCap: Int = 32,
+    val guardEvents: Long = 0,
+) {
+    /** El guard de voces está recortando (límite por debajo del máximo de 32). */
+    val guardActive: Boolean get() = voiceCap < 32
+}
+
+/** M8: bloque `stress` de statusJson: prueba en curso ([running], [left] s) o informe de la última terminada. */
+@androidx.compose.runtime.Immutable
+data class StressInfo(
+    val running: Boolean = false,
+    val left: Float = 0f,
+    val cpuPeak: Float = 0f,
+    val overloads: Long = 0,
+    val xruns: Long = 0,
+    val minVoiceCap: Int = 32,
+    val guardEvents: Long = 0,
+    /** Hay informe: el bloque llegó con algún dato de resultado. */
+    val hasReport: Boolean = false,
+)
+
+/** Parsea el bloque `cpu` (objeto del contrato M8); null si falta o es el antiguo entero. */
+fun parseCpuInfo(o: JSONObject?): CpuInfo? {
+    o ?: return null
+    fun d(k: String): Float = o.optDouble(k, 0.0).let { if (it.isNaN()) 0f else it.toFloat() }
+    return CpuInfo(
+        load = d("load").coerceIn(0f, 9.99f),
+        peak = d("peak").coerceIn(0f, 9.99f),
+        overloads = o.optLong("overloads", 0).coerceAtLeast(0),
+        xruns = o.optLong("xruns", 0).coerceAtLeast(0),
+        voiceCap = o.optInt("voiceCap", 32).coerceIn(1, 32),
+        guardEvents = o.optLong("guardEvents", 0).coerceAtLeast(0),
+    )
+}
+
+/** Parsea el bloque `stress`; null si falta. */
+fun parseStressInfo(o: JSONObject?): StressInfo? {
+    o ?: return null
+    fun d(k: String): Float = o.optDouble(k, 0.0).let { if (it.isNaN()) 0f else it.toFloat() }
+    return StressInfo(
+        running = o.optBoolean("running"),
+        left = d("left").coerceAtLeast(0f),
+        cpuPeak = d("cpuPeak").coerceAtLeast(0f),
+        overloads = o.optLong("overloads", 0).coerceAtLeast(0),
+        xruns = o.optLong("xruns", 0).coerceAtLeast(0),
+        minVoiceCap = o.optInt("minVoiceCap", 32).coerceIn(1, 32),
+        guardEvents = o.optLong("guardEvents", 0).coerceAtLeast(0),
+        hasReport = o.has("cpuPeak"),
+    )
+}
+
+/**
+ * CPU de statusJson en cualquiera de sus dos formas: el bloque M8 (objeto) o el entero antiguo (porcentaje, solo [CpuInfo.load]).
+ * Para el entero antiguo se usa `cpuPercent` si existe.
+ */
+fun parseCpuAny(root: JSONObject): CpuInfo =
+    parseCpuInfo(root.optJSONObject("cpu"))
+        ?: CpuInfo(load = (root.optInt("cpu", root.optInt("cpuPercent", 0)).coerceAtLeast(0)) / 100f)
 
 /** Cadena con foco en la página FX: [chain] (0..127 pad, 128..135 PGM, 136..139 AUX, 140 MASTER), [slot] activo, [label] y todos sus slots. */
 @androidx.compose.runtime.Immutable
@@ -522,15 +613,30 @@ private fun parseMixer(o: JSONObject?): MixerInfo {
             val stA = f.optJSONArray("steps")
             val plA = f.optJSONArray("pl")
             val type = f.optString("type", "off").lowercase().ifEmpty { "off" }
+            // M8: `count` parámetros (hasta 32); sin `count` (núcleo antiguo) se usan los que traiga `p`, mínimo 4.
+            val count = f.optInt("count", pA?.length() ?: 4).coerceIn(0, 32)
+            val n = maxOf(count, 4)
+            val pages = f.optInt("pages", (count + 3) / 4).coerceIn(1, 8)
+            val gq = f.optJSONObject("geq")
+            val geq = if (gq == null) null else GeqInfo(
+                freqs = gq.optJSONArray("freqs").let { a -> List(a?.length() ?: 0) { i -> a.fl(i, 1000.0) } },
+                band = gq.optInt("band", 0).coerceAtLeast(0),
+                curve = gq.optJSONArray("curve").let { a -> List(a?.length() ?: 0) { i -> a.fl(i, 0.0).coerceIn(-48f, 48f) } },
+            )
             FxSlotInfo(
                 type = type,
                 name = f.optString("name").ifEmpty { type.uppercase() },
-                p = List(4) { i -> pA.fl(i, 0.5).coerceIn(0f, 1f) },
-                pn = List(4) { i -> nA?.optString(i).orEmpty() },
-                pv = List(4) { i -> vA?.optString(i).orEmpty() },
-                steps = List(4) { i -> (stA?.optInt(i, 0) ?: 0).coerceAtLeast(0) },
-                pl = List(4) { i -> plA?.optJSONArray(i)?.let { a -> List(a.length()) { n -> a.optString(n) } } ?: emptyList() },
+                p = List(n) { i -> pA.fl(i, 0.5).coerceIn(0f, 1f) },
+                pn = List(n) { i -> nA?.optString(i).orEmpty() },
+                pv = List(n) { i -> vA?.optString(i).orEmpty() },
+                steps = List(n) { i -> (stA?.optInt(i, 0) ?: 0).coerceAtLeast(0) },
+                pl = List(n) { i -> plA?.optJSONArray(i)?.let { a -> List(a.length()) { k -> a.optString(k) } } ?: emptyList() },
                 mix = f.f("mix", 1.0).coerceIn(0f, 1f),
+                count = count,
+                page = f.optInt("page", 1).coerceIn(1, pages),
+                pages = pages,
+                gr = f.f("gr", 0.0).coerceIn(0f, 60f),
+                geq = geq,
             )
         }
         val chain = se.optInt("chain", 136).coerceIn(0, 140)
@@ -568,13 +674,38 @@ object BeatFxDefaults {
         BeatFxPad("crush", "LO-FI", 7),
     )
 
-    /** Página 2 (SHIFT en el MK2): OFF, LOOPER (familia 8) y 14 pads vacíos. */
-    val pads2: List<BeatFxPad> = List(16) { i ->
-        when (i) {
-            0 -> BeatFxPad("off", "OFF", 0)
-            1 -> BeatFxPad("looper", "LOOPER", 8)
-            else -> BeatFxPad("none", "-", 0)
-        }
+    /**
+     * Página 2: OFF, LOOPER (familia 8) y los 14 efectos de actuación (M9). El id de efecto del pad i (1..15) es 15 + i; las
+     * familias 9 MOD, 10 BUILD y 11 PITCH son nuevas. Mismos nombres y familias que `beatFxForPad2` / `beatFxFamily2` del núcleo.
+     */
+    val pads2: List<BeatFxPad> = listOf(
+        BeatFxPad("off", "OFF", 0), BeatFxPad("looper", "LOOPER", 8), BeatFxPad("pstup", "PSTUT+", 11),
+        BeatFxPad("pstdn", "PSTUT-", 11), BeatFxPad("talk", "TALKBOX", 9), BeatFxPad("flang", "FLANGER", 9),
+        BeatFxPad("phase", "PHASER", 9), BeatFxPad("apan", "AUTOPAN", 9), BeatFxPad("riser", "RISER", 10),
+        BeatFxPad("down", "DOWNLFT", 10), BeatFxPad("bspin", "BACKSPN", 2), BeatFxPad("sgate", "STGATE", 3),
+        BeatFxPad("oct", "OCT UP", 11), BeatFxPad("ring", "RINGMOD", 9), BeatFxPad("frz", "FREEZE", 6),
+        BeatFxPad("roll", "BEATRL", 1),
+    )
+
+    /** Id de efecto del pad [idx] (0..15) de la página 2: `15 + idx` para los pads 1..15 (OFF = 0 nunca está activo). */
+    fun effectIdPage2(idx: Int): Int = if (idx <= 0) 0 else 15 + idx
+
+    /** Texto de lo que controla el strip con el efecto [id] (0..30); igual que `beatFxCtlLabelId` del núcleo. */
+    fun ctlLabelFor(id: Int): String = when (id) {
+        16 -> "SPEED"
+        17, 18, 22 -> "GRID"
+        19 -> "VOWEL"
+        20, 14 -> "FEEDBACK"
+        21, 10, 11 -> "DEPTH"
+        23, 24, 25, 30, 7 -> "DURATION"
+        26 -> "PATTERN"
+        27 -> "INTERVAL"
+        28 -> "FREQ"
+        29 -> "GRAIN"
+        9 -> "POSITION"
+        13 -> "CUTOFF"
+        15 -> "AMOUNT"
+        else -> "WET"
     }
     val QUANT_LABELS = listOf("OFF", "1/16", "1/8", "1/4", "BAR")
 
@@ -583,6 +714,9 @@ object BeatFxDefaults {
 
     /** Id de efecto del LOOPER en `active` / `pending`. */
     const val LOOPER_ID = 16
+
+    /** Número de ids de efecto (0 = OFF .. 30). */
+    const val EFFECT_COUNT = 31
 
     /**
      * Velocidad del LOOPER (-2..+2) para la posición x (0..1) de la tira; misma curva que `looperSpeed` del núcleo:
@@ -600,10 +734,13 @@ object BeatFxDefaults {
 }
 
 /**
- * Bloque `beatfx` de statusJson. [active] y [pending] son ids de efecto 0..16 (-1 = ninguno; en la página 1 el id es el
- * pad; 16 = LOOPER); [held] los pads mantenidos (0..15 página 1, 16..31 página 2 = pad + 16); [quant] 0 OFF, 1 1/16, 2 1/8,
- * 3 1/4, 4 BAR; [wet] 0..1; [ctlLabel] lo que controla la tira; [page] la página que muestra el MK2 (2 con SHIFT); [len] y
- * [lenLabels] la longitud del LOOPER; [pads2] los pads de la página 2.
+ * Bloque `beatfx` de statusJson. [active] (el último efecto pulsado que sigue activo) y [pending] son ids de efecto 0..30 (-1 =
+ * ninguno; en la página 1 el id es el pad; en la 2, 15 + pad; 16 = LOOPER); [activeList] y [pendingList] son TODOS los activos y
+ * pendientes (M7.2) en el orden de la cadena (TIEMPO y luego PROC); [multi] varios efectos a la vez; [ctl] la posición del strip
+ * (0..1) que el núcleo aplica al último efecto y [ctlTouching] si hay un dedo en él (el del MK2 o el de la tablet); [held] los
+ * pads mantenidos (0..15 página 1, 16..31 página 2 = pad + 16); [quant] 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR; [wet] 0..1;
+ * [ctlLabel] lo que controla la tira; [page] la página que se muestra (la activa; con SHIFT mantenido en el MK2, la otra); [len]
+ * y [lenLabels] la longitud del LOOPER; [pads2] los pads de la página 2.
  */
 @androidx.compose.runtime.Immutable
 data class BeatFxInfo(
@@ -619,22 +756,31 @@ data class BeatFxInfo(
     val len: Int = 2,
     val lenLabels: List<String> = BeatFxDefaults.LEN_LABELS,
     val pads2: List<BeatFxPad> = BeatFxDefaults.pads2,
+    val activeList: List<Int> = emptyList(),
+    val pendingList: List<Int> = emptyList(),
+    val multi: Boolean = true,
+    val ctl: Float = 0.5f,
+    val ctlTouching: Boolean = false,
 ) {
     fun pad(i: Int): BeatFxPad = pads.getOrElse(i) { BeatFxDefaults.pads[i.coerceIn(0, 15)] }
     fun pad2(i: Int): BeatFxPad = pads2.getOrElse(i) { BeatFxDefaults.pads2[i.coerceIn(0, 15)] }
 
-    /** Nombre del efecto de id [id] (0..16) o "-". */
+    /** Nombre del efecto de id [id] (0..30) o "-". */
     fun effectName(id: Int): String = when (id) {
         in 0..15 -> pad(id).name
-        BeatFxDefaults.LOOPER_ID -> pads2[1].name
+        in 16..BeatFxDefaults.EFFECT_COUNT - 1 -> pad2(id - 15).name
         else -> "-"
     }
 
-    /** Nombre del efecto activo o "-". */
+    /** Nombre del efecto activo (el último pulsado) o "-". */
     val activeName: String get() = effectName(active)
 
+    /** La cadena activa escrita: "RPT 1/16 → DJ FILT → GATE 8" (vacía si no suena nada). */
+    val chainText: String get() = activeList.joinToString(" → ") { effectName(it) }
+
     /** El LOOPER suena o espera su arranque: se muestran la longitud y la tira SPEED. */
-    val looperOn: Boolean get() = active == BeatFxDefaults.LOOPER_ID || pending == BeatFxDefaults.LOOPER_ID
+    val looperOn: Boolean get() = BeatFxDefaults.LOOPER_ID in activeList || BeatFxDefaults.LOOPER_ID in pendingList ||
+        active == BeatFxDefaults.LOOPER_ID || pending == BeatFxDefaults.LOOPER_ID
 }
 
 private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
@@ -646,7 +792,7 @@ private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
         if (p == null) d else BeatFxPad(
             id = p.optString("id", d.id).ifEmpty { d.id },
             name = p.optString("name", d.name).ifEmpty { d.name },
-            fam = p.optInt("fam", d.fam).coerceIn(0, 8),
+            fam = p.optInt("fam", d.fam).coerceIn(0, 11),
         )
     }
     val arr2 = o.optJSONArray("pads2")
@@ -656,16 +802,23 @@ private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
         if (p == null) d else BeatFxPad(
             id = p.optString("id", d.id).ifEmpty { d.id },
             name = p.optString("name", d.name).ifEmpty { d.name },
-            fam = p.optInt("fam", d.fam).coerceIn(0, 8),
+            fam = p.optInt("fam", d.fam).coerceIn(0, 11),
         )
     }
     val lA = o.optJSONArray("lenLabels")
     val lenLabels = if (lA == null || lA.length() == 0) BeatFxDefaults.LEN_LABELS else List(lA.length()) { lA.optString(it) }
     val hA = o.optJSONArray("held")
+    fun ids(a: org.json.JSONArray?): List<Int> =
+        if (a == null) emptyList() else (0 until a.length()).map { a.optInt(it, -1) }.filter { it in 1 until BeatFxDefaults.EFFECT_COUNT }
     val wet = o.optDouble("wet", 1.0).let { if (it.isNaN()) 1.0 else if (it > 1.5) it / 100.0 else it }
     return BeatFxInfo(
-        active = o.optInt("active", -1).let { if (it in 0..16) it else -1 },
-        pending = o.optInt("pending", -1).let { if (it in 0..16) it else -1 },
+        active = o.optInt("active", -1).let { if (it in 0 until BeatFxDefaults.EFFECT_COUNT) it else -1 },
+        pending = o.optInt("pending", -1).let { if (it in 0 until BeatFxDefaults.EFFECT_COUNT) it else -1 },
+        activeList = ids(o.optJSONArray("activeList")),
+        pendingList = ids(o.optJSONArray("pendingList")),
+        multi = o.optBoolean("multi", true),
+        ctl = o.optDouble("ctl", 0.5).let { if (it.isNaN()) 0.5f else it.toFloat().coerceIn(0f, 1f) },
+        ctlTouching = o.optBoolean("ctlTouching", false),
         held = if (hA == null) emptySet() else (0 until hA.length()).map { hA.optInt(it, -1) }.filter { it in 0..31 }.toSet(),
         quant = o.optInt("quant", 1).coerceIn(0, 4),
         latch = o.optBoolean("latch"),
@@ -739,6 +892,8 @@ data class AudioInfo(
     val latencyMs: Double = 0.0,
     val cpu: Int = 0,
     val midiConnected: Boolean = false,
+    /** M8: bloque `cpu` completo (pico, guard de voces...). [cpu] es su `load` en %. */
+    val cpuInfo: CpuInfo = CpuInfo(),
 )
 
 /** Entrada de la ventana del browser (archivo, carpeta o proyecto). */
@@ -840,6 +995,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
     val o = JSONObject(json)
     val a = o.optJSONObject("audio")
     val m = o.optJSONObject("midi")
+    val cpuInfo = parseCpuAny(o)
     val swingRaw = if (o.has("swing")) o.optDouble("swing", -1.0) else -1.0
     val swing = when {
         swingRaw.isNaN() || swingRaw < 0 -> -1.0
@@ -899,8 +1055,9 @@ fun parseUiStatus(json: String): ParsedStatus = try {
         AudioInfo(
             sampleRate = a?.optInt("sampleRate") ?: 0,
             latencyMs = a?.optDouble("latencyMs", 0.0)?.takeUnless { it.isNaN() } ?: 0.0,
-            cpu = o.optInt("cpu"),
+            cpu = cpuInfo.let { (it.load * 100f).roundToInt() },
             midiConnected = m?.optBoolean("connected") ?: false,
+            cpuInfo = cpuInfo,
         ),
         o.optDouble("loopPos", 0.0).let { if (it.isNaN()) 0f else it.toFloat() },
         parseBrowse(o.optJSONObject("browse")),

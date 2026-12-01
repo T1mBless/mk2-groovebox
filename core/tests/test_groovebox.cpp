@@ -3671,7 +3671,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
         std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    CHECK(text.find("\"version\": 6") != std::string::npos);
+    CHECK(text.find("\"version\": 7") != std::string::npos);
     CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
     // Cambiarlo todo y recargar
     r.gb.setModeById("machine");
@@ -5431,7 +5431,7 @@ TEST(project_v3_roundtrips_16_sequences_song_and_names_and_v2_loads_into_sequenc
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v3" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 6") != std::string::npos);
+        CHECK(text.find("\"version\": 7") != std::string::npos);
         CHECK(text.find("\"sequences\"") != std::string::npos);
         // un cambio en las secuencias lo marca como modificado
         r.gb.seqSetName(2, "otra");
@@ -5651,7 +5651,7 @@ TEST(seq_step_next_song_lcd_frames_stay_within_the_png_budget) {
             } else {
                 m.titleLeft = "SONG";
                 m.titleRight = "ON LOOP";
-                for (int k = 0; k < 5; ++k) m.sgLines.push_back("0" + std::to_string(k + 1) + " SEQ0" + std::to_string(k + 1) + " seq_name x16");
+                for (int k = 0; k < 5; ++k) m.sgLines.push_back("0" + std::to_string(k + 1) + " SEQ0" + std::to_string(k + 1) + " x16 seq_name");
                 m.sgSel = 2;
                 m.sgPlay = 1;
             }
@@ -6536,7 +6536,7 @@ TEST(project_v5_roundtrips_the_whole_mixer_and_v3_loads_defaults) {
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v5" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 6") != std::string::npos);
+        CHECK(text.find("\"version\": 7") != std::string::npos);
         CHECK(text.find("\"send\"") != std::string::npos && text.find("\"eq\"") != std::string::npos);
         CHECK(text.find("\"programs\"") != std::string::npos && text.find("\"aux\"") != std::string::npos &&
               text.find("\"master\"") != std::string::npos && text.find("\"ins\"") != std::string::npos);
@@ -6786,7 +6786,7 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
                 r.gb.fxSelect(dest.chain, dest.slots - 1);  // el ultimo slot
                 r.gb.fxSetType(dest.chain, dest.slots - 1, FxType::Off);
                 if (t > 0) CHECK(r.gb.fxSetType(dest.chain, dest.slots - 1, static_cast<FxType>(t)));
-                for (int i = 0; i < kFxParams; ++i) r.gb.fxSetParam(dest.chain, dest.slots - 1, i, i % 2 ? 1.0f : 0.0f);
+                for (int i = 0; i < kFxPageParams; ++i) r.gb.fxSetParam(dest.chain, dest.slots - 1, i, i % 2 ? 1.0f : 0.0f);
                 r.gb.fxSetParam(dest.chain, dest.slots - 1, 4, 1.0f);
                 if (dest.chain >= kChainAux0 && dest.chain < kChainMaster) r.gb.fxSetReturn(dest.chain - kChainAux0, -60.0f);
                 const auto pg = r.gb.page();
@@ -7096,6 +7096,7 @@ TEST(m7_beat_fx_hold_stack_returns_to_the_previous_pad) {
     Rig r;
     CHECK(r.attach());
     enterBeatFx(r);
+    r.gb.beatFxSetMulti(false);  // sin MULTI: pila de mantenidos y el ultimo gana (comportamiento de M7)
     bfPadDown(r, 3);
     r.render(3);
     CHECK_EQ(bfActiveIdx(r), 3);
@@ -7620,7 +7621,7 @@ TEST(m7_new_project_empties_everything) {
     CHECK_EQ(st.selectedSlot, 0);
     CHECK_EQ(st.beatFx.quant, 1);
     CHECK(!st.beatFx.latch && std::abs(st.beatFx.wet - 1.0f) < 1e-6f);
-    CHECK(!st.stripSpring && st.throwAux == 1 && st.stripTarget.empty());
+    CHECK(!st.stripSpring && st.throwAux == 1 && st.stripTarget.empty());
     CHECK(st.stripMode == StripMode::Auto);  // sin el campo en el proyecto: AUTO
     CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
     CHECK(!st.project.dirty);
@@ -7761,7 +7762,7 @@ TEST(m7_project_v6_round_trip_and_v5_loads_with_defaults) {
     settle(r);
     CHECK(!r.gb.status().project.dirty);
     const std::string text = readText(fs::path(l.projDir) / "v6" / "project.json");
-    CHECK(text.find("\"version\": 6") != std::string::npos);
+    CHECK(text.find("\"version\": 7") != std::string::npos);
     CHECK(text.find("\"beatfx\"") != std::string::npos && text.find("\"strip\"") != std::string::npos);
     // cambiar y recargar
     r.gb.beatFxSetQuant(0);
@@ -7790,7 +7791,7 @@ TEST(m7_project_v6_round_trip_and_v5_loads_with_defaults) {
     const size_t b = old.find("\"song\"");
     CHECK(a != std::string::npos && b != std::string::npos && a < b);
     if (a != std::string::npos && b != std::string::npos && a < b) old.erase(a, b - a);
-    const size_t v = old.find("\"version\": 6");
+    const size_t v = old.find("\"version\": 7");
     CHECK(v != std::string::npos);
     if (v != std::string::npos) old.replace(v, 12, "\"version\": 5");
     {
@@ -8017,6 +8018,7 @@ TEST(m8_beat_fx_page2_pad_keeps_going_when_shift_is_released_and_releases_on_its
     Rig r;
     CHECK(r.attach());
     enterBeatFx(r);
+    r.gb.beatFxSetMulti(false);  // la pila de "vuelve al anterior" es del modo sin MULTI
     r.down(Button::SHIFT);
     bfPadDown(r, 1);
     r.up(Button::SHIFT);  // SHIFT suelto con el pad aun mantenido: el LOOPER sigue
@@ -8049,12 +8051,16 @@ TEST(m8_beat_fx_page2_empty_pads_do_nothing_pad_1_is_off_and_latch_works) {
     CHECK(r.attach());
     enterBeatFx(r);
     r.down(Button::SHIFT);
-    for (int p = 2; p < 16; ++p) {
+    for (int p = 2; p < 16; ++p) {  // M7.2: los 16 pads de la pagina 2 tienen efecto (id = 15 + pad)
         bfPadDown(r, p);
         r.render(2);
+        CHECK_EQ(bfActiveIdx(r), 15 + p);
+        CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(1));
+        CHECK_EQ(r.gb.status().beatFx.held[0], 16 + p);
+        bfPadUp(r, p);
+        r.render(6);
         CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
         CHECK(r.gb.status().beatFx.held.empty());
-        bfPadUp(r, p);
     }
     bfPadDown(r, 1);
     r.render(3);
@@ -8124,8 +8130,11 @@ TEST(m8_beat_fx_jog_changes_the_looper_length_and_the_tablet_api_matches) {
     r.render(3);
     CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
     CHECK_EQ(r.gb.status().beatFx.held[0], 17);
-    r.gb.beatFxPad2(5, true);  // vacio
-    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(1));
+    r.gb.beatFxPad2(5, true);  // pad 6 de la pagina 2 = FLANGER (PROC): suena a la vez que el LOOPER (MULTI)
+    r.render(3);
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(2));
+    CHECK_EQ(bfActiveIdx(r), 20);
+    r.gb.beatFxPad2(5, false);
     r.gb.beatFxPad2(1, false);
     r.render(6);
     CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
@@ -8153,7 +8162,7 @@ TEST(m8_beat_fx_page2_pad_leds_looper_has_its_own_family_color) {
     if (a) {
         CHECK(rgb(*a, 0, 0) > 0 && rgb(*a, 0, 0) < 40);                     // pad 1 (OFF): blanco tenue
         CHECK(rgb(*a, 1, 0) + rgb(*a, 1, 1) + rgb(*a, 1, 2) > 0);           // pad 2 (LOOPER): tenue
-        for (int p = 2; p < 16; ++p) CHECK_EQ(rgb(*a, p, 0) + rgb(*a, p, 1) + rgb(*a, p, 2), 0);  // vacios apagados
+        for (int p = 2; p < 16; ++p) CHECK(rgb(*a, p, 0) + rgb(*a, p, 1) + rgb(*a, p, 2) > 0);  // M7.2: los 16 pads tienen efecto (tenues)
     }
     bfPadDown(r, 1);
     r.render(3);
@@ -8176,7 +8185,14 @@ TEST(m8_beat_fx_lcd_page_indicator_looper_line_and_page2_grid) {
     CHECK(Framebuffer::textWidth("LOOPER", 1) <= 38);
     CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(0)), std::string("OFF"));
     CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(1)), std::string("LOOPER"));
-    CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(7)), std::string("-"));
+    // M7.2: nombres cortos de los 14 efectos nuevos (como mucho 6 caracteres: la celda mide 40 px)
+    const char* const names2[16] = {"OFF", "LOOPER", "PSTUT+", "PSTUT-", "TALK", "FLANG", "PHASER", "APAN",
+                                    "RISER", "DOWN", "BSPIN", "STGATE", "OCT+", "RING", "FREEZE", "BROLL"};
+    for (int i = 0; i < 16; ++i) {
+        CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(i)), std::string(names2[i]));
+        CHECK(std::strlen(app::lcdc::detail::beatFxLcdName2(i)) <= 6);
+        CHECK(Framebuffer::textWidth(app::lcdc::detail::beatFxLcdName2(i), 1) <= 38);
+    }
     CHECK(Framebuffer::textWidth("Q1/16", 1) + 6 + Framebuffer::textWidth("LT OFF", 1) + 6 + Framebuffer::textWidth("W100%", 1) + 6 +
               Framebuffer::textWidth("L1/16", 1) <= 156);
     app::lcdc::Model m;
@@ -8411,6 +8427,489 @@ TEST(m71_idle_screensaver_after_5_minutes_wakes_without_acting_and_user_activity
     CHECK(!r.gb.status().saverActive);
     r.gb.pumpUi();
     CHECK(!r.gb.status().saverActive);
+}
+
+
+// ---------------------------------------------------------------------------
+// M7.2: BEAT FX en paralelo, paginas con los bancos, ctl en el JSON y SONG con los pads
+// ---------------------------------------------------------------------------
+namespace {
+unsigned bfMask(Rig& r) { return r.gb.engine().beatFxActiveMask(); }
+constexpr unsigned bit(int id) { return 1u << static_cast<unsigned>(id); }
+}  // namespace
+
+TEST(m72_multi_pads_are_independent_and_pad_1_releases_everything) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    CHECK(r.gb.status().beatFx.multi);  // ON por defecto
+    bfPadDown(r, 3);                    // RPT 1/16 (TIEMPO)
+    bfPadDown(r, 13);                   // DJ FILT (PROC)
+    bfPadDown(r, 10);                   // GATE 8 (PROC)
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(3) | bit(13) | bit(10));
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(3));
+    CHECK_EQ(r.gb.status().beatFx.active, 10);  // el ultimo pulsado
+    const std::vector<int> chain = r.gb.status().beatFx.activeList;  // TIEMPO, filtro y gate: orden fijo
+    CHECK(chain == (std::vector<int>{3, 13, 10}));
+    CHECK(r.gb.status().beatFx.pendingList.empty());
+    bfPadUp(r, 13);  // soltar uno solo lo saca a el
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(3) | bit(10));
+    CHECK_EQ(r.gb.status().beatFx.active, 10);
+    bfPadDown(r, 6);  // otro TIEMPO: sustituye al RPT; al soltarlo NO vuelve el anterior (sin pila)
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(6) | bit(10));
+    bfPadUp(r, 6);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(10));
+    // 4.o PROC: sustituye al mas antiguo
+    bfPadDown(r, 11);
+    bfPadDown(r, 14);
+    bfPadDown(r, 15);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(11) | bit(14) | bit(15));  // GATE 8 (el mas antiguo) salio
+    // el pad 1 (OFF) suelta TODO aunque sigan pulsados
+    bfPadDown(r, 0);
+    r.render(6);
+    CHECK_EQ(bfMask(r), 0u);
+    CHECK(r.gb.status().beatFx.held.empty());
+    CHECK(r.gb.status().beatFx.activeList.empty());
+    for (int p : {11, 14, 15, 0, 10, 3}) bfPadUp(r, p);
+    r.render(6);
+    CHECK_EQ(bfMask(r), 0u);
+}
+
+TEST(m72_multi_latch_hooks_each_pad_on_its_own_and_multi_off_keeps_the_stack) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.gb.beatFxSetLatch(true);
+    bfPadDown(r, 3);
+    bfPadUp(r, 3);
+    bfPadDown(r, 13);
+    bfPadUp(r, 13);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(3) | bit(13));  // enganchados los dos
+    bfPadDown(r, 3);                        // el mismo pad solo suelta el suyo
+    bfPadUp(r, 3);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(13));
+    bfPadDown(r, 0);
+    bfPadUp(r, 0);
+    r.render(6);
+    CHECK_EQ(bfMask(r), 0u);
+    // MULTI OFF: cada arranque sustituye a todo (y cambiar el conmutador suelta lo que suene)
+    bfPadDown(r, 13);
+    bfPadUp(r, 13);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(13));
+    r.gb.beatFxSetMulti(false);
+    r.render(6);
+    CHECK(!r.gb.status().beatFx.multi);
+    CHECK_EQ(bfMask(r), 0u);
+    bfPadDown(r, 3);
+    bfPadUp(r, 3);
+    bfPadDown(r, 13);
+    bfPadUp(r, 13);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(13));  // solo el ultimo
+    r.gb.beatFxSetMulti(true);
+    r.render(6);
+    CHECK(r.gb.status().beatFx.multi);
+    CHECK_EQ(bfMask(r), 0u);
+}
+
+TEST(m72_pending_list_follows_each_quantized_start) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.gb.hostSetLengthBars(1);
+    r.gb.play();
+    r.render(40);
+    r.gb.beatFxSetQuant(4);  // BAR: tarda en llegar el limite
+    r.gb.beatFxPad(3, true);
+    r.gb.beatFxPad(13, true);
+    r.render(2);
+    CHECK(r.gb.status().beatFx.activeList.empty());
+    CHECK_EQ(r.gb.status().beatFx.pendingList.size(), static_cast<size_t>(2));
+    CHECK(r.gb.status().beatFx.pending >= 0);
+    r.gb.beatFxPad(13, false);  // soltar antes del limite cancela solo ese
+    r.render(2);
+    CHECK(r.gb.status().beatFx.pendingList == (std::vector<int>{3}));
+    r.gb.beatFxPad(3, false);
+    r.render(2);
+    CHECK(r.gb.status().beatFx.pendingList.empty());
+}
+
+TEST(m72_bank_buttons_pick_the_page_with_leds_and_shift_fires_the_other_page_momentarily) {
+    Rig r;
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 3);  // fuera de BEAT FX: la logica normal de banco
+    enterBeatFx(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    CHECK_EQ(led(Button::BANK_AE), 3);
+    CHECK_EQ(led(Button::BANK_BF), 0);
+    r.press(Button::BANK_BF);  // BANK B = pagina 2
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().beatFx.page, 2);
+    CHECK_EQ(led(Button::BANK_AE), 0);
+    CHECK_EQ(led(Button::BANK_BF), 3);
+    CHECK_EQ(r.gb.status().bank, 0);  // no cambia el banco de pads
+    bfPadDown(r, 4);                  // pad 5 de la pagina 2 = TALKBOX (id 19)
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(19));
+    CHECK_EQ(r.gb.status().beatFx.held[0], 20);
+    // SHIFT + pad dispara la OTRA pagina (la 1) de forma momentanea; la pagina mostrada cambia mientras tanto
+    r.down(Button::SHIFT);
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    bfPadDown(r, 2);  // RPT 1/8
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(19) | bit(2));  // el TALKBOX (PROC) y el RPT (TIEMPO) a la vez
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().beatFx.page, 2);
+    bfPadUp(r, 2);  // se suelta en la pagina en que se pulso
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(19));
+    // cambiar de pagina con un efecto mantenido no lo corta
+    r.press(Button::BANK_AE);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    CHECK_EQ(led(Button::BANK_AE), 3);
+    CHECK_EQ(led(Button::BANK_BF), 0);
+    r.render(6);
+    CHECK_EQ(bfMask(r), bit(19));
+    bfPadUp(r, 4);
+    r.render(6);
+    CHECK_EQ(bfMask(r), 0u);
+    // C y D: PAGE EMPTY y su LED parpadea un momento; la pagina no cambia
+    r.press(Button::BANK_CG);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("PAGE EMPTY"));
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    bool lit = false, dark = false;
+    for (int i = 0; i < 4; ++i) {
+        r.advanceMs(125);
+        r.gb.pumpUi();
+        if (led(Button::BANK_CG) == 3) lit = true;
+        if (led(Button::BANK_CG) == 0) dark = true;
+    }
+    CHECK(lit && dark);
+    r.advanceMs(1500);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_CG), 0);  // el parpadeo acaba
+    CHECK_EQ(led(Button::BANK_AE), 3);
+    // al salir del modo vuelve la logica normal de bancos
+    r.press(Button::BANK_BF);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_BF), 3);
+    modePad(r, 0);  // MODE + pad 1 = MAIN
+    r.gb.pumpUi();
+    CHECK(r.gb.page().mode == Mode::Main);
+    CHECK_EQ(led(Button::BANK_AE), 3);
+    CHECK_EQ(led(Button::BANK_BF), 0);
+    // en otros modos los botones de banco siguen cambiando el banco
+    r.press(Button::BANK_BF);
+    CHECK_EQ(r.gb.status().bank, 1);
+}
+
+TEST(m72_page2_pad_leds_show_every_active_effect_and_the_chain_text_is_built) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    auto lastPads = [&]() -> const std::vector<std::uint8_t>* {
+        for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+            if (it->size() == 5 + 2 + 64 + 1 && (*it)[1] == 0x47 && (*it)[3] == 0x4A && (*it)[4] == 0x65) return &*it;
+        return nullptr;
+    };
+    auto mx = [&](const std::vector<std::uint8_t>& m, int pad) {
+        int v = 0;
+        for (int c = 0; c < 3; ++c) v = std::max(v, static_cast<int>(m[7 + static_cast<size_t>(pad) * 4 + 1 + static_cast<size_t>(c)]));
+        return v;
+    };
+    bfPadDown(r, 3);   // pagina 1: RPT 1/16
+    bfPadDown(r, 13);  // DJ FILT
+    r.render(6);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const auto* a = lastPads();
+    CHECK(a != nullptr);
+    if (a) {
+        CHECK_EQ(mx(*a, 3), 127);   // TODOS los activos al maximo
+        CHECK_EQ(mx(*a, 13), 127);
+        CHECK(mx(*a, 5) > 0 && mx(*a, 5) < 60);  // el resto, tenue
+    }
+    r.press(Button::BANK_BF);
+    bfPadDown(r, 6);  // PHASER (PROC): se suma a la cadena
+    r.render(6);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const auto* b = lastPads();
+    CHECK(b != nullptr);
+    if (b) {
+        CHECK_EQ(mx(*b, 6), 127);
+        CHECK(mx(*b, 3) > 0 && mx(*b, 3) < 60);  // los de la pagina 1 ya no son los pads de esta pagina
+    }
+    CHECK(r.gb.status().beatFx.activeList == (std::vector<int>{3, 13, 21}));
+    // LCD: la cadena escrita y todos los activos en inverso
+    app::lcdc::Model m;
+    m.mode = Mode::BeatFx;
+    m.fields = {{"quant", "Quant", "1/16", true}, {"latch", "Latch", "OFF", true}, {"wet", "Wet", "100%", true}, {"len", "Len", "1/4", true}};
+    m.bfPage = 1;
+    m.bfActMask = bit(3) | bit(13) | bit(10) | bit(14);
+    Framebuffer withChain, without;
+    m.bfChain = "RPT16>FILT>GATE8>ECHO";
+    app::lcdc::draw(withChain, m);
+    m.bfChain.clear();
+    app::lcdc::draw(without, m);
+    CHECK(std::memcmp(withChain.data(), without.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    // peor caso: 4 efectos y los nombres mas largos entran en 6 mensajes SysEx
+    m.bfChain = "RPT16>STGATE>PHASER>FREEZE";
+    m.bfPage = 2;
+    m.bfActMask = bit(26) | bit(21) | bit(29) | bit(28);
+    m.bfPendMask = bit(17);
+    m.bfBlink = true;
+    Framebuffer worst;
+    app::lcdc::draw(worst, m);
+    const auto msgs = worst.toLcdMessages();
+    CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+    for (const auto& s : msgs) CHECK(s.size() <= kLcdMaxSysexSafe);
+    CHECK(Framebuffer::textWidth("RPT16>STGATE>PHASER>FREEZE", 1) <= 156);
+    app::lcdc::Model a2 = m, b2 = m;
+    b2.bfActMask = 0;
+    CHECK(!(a2 == b2));
+    b2 = m;
+    b2.bfChain = "X";
+    CHECK(!(a2 == b2));
+}
+
+TEST(m72_beatfx_status_reports_ctl_and_ctl_touching_from_the_strip_and_the_tablet) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    CHECK(!r.gb.status().beatFx.ctlTouching);
+    CHECK(std::abs(r.gb.status().beatFx.ctl - 0.5f) < 1e-6f);
+    bfPadDown(r, 13);  // DJ FILT: el strip es el corte
+    r.render(4);
+    touchStrip(r, true);
+    r.strip(4096);
+    CHECK(r.gb.status().beatFx.ctlTouching);
+    CHECK(std::abs(r.gb.status().beatFx.ctl - 0.25f) < 0.01f);
+    CHECK_EQ(r.gb.status().beatFx.ctlLabel, std::string("CUTOFF"));
+    r.strip(12288);
+    CHECK(std::abs(r.gb.status().beatFx.ctl - 0.75f) < 0.01f);
+    touchStrip(r, false);  // al soltar, ctlTouching baja y ctl se queda en el ultimo valor
+    CHECK(!r.gb.status().beatFx.ctlTouching);
+    CHECK(std::abs(r.gb.status().beatFx.ctl - 0.75f) < 0.01f);
+    r.gb.beatFxSetCtl(0.2f, true);  // la tablet
+    CHECK(r.gb.status().beatFx.ctlTouching);
+    CHECK(std::abs(r.gb.status().beatFx.ctl - 0.2f) < 1e-6f);
+    r.gb.beatFxSetCtl(0.2f, false);
+    CHECK(!r.gb.status().beatFx.ctlTouching);
+    bfPadUp(r, 13);
+    r.render(4);
+}
+
+TEST(m72_project_v7_saves_multi_and_page_and_a_v6_loads_with_the_defaults) {
+    Rig r;
+    Lib l("m72_proj_v7");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    settle(r);
+    r.gb.beatFxSetMulti(false);
+    r.gb.beatFxSetPage(2);
+    CHECK_EQ(r.gb.saveProject("v7"), std::string("v7"));
+    settle(r);
+    const std::string text = readText(fs::path(l.projDir) / "v7" / "project.json");
+    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"multi\": false") != std::string::npos);
+    CHECK(text.find("\"page\": 2") != std::string::npos);
+    r.gb.beatFxSetMulti(true);
+    r.gb.beatFxSetPage(1);
+    CHECK(r.gb.loadProject("v7"));
+    settle(r);
+    r.render(2);
+    CHECK(!r.gb.status().beatFx.multi);
+    enterBeatFx(r);
+    CHECK_EQ(r.gb.status().beatFx.page, 2);  // la pagina activa se restaura
+    // una v6: sin multi ni page -> ON y pagina 1
+    std::string old = text;
+    const size_t a = old.find("\"multi\"");
+    CHECK(a != std::string::npos);
+    if (a != std::string::npos) old.replace(a, 7, "\"mxxxx\"");
+    const size_t b = old.find("\"page\"");
+    CHECK(b != std::string::npos);
+    if (b != std::string::npos) old.replace(b, 6, "\"pgxx\"");
+    app::ProjectData chk;
+    std::string err;
+    CHECK(app::projectFromJson(old, chk, err));
+    CHECK(chk.beatMulti);
+    CHECK_EQ(chk.beatPage, 1);
+    app::ProjectData chk2;
+    CHECK(app::projectFromJson(text, chk2, err));
+    CHECK(!chk2.beatMulti);
+    CHECK_EQ(chk2.beatPage, 2);
+}
+
+namespace {
+std::vector<std::pair<int, int>> songOf(Rig& r) {
+    std::vector<std::pair<int, int>> v;
+    for (const auto& st : r.gb.status().seq.song) v.emplace_back(st.seq, st.reps);
+    return v;
+}
+}  // namespace
+
+TEST(m72_song_pads_add_insert_delete_reps_undo_redo_and_the_cursor_follows) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    modePad(r, 7);  // MODE + pad 8 = SONG
+    CHECK(r.gb.page().mode == Mode::Song);
+    using SongV = std::vector<std::pair<int, int>>;
+    r.padHit(2, 100);  // pad 3 = secuencia 3: lista vacia -> el primero
+    r.padHit(4, 100);  // pad 5: despues del cursor (que esta al final)
+    CHECK(songOf(r) == (SongV{{2, 1}, {4, 1}}));
+    CHECK_EQ(r.gb.status().seq.songStep, 1);  // el cursor pasa al paso nuevo
+    CHECK_EQ(countNoteOn(r), 0);              // los pads no suenan ni graban
+    r.gb.songSetCursor(0);
+    CHECK_EQ(r.gb.status().seq.songStep, 0);
+    r.padHit(6, 100);  // pad 7: DESPUES del cursor (en medio)
+    CHECK(songOf(r) == (SongV{{2, 1}, {6, 1}, {4, 1}}));
+    CHECK_EQ(r.gb.status().seq.songStep, 1);
+    r.down(Button::SHIFT);
+    r.padHit(1, 100);  // SHIFT + pad 2: ANTES del cursor
+    r.up(Button::SHIFT);
+    CHECK(songOf(r) == (SongV{{2, 1}, {1, 1}, {6, 1}, {4, 1}}));
+    CHECK_EQ(r.gb.status().seq.songStep, 1);
+    // jog: mueve el cursor
+    r.jog(1);
+    CHECK_EQ(r.gb.status().seq.songStep, 2);
+    r.jog(-1);
+    // + / -: repeticiones del paso del cursor (1..16)
+    r.press(Button::PLUS);
+    r.press(Button::PLUS);
+    CHECK_EQ(songOf(r)[1].second, 3);
+    r.press(Button::MINUS);
+    CHECK_EQ(songOf(r)[1].second, 2);
+    for (int i = 0; i < 30; ++i) r.press(Button::PLUS);
+    CHECK_EQ(songOf(r)[1].second, 16);
+    for (int i = 0; i < 30; ++i) r.press(Button::MINUS);
+    CHECK_EQ(songOf(r)[1].second, 1);
+    // ERASE (solo) borra el paso del cursor
+    r.press(Button::ERASE);
+    CHECK(songOf(r) == (SongV{{2, 1}, {6, 1}, {4, 1}}));
+    CHECK_EQ(r.gb.status().seq.songStep, 1);
+    // UNDO / REDO (SHIFT + UNDO) de la cancion
+    r.press(Button::UNDO);
+    CHECK(songOf(r) == (SongV{{2, 1}, {1, 1}, {6, 1}, {4, 1}}));
+    r.press(Button::UNDO);  // deshace el ultimo cambio de repeticiones (30 pulsaciones -, la ultima efectiva)
+    CHECK(songOf(r)[1].second > 1);
+    r.down(Button::SHIFT);
+    r.press(Button::UNDO);  // REDO
+    r.up(Button::SHIFT);
+    CHECK_EQ(songOf(r)[1].second, 1);
+    const SongV latest = songOf(r);
+    for (int i = 0; i < 80; ++i) r.press(Button::UNDO);  // el undo (16 niveles) se agota sin romper nada
+    const SongV oldest = songOf(r);
+    CHECK(oldest != latest);
+    r.press(Button::UNDO);
+    CHECK(songOf(r) == oldest);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("SONG: NOTHING TO UNDO"));
+    r.down(Button::SHIFT);
+    int redos = 0;
+    for (; redos < 40 && songOf(r) != latest; ++redos) r.press(Button::UNDO);  // REDO hasta volver al ultimo estado
+    CHECK(redos >= 10 && redos <= 16);
+    r.up(Button::SHIFT);
+    r.render(6);
+    CHECK(songOf(r) == latest);
+    CHECK_EQ(r.gb.engine().snapshotStatus().songSteps, static_cast<int>(songOf(r).size()));  // el Engine tiene la misma lista
+    // la cancion llena avisa y no revienta
+    for (int i = 0; i < 70; ++i) r.padHit(i % 16, 100);
+    CHECK_EQ(r.gb.status().seq.song.size(), static_cast<size_t>(kMaxSongSteps));
+    // el Engine la recibio entera
+    r.render(6);
+    CHECK_EQ(r.gb.engine().snapshotStatus().songSteps, kMaxSongSteps);
+    // otros modos: los pads vuelven a sonar
+    modePad(r, 0);
+    const int before = countNoteOn(r);
+    r.padHit(0, 100);
+    r.render(2);
+    CHECK(countNoteOn(r) > before || r.hits.size() > 0);
+}
+
+TEST(m72_song_move_reorders_with_one_undo_level_and_the_cursor_follows) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    using SongV = std::vector<std::pair<int, int>>;
+    r.gb.songInsert(0, 0, 1);
+    r.gb.songInsert(1, 1, 2);
+    r.gb.songInsert(2, 2, 3);
+    r.render(4);
+    r.gb.songMove(0, 2);
+    r.render(4);
+    CHECK(songOf(r) == (SongV{{1, 2}, {2, 3}, {0, 1}}));
+    CHECK_EQ(r.gb.status().seq.songStep, 2);
+    CHECK_EQ(r.gb.engine().snapshotStatus().songSteps, 3);
+    r.gb.songMove(5, 0);  // fuera de rango: nada
+    r.gb.songMove(1, 1);
+    CHECK(songOf(r) == (SongV{{1, 2}, {2, 3}, {0, 1}}));
+    r.gb.songUndo();
+    CHECK(songOf(r) == (SongV{{0, 1}, {1, 2}, {2, 3}}));
+    r.gb.songRedo();
+    CHECK(songOf(r) == (SongV{{1, 2}, {2, 3}, {0, 1}}));
+}
+
+TEST(m72_song_leds_and_lcd_show_used_cursor_and_playing_sequences) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.seqSelect(6);  // secuencia 7 con eventos
+    r.render(2);
+    r.gb.eventAdd(0, 0, 100, 0);
+    r.render(2);
+    r.gb.seqSelect(0);
+    r.render(2);
+    modePad(r, 7);  // SONG
+    r.padHit(6, 100);  // paso 1 = SEQ07 (con eventos)
+    r.padHit(2, 100);  // paso 2 = SEQ03 (vacia); el cursor esta aqui
+    PadColors c = paintPads(r);
+    auto mxc = [](const std::array<int, 3>& v) { return std::max({v[0], v[1], v[2]}); };
+    CHECK_EQ(mxc(c[2]), 127);                                    // la del cursor: brillante
+    CHECK(mxc(c[6]) > 0 && mxc(c[6]) < 45);                      // con eventos: tenue
+    CHECK(c[9] == (std::array<int, 3>{0, 0, 0}));                // vacia y fuera de la cancion: apagada
+    r.gb.songSetCursor(0);
+    c = paintPads(r);
+    CHECK_EQ(mxc(c[6]), 127);                                    // ahora la del cursor es la 7
+    CHECK(c[2] == (std::array<int, 3>{0, 0, 0}));                // la 3 esta vacia: apagada
+    // LCD: "03 SEQ02 x2 NAME" con ">" en el cursor y la posicion total en el campo STEP
+    r.gb.seqSetName(1, "VERSO");
+    r.gb.songInsert(0, 1, 2);
+    r.render(2);
+    r.gb.songSetCursor(0);
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "step"), std::string("01/03"));
+    app::lcdc::Model m;
+    m.mode = Mode::Song;
+    m.titleLeft = "SONG";
+    m.titleRight = "ON LOOP";
+    m.fields = {{"step", "Step", "03/05", true}, {"sseq", "SSeq", "02", true}, {"reps", "Reps", "16", true}, {"insert", "Insert", "JOG=INS", true},
+                {"delete", "Delete", "JOG=DEL", true}, {"songmode", "SongMode", "ON", true}, {"songloop", "SongLoop", "ON", true},
+                {"export", "Export", "JOG=EXP", true}};
+    for (int k = 0; k < 5; ++k) m.sgLines.push_back("0" + std::to_string(k + 1) + " SEQ16 x16 NOMBRE_MUY_LARGO_1234");
+    m.sgSel = 2;
+    m.sgPlay = 3;
+    Framebuffer fb;
+    app::lcdc::draw(fb, m);
+    const auto msgs = fb.toLcdMessages();
+    CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+    for (const auto& s : msgs) CHECK(s.size() <= kLcdMaxSysexSafe);
 }
 
 

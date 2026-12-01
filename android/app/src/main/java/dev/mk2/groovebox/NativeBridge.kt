@@ -209,6 +209,13 @@ object NativeBridge {
     external fun songInsert(pos: Int, seq: Int, reps: Int)
     external fun songRemove(pos: Int)
     external fun songSet(pos: Int, seq: Int, reps: Int)
+    /** M7.2: mueve el cursor de SONG (el paso en edicion; lo comparten el MK2 y la tablet). */
+    external fun songSetCursor(pos: Int)
+    /** M7.2: reordena (el paso [from] pasa a [to]; el cursor lo sigue). */
+    external fun songMove(from: Int, to: Int)
+    /** M7.2: deshace / rehace las ediciones de la canción (16 niveles). */
+    external fun songUndo()
+    external fun songRedo()
     /** [what] = "seq" (la secuencia activa x [loops], 1..16) o "song"; render offline en el nucleo, 2 s de cola. */
     external fun exportWav(what: String, loops: Int)
 
@@ -226,7 +233,7 @@ object NativeBridge {
     external fun pgmSetVol(bank: Int, db: Float)
     /** [chain] 0..127 pad, 128..135 programa, 136..139 AUX, 140 MASTER; [type] "off"|"eq"|"filter"|"comp"|"drive"|"chorus"|"delay"|"reverb"|"vinyl". El aviso FX FULL sale en "message". */
     external fun fxSetType(chain: Int, slot: Int, type: String)
-    /** [index] 0..3 = p, 4 = mix; [value] 0..1. */
+    /** [index] 0..31 = parámetro, 32 = mix (M8: antes 0..3 y 4 = mix); [value] 0..1. */
     external fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float)
     /** Intercambia dos slots de la cadena. */
     external fun fxSwap(chain: Int, a: Int, b: Int)
@@ -236,6 +243,14 @@ object NativeBridge {
     external fun fxSelect(chain: Int, slot: Int)
     /** 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu, fxUsed. */
     external fun mixerMeters(bank: Int): FloatArray
+
+    // M8 Mezcla pro (docs/m8-mezcla-pro.md §4): implementado en jni_bridge.cpp (M8-B).
+    /** Página de parámetros (1..N) del efecto del slot; solo tiene efecto si el tipo tiene más de 4 parámetros. */
+    external fun fxSetPage(chain: Int, slot: Int, page: Int)
+    /** Banda seleccionada del GEQ (0..N-1), para sincronizar con el MK2 (jog, LCD). */
+    external fun geqSelectBand(band: Int)
+    /** Prueba de estrés de [seconds] s (16 pads a 1/16, vel 100, sin grabar); el estado llega en statusJson().stress. */
+    external fun stressTest(seconds: Int)
 
     // BEAT FX (M7): implementado en jni_bridge.cpp (M7-B).
     /** Pulsar o soltar el pad [pad] (0..15) en modo BEAT FX, igual que un pad del MK2. */
@@ -257,6 +272,10 @@ object NativeBridge {
     external fun beatFxSetWet(wet: Float)
     /** [x] 0..1 posición del strip; [touching] true mientras se toca. */
     external fun beatFxSetCtl(x: Float, touching: Boolean)
+    /** M7.2: página activa de BEAT FX (1 | 2), la misma que los botones de banco A / B del MK2; se guarda en el proyecto. */
+    external fun beatFxSetPage(page: Int)
+    /** M7.2: varios efectos a la vez (1 TIEMPO + 3 PROC); apagarlo vuelve a un solo efecto. Cambiarlo suelta todo. */
+    external fun beatFxSetMulti(on: Boolean)
 
     /** Estado completo en JSON (ver jni_bridge.cpp). */
     external fun statusJson(): String

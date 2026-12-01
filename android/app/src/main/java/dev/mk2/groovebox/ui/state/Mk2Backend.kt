@@ -100,6 +100,10 @@ interface Mk2Backend {
     fun songInsert(pos: Int, seq: Int, reps: Int)
     fun songRemove(pos: Int)
     fun songSet(pos: Int, seq: Int, reps: Int)
+    fun songSetCursor(pos: Int)
+    fun songMove(from: Int, to: Int)
+    fun songUndo()
+    fun songRedo()
     /** [what]: "seq" o "song". */
     fun exportWav(what: String, loops: Int)
 
@@ -112,8 +116,14 @@ interface Mk2Backend {
     fun mixSetEq(slot: Int, band: Int, value: Float)
     fun pgmSetVol(bank: Int, db: Float)
     fun fxSetType(chain: Int, slot: Int, type: String)
-    /** [index] 0..3 = parámetro, 4 = mix; [value] 0..1. */
+    /** [index] 0..31 = parámetro, 32 = mix (M8); [value] 0..1. */
     fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float)
+    /** M8: página (1..N) de parámetros del efecto del slot. */
+    fun fxSetPage(chain: Int, slot: Int, page: Int)
+    /** M8: banda seleccionada del GEQ (0..N-1). */
+    fun geqSelectBand(band: Int)
+    /** M8: prueba de estrés de [seconds] segundos. */
+    fun stressTest(seconds: Int)
     fun fxSwap(chain: Int, a: Int, b: Int)
     /** [aux] 0..3 = retorno del AUX; 4 = vol master. */
     fun fxSetReturn(aux: Int, db: Float)
@@ -129,6 +139,8 @@ interface Mk2Backend {
     fun beatFxSetLatch(on: Boolean)
     fun beatFxSetWet(wet: Float)
     fun beatFxSetCtl(x: Float, touching: Boolean)
+    fun beatFxSetPage(page: Int)
+    fun beatFxSetMulti(on: Boolean)
 }
 
 /** Implementación real: delega en [NativeBridge]. */
@@ -214,6 +226,10 @@ object NativeBackend : Mk2Backend {
     override fun songInsert(pos: Int, seq: Int, reps: Int) { NativeBridge.songInsert(pos, seq, reps) }
     override fun songRemove(pos: Int) { NativeBridge.songRemove(pos) }
     override fun songSet(pos: Int, seq: Int, reps: Int) { NativeBridge.songSet(pos, seq, reps) }
+    override fun songSetCursor(pos: Int) { NativeBridge.songSetCursor(pos) }
+    override fun songMove(from: Int, to: Int) { NativeBridge.songMove(from, to) }
+    override fun songUndo() { NativeBridge.songUndo() }
+    override fun songRedo() { NativeBridge.songRedo() }
     override fun exportWav(what: String, loops: Int) { NativeBridge.exportWav(what, loops) }
     override fun mixSetVol(slot: Int, db: Float) { NativeBridge.mixSetVol(slot, db) }
     override fun mixSetPan(slot: Int, pan: Float) { NativeBridge.mixSetPan(slot, pan) }
@@ -223,6 +239,9 @@ object NativeBackend : Mk2Backend {
     override fun pgmSetVol(bank: Int, db: Float) { NativeBridge.pgmSetVol(bank, db) }
     override fun fxSetType(chain: Int, slot: Int, type: String) { NativeBridge.fxSetType(chain, slot, type) }
     override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) { NativeBridge.fxSetParam(chain, slot, index, value) }
+    override fun fxSetPage(chain: Int, slot: Int, page: Int) { NativeBridge.fxSetPage(chain, slot, page) }
+    override fun geqSelectBand(band: Int) { NativeBridge.geqSelectBand(band) }
+    override fun stressTest(seconds: Int) { NativeBridge.stressTest(seconds) }
     override fun fxSwap(chain: Int, a: Int, b: Int) { NativeBridge.fxSwap(chain, a, b) }
     override fun fxSetReturn(aux: Int, db: Float) { NativeBridge.fxSetReturn(aux, db) }
     override fun fxSelect(chain: Int, slot: Int) { NativeBridge.fxSelect(chain, slot) }
@@ -234,6 +253,8 @@ object NativeBackend : Mk2Backend {
     override fun beatFxSetLatch(on: Boolean) { NativeBridge.beatFxSetLatch(on) }
     override fun beatFxSetWet(wet: Float) { NativeBridge.beatFxSetWet(wet) }
     override fun beatFxSetCtl(x: Float, touching: Boolean) { NativeBridge.beatFxSetCtl(x, touching) }
+    override fun beatFxSetPage(page: Int) { NativeBridge.beatFxSetPage(page) }
+    override fun beatFxSetMulti(on: Boolean) { NativeBridge.beatFxSetMulti(on) }
 }
 
 /** Datos falsos para @Preview: no toca el nativo. */
@@ -319,6 +340,10 @@ object FakeBackend : Mk2Backend {
     override fun songInsert(pos: Int, seq: Int, reps: Int) {}
     override fun songRemove(pos: Int) {}
     override fun songSet(pos: Int, seq: Int, reps: Int) {}
+    override fun songSetCursor(pos: Int) {}
+    override fun songMove(from: Int, to: Int) {}
+    override fun songUndo() {}
+    override fun songRedo() {}
     override fun exportWav(what: String, loops: Int) {}
     override fun mixSetVol(slot: Int, db: Float) {}
     override fun mixSetPan(slot: Int, pan: Float) {}
@@ -328,6 +353,9 @@ object FakeBackend : Mk2Backend {
     override fun pgmSetVol(bank: Int, db: Float) {}
     override fun fxSetType(chain: Int, slot: Int, type: String) {}
     override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) {}
+    override fun fxSetPage(chain: Int, slot: Int, page: Int) {}
+    override fun geqSelectBand(band: Int) {}
+    override fun stressTest(seconds: Int) {}
     override fun fxSwap(chain: Int, a: Int, b: Int) {}
     override fun fxSetReturn(aux: Int, db: Float) {}
     override fun fxSelect(chain: Int, slot: Int) {}
@@ -339,6 +367,8 @@ object FakeBackend : Mk2Backend {
     override fun beatFxSetLatch(on: Boolean) {}
     override fun beatFxSetWet(wet: Float) {}
     override fun beatFxSetCtl(x: Float, touching: Boolean) {}
+    override fun beatFxSetPage(page: Int) {}
+    override fun beatFxSetMulti(on: Boolean) {}
 }
 
 object FakeData {
@@ -587,21 +617,68 @@ object FakeData {
 
     private val fxNames = mapOf(
         "off" to "OFF", "eq" to "EQ", "filter" to "FILTER", "comp" to "COMP", "drive" to "DRIVE", "chorus" to "CHORUS",
-        "delay" to "DELAY", "reverb" to "REVERB", "vinyl" to "VINYL",
+        "delay" to "DELAY", "reverb" to "REVERB", "vinyl" to "VINYL", "geq10" to "GEQ10", "geq31" to "GEQ31", "limit" to "LIMIT",
     )
 
-    /** JSON de un slot de FX de la cadena con foco (tipo, parámetros con nombre/valor/pasos/etiquetas, mix). */
-    private fun fxSlotJson(type: String): String {
-        fun slot(p: String, pn: String, pv: String, steps: String, mix: Double, pl: String = "[[],[],[],[]]") =
-            "{\"type\":\"$type\",\"name\":\"${fxNames[type]}\",\"p\":$p,\"pn\":$pn,\"pv\":$pv," +
-                "\"steps\":$steps,\"pl\":$pl,\"mix\":$mix}"
+    /** Bandas ISO de 1/3 de octava (31) y de octava (10) del contrato M8. */
+    val geqFreqs31 = listOf(
+        20f, 25f, 31.5f, 40f, 50f, 63f, 80f, 100f, 125f, 160f, 200f, 250f, 315f, 400f, 500f, 630f, 800f, 1000f, 1250f, 1600f,
+        2000f, 2500f, 3150f, 4000f, 5000f, 6300f, 8000f, 10000f, 12500f, 16000f, 20000f,
+    )
+    val geqFreqs10 = listOf(31f, 63f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
+
+    private fun geqText(g: Float) = String.format(java.util.Locale.US, "%+.1fdB", g)
+
+    /** Bloque `geq` falso: ganancias en dB por banda (0..n-1) -> freqs, banda seleccionada y curva de 64 puntos (campanas gaussianas en log). */
+    private fun geqJson(freqs: List<Float>, gains: List<Float>, band: Int): String {
+        val width = if (freqs.size > 12) 0.22 else 0.7 // octavas
+        val curve = (0 until 64).joinToString(",") { k ->
+            val f = 20.0 * Math.pow(1000.0, k / 63.0)
+            val db = freqs.indices.sumOf { i -> gains[i] * Math.exp(-Math.pow(Math.log(f / freqs[i]) / Math.log(2.0) / width, 2.0) / 2.0) }
+            String.format(java.util.Locale.US, "%.2f", db)
+        }
+        return "{\"freqs\":[${freqs.joinToString(",")}],\"band\":$band,\"curve\":[$curve]}"
+    }
+
+    /** JSON de un slot de FX de la cadena con foco (tipo, parámetros con nombre/valor/pasos/etiquetas, mix); [fxPage] = página activa si hay varias. */
+    private fun fxSlotJson(type: String, fxPage: Int = 1): String {
+        fun slot(
+            p: String, pn: String, pv: String, steps: String, mix: Double, pl: String = "[[],[],[],[]]",
+            count: Int = 4, gr: Double = 0.0, extra: String = "",
+        ): String {
+            val pages = (count + 3) / 4
+            val page = if (pages > 1) fxPage.coerceIn(1, pages) else 1
+            return "{\"type\":\"$type\",\"name\":\"${fxNames[type]}\",\"count\":$count,\"page\":$page,\"pages\":$pages,\"gr\":$gr," +
+                "\"p\":$p,\"pn\":$pn,\"pv\":$pv,\"steps\":$steps,\"pl\":$pl,\"mix\":$mix$extra}"
+        }
+        if (type == "geq10" || type == "geq31") {
+            val freqs = if (type == "geq10") geqFreqs10 else geqFreqs31
+            val n = freqs.size
+            // Ganancias en dB: un "smile" suave con un bache en medios y una banda marcada.
+            val gains = List(n) { i -> val x = i / (n - 1f); (7f * Math.pow((2.0 * x - 1.0), 2.0).toFloat() - 3.5f).let { g -> if (i == n / 2) -6f else g } }
+            val out = 0.5f
+            val p = (gains.map { 0.5f + it / 24f } + out).joinToString(",", "[", "]")
+            val pn = (freqs.map { f -> if (f >= 1000f) "${(f / 1000f).toString().removeSuffix(".0")}k" else f.toString().removeSuffix(".0") } + "OUT")
+            val pv = gains.map { geqText(it) } + "+0.0dB"
+            val c = n + 1
+            return slot(
+                p, strs(pn), strs(pv), List(c) { 0 }.joinToString(",", "[", "]"), 1.0,
+                List(c) { "[]" }.joinToString(",", "[", "]"), count = c,
+                extra = ",\"geq\":" + geqJson(freqs, gains, n / 3),
+            )
+        }
         return when (type) {
+            "limit" -> slot("[0.3,0.85,0.4,0.0]", "[\"GAIN\",\"CEIL\",\"RELEASE\",\"\"]", "[\"+5.4dB\",\"-1.0dB\",\"100ms\",\"\"]", "[0,0,0,0]", 1.0, gr = 3.2)
             "reverb" -> slot("[0.5,0.4,0.1,0.8]", "[\"SIZE\",\"DAMP\",\"PRE\",\"WIDTH\"]", "[\"2.1s\",\"40%\",\"20ms\",\"80%\"]", "[0,0,0,0]", 1.0)
             "delay" -> slot("[0.44,0.35,0.6,0.5]", "[\"TIME\",\"FDBK\",\"TONE\",\"PING\"]", "[\"1/8\",\"33%\",\"8.2k\",\"50%\"]", "[10,0,0,0]", 1.0,
                 "[[\"1/32\",\"1/16T\",\"1/16\",\"1/8T\",\"1/8\",\"1/8D\",\"1/4\",\"1/4D\",\"1/2\",\"1 BAR\"],[],[],[]]")
             "filter" -> slot("[0.62,0.3,0.0,0.43]", "[\"CUT\",\"RES\",\"TYPE\",\"LFO\"]", "[\"2.4k\",\"3.1\",\"LP\",\"1/2\"]", "[0,0,3,8]", 0.8,
                 "[[],[],[\"LP\",\"BP\",\"HP\"],[\"OFF\",\"4 BAR\",\"2 BAR\",\"1 BAR\",\"1/2\",\"1/4\",\"1/8\",\"1/16\"]]")
-            "comp" -> slot("[0.4,0.35,0.3,0.1]", "[\"THR\",\"RATIO\",\"REL\",\"GAIN\"]", "[\"-16dB\",\"4:1\",\"250ms\",\"+2dB\"]", "[0,0,0,0]", 1.0)
+            "comp" -> slot(
+                "[0.4,0.35,0.3,0.1,0.55,0.25]", "[\"THR\",\"RATIO\",\"REL\",\"GAIN\",\"ATTACK\",\"KNEE\"]",
+                "[\"-16dB\",\"4:1\",\"250ms\",\"+2dB\",\"5.0ms\",\"3.0dB\"]", "[0,0,0,0,0,0]", 1.0,
+                "[[],[],[],[],[],[]]", count = 6, gr = 4.5,
+            )
             "vinyl" -> slot("[0.3,0.2,0.1,0.5]", "[\"CRACK\",\"NOISE\",\"WOW\",\"AGE\"]", "[\"30%\",\"20%\",\"10%\",\"50%\"]", "[0,0,0,0]", 1.0)
             "eq" -> slot("[0.6,0.5,0.4,0.43]", "[\"LOW\",\"MID\",\"FREQ\",\"HIGH\"]", "[\"+3.0dB\",\"0.0dB\",\"1.0k\",\"-2.0dB\"]", "[0,0,0,0]", 1.0)
             "chorus" -> slot("[0.3,0.5,0.2,0.7]", "[\"RATE\",\"DEPTH\",\"FDBK\",\"WIDTH\"]", "[\"1.6Hz\",\"50%\",\"14%\",\"70%\"]", "[0,0,0,0]", 0.5)
@@ -611,7 +688,7 @@ object FakeData {
         }
     }
 
-    /** Contenido de las cadenas de la preview: pad A01 EQ, pad A06 DRIVE, pad A10 COMP, PGM A COMP, AUX A REVERB, AUX B DELAY, MASTER COMP + VINYL. */
+    /** Contenido de las cadenas de la preview: pad A01 EQ, pad A06 DRIVE, pad A10 COMP, PGM A COMP, AUX A REVERB, AUX B DELAY, MASTER GEQ31 + COMP + LIMIT + VINYL. */
     private fun chainTypes(chain: Int): List<String> = when (chain) {
         0 -> listOf("eq", "off")
         5 -> listOf("drive", "off")
@@ -619,7 +696,7 @@ object FakeData {
         128 -> listOf("comp", "off")
         136 -> listOf("reverb", "off", "off")
         137 -> listOf("delay", "off", "off")
-        140 -> listOf("comp", "vinyl", "off", "off")
+        140 -> listOf("geq31", "comp", "limit", "vinyl")
         in 0..127, in 128..135 -> listOf("off", "off")
         in 136..139 -> listOf("off", "off", "off")
         else -> listOf("off", "off", "off", "off")
@@ -627,12 +704,20 @@ object FakeData {
 
     private fun strs(l: List<String>) = l.joinToString(",", "[", "]") { "\"$it\"" }
 
+    /** Bloque `cpu` (M8) falso; con [guard] activo el guard de voces ha bajado a 16 voces. */
+    fun cpuJson(guard: Boolean = true): String =
+        if (guard) "{\"load\":0.62,\"peak\":0.91,\"overloads\":3,\"xruns\":1,\"voiceCap\":16,\"guardEvents\":2}"
+        else "{\"load\":0.23,\"peak\":0.31,\"overloads\":0,\"xruns\":0,\"voiceCap\":32,\"guardEvents\":0}"
+
     /**
      * statusJson del mixer (M6.1) para el modo [mode] ("mixer" o "fx"): banco A, pad 6 seleccionado con EQ e insert
      * DRIVE, un mute, un solo opcional; AUX A = REVERB, AUX B = DELAY, MASTER = COMP + VINYL; [selChain]/[selSlot] es
      * la cadena con foco en la página FX (136 = AUX A por defecto).
      */
-    fun mixerStatusJson(mode: String = "mixer", anySolo: Boolean = false, selChain: Int = 136, selSlot: Int = 0): String {
+    fun mixerStatusJson(
+        mode: String = "mixer", anySolo: Boolean = false, selChain: Int = 136, selSlot: Int = 0, fxPage: Int = 1,
+        cpuGuard: Boolean = true,
+    ): String {
         val ch = (0 until 16).joinToString(",") { i ->
             val vol = when (i) { 0 -> -4.0; 1 -> -7.5; 2 -> -60.0; 4 -> -10.0; 5 -> 0.0; 9 -> 3.0; 12 -> -2.0; else -> -6.0 - (i % 4) }
             val pan = when (i) { 4 -> -0.4; 5 -> 0.55; 10 -> 0.3; else -> 0.0 }
@@ -653,13 +738,14 @@ object FakeData {
             else -> "MASTER"
         }
         val selVol = when (selChain) { 5 -> 0.0; 128 -> -1.5; 137 -> -3.0; 140 -> -4.0; else -> 0.0 }
-        val slots = chainTypes(selChain).joinToString(",") { fxSlotJson(it) }
+        val slots = chainTypes(selChain).joinToString(",") { fxSlotJson(it, fxPage) }
         val title = if (mode == "fx") "FX" else "MIXER"
         val mutes = (0 until 16).joinToString(",") { (it == 2).toString() }
         return """
         {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,
          "page":{"mode":"$mode","title":"$title","focus":0,"modeMenu":false,"fields":[]},
          "selectedSlot":5,"padMutes":[$mutes],"stripMode":"focus","levels16":false,"lcdPalette":0,
+         "cpu":${cpuJson(cpuGuard)},
          "mixer":{"anySolo":$anySolo,"fxUsed":$used,"fxMax":24,"ch":[$ch],
            "pgm":{"bank":0,"vol":-1.5,"ins":${strs(chainTypes(128))}},
            "aux":[$aux],
@@ -674,7 +760,8 @@ object FakeData {
      */
     fun beatFxStatusJson(
         active: Int = 6, pending: Int = 11, held: List<Int> = listOf(6), quant: Int = 1, latch: Boolean = false, wet: Double = 0.8,
-        page: Int = 1, len: Int = 2,
+        page: Int = 1, len: Int = 2, activeList: List<Int> = listOf(6, 13), pendingList: List<Int> = listOf(11), multi: Boolean = true,
+        ctl: Double = 0.5, ctlTouching: Boolean = false,
     ): String {
         val pads = BeatFxDefaults.pads.joinToString(",") { "{\"id\":\"${it.id}\",\"name\":\"${it.name}\",\"fam\":${it.fam}}" }
         val pads2 = BeatFxDefaults.pads2.joinToString(",") { "{\"id\":\"${it.id}\",\"name\":\"${it.name}\",\"fam\":${it.fam}}" }
@@ -684,7 +771,7 @@ object FakeData {
          "page":{"mode":"beatfx","title":"BEAT FX","focus":0,"modeMenu":false,"fields":[]},
          "selectedSlot":5,"padMutes":[false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
          "stripMode":"focus","levels16":false,"lcdPalette":0,
-         "beatfx":{"active":$active,"pending":$pending,"held":${held.joinToString(",", "[", "]")},"quant":$quant,"latch":$latch,"wet":$wet,
+         "beatfx":{"active":$active,"pending":$pending,"activeList":${activeList.joinToString(",", "[", "]")},"pendingList":${pendingList.joinToString(",", "[", "]")},"multi":$multi,"ctl":$ctl,"ctlTouching":$ctlTouching,"held":${held.joinToString(",", "[", "]")},"quant":$quant,"latch":$latch,"wet":$wet,
            "pads":[$pads],"pads2":[$pads2],"page":$page,"len":$len,"lenLabels":[$lenLabels],
            "ctlLabel":"${if (active == 16) "SPEED" else "WET"}"}}
         """.trimIndent()

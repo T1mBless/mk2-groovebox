@@ -16,6 +16,8 @@
 
 namespace mk2::app {
 
+// Version 7 (M7.2): el bloque "beatfx" anade `multi` (varios efectos a la vez, por defecto true) y `page` (pagina activa 1 | 2, por
+// defecto 1). M8 parte B anade sus campos a ESTA misma v7 (no sube de version). Una v6 carga con multi = true y page = 1.
 // Version 6 (M7): bloque "beatfx" (quant 0..4, latch, wet 0..1) y bloque "strip" (spring, throwAux 0..3 y el destino del
 // touch strip asignable: kind/a/b/c, ver ProjectStripTarget). Una v5 (o anterior) carga los defaults.
 // Version 5 (M6.1): por pad `send[4]`, `eq[4]` (LOW dB, MID dB, MID Hz, HIGH dB) e `ins[2]` (inserts); `programs` (8: vol
@@ -26,7 +28,7 @@ namespace mk2::app {
 // Version 3: 16 secuencias (nombre, longitud y eventos), secuencia activa y song (pasos, songMode, songLoop).
 // Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. Las versiones 1 y 2 se siguen leyendo y su
 // secuencia unica (`loopBars` + `sequence`) pasa a la secuencia 1.
-constexpr int kProjectVersion = 6;
+constexpr int kProjectVersion = 7;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {
@@ -91,6 +93,8 @@ struct ProjectData {
     // v6
     int beatQuant = 1;        // BEAT FX: 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     bool beatLatch = false;
+    bool beatMulti = true;    // v7 (M7.2): varios efectos de BEAT FX a la vez
+    int beatPage = 1;         // v7 (M7.2): pagina activa de BEAT FX (1 | 2)
     float beatWet = 1.0f;     // 0..1
     bool stripSpring = false;
     int throwAux = 1;         // 0..3 (A..D), por defecto B

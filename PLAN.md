@@ -150,7 +150,46 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
 ### Pulido pedido por el usuario (2026-12-01, después de M7)
 La app ya es funcional. Estos son ajustes de flujo que el usuario irá detallando:
 - **SONG con los pads**: armar la canción añadiendo secuencias al golpear pads (como en NEXT SEQ, pero escribiendo en la lista de la canción).
-- **Exportar por stems**: un WAV por pad, por programa o por AUX, además de la mezcla.
+- **GRUPOS y stems profesionales (pedido del usuario)**:
+  - **8 buses de GRUPO con ruteo libre.** Sustituyen a los "buses de programa", hoy atados al banco.
+    - Cada pad elige su grupo (campo `grp` en MIXER). Por defecto es el de su banco, así que suena igual que ahora.
+    - Cada grupo tiene nombre editable (DRUMS, BASS, KEYS, LEADS, PERC, VOX, FX, OTHER…), color, vol y 2 inserts (p. ej. la compresión de bus).
+  - **Los 4 AUX siguen libres** (4 envíos por pad). Cada AUX tiene además un **destino de retorno** (`out`):
+    - **MASTER** (por defecto).
+    - **Un GRUPO**: por ejemplo, la room reverb de la batería vuelve a DRUMS, pasa por el COMP de ese grupo y sale en su stem.
+    - Sin bucles posibles, porque solo los pads envían a los AUX.
+  - **Export de stems por grupo**, alineados y del mismo largo:
+    - **CON EFECTOS** (por defecto): una pasada offline por grupo, con solo ese grupo sonando y sus envíos a los AUX. La suma de los stems = la mezcla antes del master.
+    - **SECOS**: los grupos sin envíos y los retornos de AUX como stems aparte.
+    - Siempre se exporta además `MIX.wav` (con el master) como referencia.
+    - Opcional: un stem por pad.
+  - **Carpeta**: `exports/<proyecto>_stems_<fecha>/`, con archivos como `01_DRUMS.wav`, `AUX_A_REVERB.wav` y `MIX.wav`.
+- **Capturar BEAT FX y la actuación (pedido del usuario)**:
+  1. **REC MIX** (rápido): graba la salida master en tiempo real a un WAV en `exports/`, con BEAT FX, el strip, los mutes y todo lo demás. Reutiliza la toma del master de REC IN.
+  2. **Resampleo a pad**: ya existe (REC IN → fuente RESAMPLE → SYNC). Falta documentarlo como receta para convertir los efectos en material del beat.
+  3. **M10 · Automatización y duraciones en SEQ EDIT** (hito propio):
+     - **Carriles FX** en SEQ EDIT, uno por efecto de BEAT FX usado (pueden solaparse, como en el modo en paralelo).
+       - Cada evento es un **bloque con inicio y duración**: tocar añade (1 pulso), arrastrar el borde derecho cambia la duración (cuantizada a GRID), pulsación larga + arrastre lo mueve y tocar el bloque lo borra.
+       - **Curva de control** (strip/ctl) dibujable dentro del bloque.
+     - **Grabación en vivo**:
+       - AUTOMATION R/W del MK2 cambia entre OFF, READ y WRITE.
+       - En WRITE con REC u OVERDUB, las pulsaciones de BEAT FX se graban como bloques con la duración mantenida, y los movimientos del strip como curva.
+       - Precisión de muestra. Se reproduce en vivo y en el export offline y los stems.
+     - **Dos capas de automatización**, como MPC (por secuencia) y los DAW (arreglo):
+       - **FX de secuencia**: en SEQ EDIT. Se repiten con cada aparición de la secuencia (efectos del groove).
+       - **FX de canción**: una línea de tiempo de toda la canción en SONG, con los mismos carriles, bloques con duración y curvas. Para transiciones únicas: riser antes del drop, tape stop final…
+       - **Destino de la grabación**: con WRITE, en modo canción va a la capa de canción y con una secuencia suelta va a la secuencia. El campo `auto` (SEQ/SONG) lo puede forzar.
+       - Las dos capas suenan juntas (se combinan en la cadena del modo en paralelo) y salen en el export y los stems.
+     - **Duración de notas**: arrastrar el borde derecho de una nota en SEQ EDIT cambia su `durTicks`.
+       - Se oye en pads en modo NoteOn (o con el corte por duración). En one-shot el sample suena completo, como en la MPC, y la duración se dibuja tenue.
+       - En STEP del MK2: mantener un paso + jog cambia su duración.
+- **Nombrar secuencias (y proyectos)**:
+  - **Tablet**: pulsación larga en el chip de la secuencia (SEQ, SONG, NEXT SEQ) y aparece el teclado.
+  - **MK2**: edición de texto estilo MPC (el jog elige la letra, `<` `>` mueve el cursor, pulsar el jog confirma). La misma edición sirve para nombrar proyectos.
+- **M9 · Modo táctil completo + MIDI Learn** (requisito para publicar):
+  - Todo lo que hoy solo hace el MK2 pasa a la pantalla: SHIFT, ERASE, UNDO, 16 LEVELS, NOTE REPEAT, TC, un jog virtual, las flechas y un strip táctil.
+  - En todas las páginas, los campos se tocan y se ajustan arrastrando.
+  - MIDI Learn para otros controladores.
 - **COMP con ataque**: el ataque es fijo (5 ms). Hay que darle un parámetro propio o un segundo nivel de parámetros.
 - **M8 · Mezcla pro (idea del usuario)**: ampliar los efectos a **8 parámetros** (2 páginas de 4; en el MK2 se cambia de página con SHIFT). Así entran el ataque del COMP y los nuevos tipos:
   - **EQ GRÁFICO**: 10 bandas por octava de 31 Hz a 16 kHz, ±12 dB. Se puede poner en cualquier slot y cuesta ~0,2 % por instancia.

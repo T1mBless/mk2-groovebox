@@ -86,6 +86,57 @@ const char* const kDriveBitLabels[kDriveBitSteps] = {"OFF", "12", "11", "10", "9
 const char* const kDriveRateLabels[kDriveRateSteps] = {"OFF", "22k", "16k", "11k", "8k", "6k"};
 const float kDriveRateHz[kDriveRateSteps] = {0.0f, 22050.0f, 16000.0f, 11025.0f, 8000.0f, 6000.0f};
 
+// COMP (M8): ATTACK 0,1..100 ms (log; por defecto 5 ms = el valor fijo de antes) y KNEE (0..12 dB que se SUMAN a los 6 dB de
+// rodilla de M6: con KNEE = 0 la rodilla es la de siempre).
+constexpr float kCompAtkDef = 0.56632333f;  // log(5 / 0,1) / log(1000)
+constexpr float kCompKneeBase = 6.0f;
+constexpr float kCompKneeMax = 12.0f;
+double compAtkMs(float v) { return 0.1 * std::pow(1000.0, static_cast<double>(clamp01(v))); }
+
+// GEQ (M8): bandas, etiquetas y Q. Un GEQ de n bandas usa p[0..n-1] (+-12 dB, 0,5 = 0 dB) y p[n] = OUT (+-12 dB).
+constexpr int kGeq10N = 10, kGeq31N = 31;
+constexpr float kGeq10Q = 1.41421356f;  // 1 octava
+constexpr float kGeq31Q = 4.31847305f;  // 1/3 de octava
+constexpr float kGeqMaxDb = 12.0f;
+constexpr double kGeqMaxFrac = 0.45;    // las bandas por encima de 0,45 fs no se procesan
+const float kGeq10Hz[kGeq10N] = {31.5f, 63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f};
+const float kGeq31Hz[kGeq31N] = {20.0f,   25.0f,   31.5f,   40.0f,   50.0f,   63.0f,   80.0f,   100.0f,  125.0f,  160.0f,  200.0f,
+                                 250.0f,  315.0f,  400.0f,  500.0f,  630.0f,  800.0f,  1000.0f, 1250.0f, 1600.0f, 2000.0f, 2500.0f,
+                                 3150.0f, 4000.0f, 5000.0f, 6300.0f, 8000.0f, 10000.0f, 12500.0f, 16000.0f, 20000.0f};
+const char* const kGeq10Lbl[kGeq10N] = {"31", "63", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"};
+const char* const kGeq31Lbl[kGeq31N] = {"20",  "25",  "31",  "40",  "50",  "63",   "80",   "100",  "125",   "160",  "200",
+                                        "250", "315", "400", "500", "630", "800",  "1K",   "1.25K", "1.6K", "2K",   "2.5K", "3.15K",
+                                        "4K",  "5K",  "6.3K", "8K", "10K", "12.5K", "16K", "20K"};
+inline double geqDb(float v) {
+    const double d = (static_cast<double>(clamp01(v)) - 0.5) * 2.0 * static_cast<double>(kGeqMaxDb);
+    return std::fabs(d) < 1e-3 ? 0.0 : d;  // una banda a 0 dB (con la tolerancia de un fader) no se procesa
+}
+inline int geqBandsOf(FxType t) { return t == FxType::Geq10 ? kGeq10N : (t == FxType::Geq31 ? kGeq31N : 0); }
+inline const float* geqHzOf(FxType t) { return t == FxType::Geq10 ? kGeq10Hz : kGeq31Hz; }
+inline float geqQOf(FxType t) { return t == FxType::Geq10 ? kGeq10Q : kGeq31Q; }
+
+// LIMIT (M8): GAIN 0..+18 dB, CEIL -12..0 dBFS, RELEASE 10..1000 ms (log), anticipacion de 1,5 ms.
+constexpr float kLimitMaxGainDb = 18.0f;
+constexpr float kLimitCeilMinDb = -12.0f;
+constexpr double kLimitLookMs = 1.5;
+double limitRelMs(float v) { return 10.0 * std::pow(100.0, static_cast<double>(clamp01(v))); }
+
+// Coeficientes (b0 b1 b2 a1 a2 normalizados) de un pico RBJ de ganancia `db` a `f0` Hz con Q dado.
+void peakCoef(double f0, double q, double db, double sr, double c[5]) {
+    const double A = std::pow(10.0, db / 40.0);
+    const double w0 = 2.0 * kPi * f0 / sr;
+    const double cs = std::cos(w0), sn = std::sin(w0);
+    const double alpha = sn / (2.0 * q);
+    const double b0 = 1.0 + alpha * A, b1 = -2.0 * cs, b2 = 1.0 - alpha * A;
+    const double a0 = 1.0 + alpha / A, a1 = -2.0 * cs, a2 = 1.0 - alpha / A;
+    const double inv = 1.0 / a0;
+    c[0] = b0 * inv;
+    c[1] = b1 * inv;
+    c[2] = b2 * inv;
+    c[3] = a1 * inv;
+    c[4] = a2 * inv;
+}
+
 std::string fmt(const char* f, double a) {
     char b[48];
     std::snprintf(b, sizeof b, f, a);
@@ -149,6 +200,8 @@ FxParams fxDefaults(FxType t) {
             f.p[1] = 0.40f;
             f.p[2] = 0.40f;
             f.p[3] = 0.20f;
+            f.p[4] = kCompAtkDef;  // 5 ms
+            f.p[5] = 0.0f;         // KNEE 0 = rodilla de 6 dB de siempre
             break;
         case FxType::Eq:
             f.p[0] = 0.5f;  // LOW 0 dB
@@ -169,6 +222,14 @@ FxParams fxDefaults(FxType t) {
             f.p[2] = 0.0f;  // BITS OFF
             f.p[3] = 0.0f;  // RATE OFF
             break;
+        case FxType::Geq10:
+        case FxType::Geq31: break;  // todas las bandas y OUT a 0 dB (0,5)
+        case FxType::Limit:
+            f.p[0] = 0.0f;    // GAIN 0 dB
+            f.p[1] = 0.975f;  // CEIL -0,3 dBFS
+            f.p[2] = 0.5f;    // RELEASE 100 ms
+            f.p[3] = 0.0f;    // reservado
+            break;
         case FxType::Off: break;
     }
     return f;
@@ -184,6 +245,9 @@ const char* fxTypeId(FxType t) {
         case FxType::Eq: return "eq";
         case FxType::Chorus: return "chorus";
         case FxType::Drive: return "drive";
+        case FxType::Geq10: return "geq10";
+        case FxType::Geq31: return "geq31";
+        case FxType::Limit: return "limit";
         case FxType::Off: break;
     }
     return "off";
@@ -191,7 +255,8 @@ const char* fxTypeId(FxType t) {
 
 bool fxTypeFromId(const std::string& id, FxType& out) {
     static const FxType all[] = {FxType::Off,   FxType::Delay, FxType::Reverb, FxType::Filter, FxType::Vinyl,
-                                 FxType::Comp,  FxType::Eq,    FxType::Chorus, FxType::Drive};
+                                 FxType::Comp,  FxType::Eq,    FxType::Chorus, FxType::Drive,
+                                 FxType::Geq10, FxType::Geq31, FxType::Limit};
     for (FxType t : all)
         if (id == fxTypeId(t)) {
             out = t;
@@ -210,25 +275,59 @@ const char* fxTypeName(FxType t) {
         case FxType::Eq: return "EQ";
         case FxType::Chorus: return "CHORUS";
         case FxType::Drive: return "DRIVE";
+        case FxType::Geq10: return "GEQ10";
+        case FxType::Geq31: return "GEQ31";
+        case FxType::Limit: return "LIMIT";
         case FxType::Off: break;
     }
     return "OFF";
 }
 
+int fxParamCount(FxType t) {
+    switch (t) {
+        case FxType::Off: return 0;
+        case FxType::Comp: return 6;
+        case FxType::Geq10: return kGeq10N + 1;
+        case FxType::Geq31: return kGeq31N + 1;
+        case FxType::Limit: return 3;
+        default: break;
+    }
+    return static_cast<int>(t) >= 0 && static_cast<int>(t) < kFxTypeCount ? 4 : 0;
+}
+
+int fxPageCount(FxType t) { return (fxParamCount(t) + kFxPageParams - 1) / kFxPageParams; }
+
+int fxGeqBands(FxType t) { return geqBandsOf(t); }
+
+float fxGeqBandHz(FxType t, int band) {
+    const int n = geqBandsOf(t);
+    return band >= 0 && band < n ? geqHzOf(t)[band] : 0.0f;
+}
+
 const char* fxParamName(FxType t, int i) {
-    static const char* const names[kFxTypeCount][kFxParams] = {
-        {"", "", "", ""},
-        {"TIME", "FDBK", "TONE", "PING"},
-        {"SIZE", "DAMP", "PRE", "WIDTH"},
-        {"CUT", "RES", "TYPE", "LFO"},
-        {"CRACK", "NOISE", "WOW", "AGE"},
-        {"THR", "RATIO", "REL", "GAIN"},
-        {"LOW", "MID", "FREQ", "HIGH"},
-        {"RATE", "DEPTH", "FDBK", "WIDTH"},
-        {"DRIVE", "TONE", "BITS", "RATE"},
+    if (i < 0 || i >= fxParamCount(t)) return "";
+    switch (t) {
+        case FxType::Geq10: return i == kGeq10N ? "OUT" : kGeq10Lbl[i];
+        case FxType::Geq31: return i == kGeq31N ? "OUT" : kGeq31Lbl[i];
+        case FxType::Limit: {
+            static const char* const n[3] = {"GAIN", "CEIL", "REL"};
+            return n[i];
+        }
+        default: break;
+    }
+    static const char* const names[kFxTypesM6][6] = {
+        {"", "", "", "", "", ""},
+        {"TIME", "FDBK", "TONE", "PING", "", ""},
+        {"SIZE", "DAMP", "PRE", "WIDTH", "", ""},
+        {"CUT", "RES", "TYPE", "LFO", "", ""},
+        {"CRACK", "NOISE", "WOW", "AGE", "", ""},
+        {"THR", "RATIO", "REL", "GAIN", "ATK", "KNEE"},
+        {"LOW", "MID", "FREQ", "HIGH", "", ""},
+        {"RATE", "DEPTH", "FDBK", "WIDTH", "", ""},
+        {"DRIVE", "TONE", "BITS", "RATE", "", ""},
     };
     const int ti = static_cast<int>(t);
-    if (ti < 0 || ti >= kFxTypeCount || i < 0 || i >= kFxParams) return "";
+    if (ti < 0 || ti >= kFxTypesM6) return "";
     return names[ti][i];
 }
 
@@ -279,6 +378,11 @@ std::string fxParamText(FxType t, int i, float v, double /*bpm*/) {
                 const double g = std::round(static_cast<double>(v) * 24.0);
                 return g > 0.0 ? fmt("+%.0fdB", g) : std::string("0dB");
             }
+            if (i == 4) {
+                const double ms = compAtkMs(v);
+                return ms < 9.95 ? fmt("%.1fms", ms) : fmt("%.0fms", ms);
+            }
+            if (i == 5) return fmt("%.0fdB", std::round(static_cast<double>(v) * static_cast<double>(kCompKneeMax)));
             break;
         case FxType::Eq:
             if (i == 0 || i == 1 || i == 3) return dbText(eqDb(v));
@@ -296,6 +400,18 @@ std::string fxParamText(FxType t, int i, float v, double /*bpm*/) {
             if (i == 2) return kDriveBitLabels[stepIndex(v, kDriveBitSteps)];
             if (i == 3) return kDriveRateLabels[stepIndex(v, kDriveRateSteps)];
             break;
+        case FxType::Geq10:
+        case FxType::Geq31:
+            if (i >= 0 && i <= geqBandsOf(t)) return dbText(geqDb(v));
+            break;
+        case FxType::Limit:
+            if (i == 0) return dbText(static_cast<double>(v) * static_cast<double>(kLimitMaxGainDb));
+            if (i == 1) return dbText(static_cast<double>(kLimitCeilMinDb) * (1.0 - static_cast<double>(v)));
+            if (i == 2) {
+                const double ms = limitRelMs(v);
+                return ms >= 995.0 ? fmt("%.1fs", ms / 1000.0) : fmt("%.0fms", ms);
+            }
+            break;
         case FxType::Off: break;
     }
     return std::string();
@@ -310,11 +426,11 @@ int fxEffectsAlive() { return g_alive.load(std::memory_order_relaxed); }
 
 namespace {
 
-template <class D>
+template <class D, int N = 4>  // N = parametros que suaviza (los que usa el tipo)
 class FxBase : public FxEffect {
 public:
     void setParams(const float p[kFxParams]) override {
-        for (int i = 0; i < kFxParams; ++i) tgt_[i] = clamp01(p[i]);
+        for (int i = 0; i < N; ++i) tgt_[i] = clamp01(p[i]);
     }
     void reset() override {
         static_cast<D*>(this)->resetState();
@@ -324,7 +440,7 @@ public:
         D& d = *static_cast<D*>(this);
         bool bad = false;
         for (int i = 0; i < frames; ++i) {
-            for (int k = 0; k < kFxParams; ++k) {  // parametros suavizados por muestra
+            for (int k = 0; k < N; ++k) {  // parametros suavizados por muestra
                 const float df = tgt_[k] - cur_[k];
                 cur_[k] = std::fabs(df) < 1e-6f ? tgt_[k] : cur_[k] + df * pCoef_;
             }
@@ -362,12 +478,12 @@ protected:
         rate_ = sampleRate > 8000 ? sampleRate : 48000;
         rateF_ = static_cast<float>(rate_);
         pCoef_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * static_cast<double>(rate_))));
-        for (int i = 0; i < kFxParams; ++i) tgt_[i] = cur_[i] = clamp01(p.p[i]);
+        for (int i = 0; i < N; ++i) tgt_[i] = cur_[i] = clamp01(p.p[i]);
     }
     int rate_ = 48000;
     float rateF_ = 48000.0f;
-    float tgt_[kFxParams] = {};
-    float cur_[kFxParams] = {};
+    float tgt_[N] = {};
+    float cur_[N] = {};
     float pCoef_ = 0.001f;
     int ctlLeft_ = 0;
     float wet_[2 * kFxMaxFrames] = {};
@@ -712,14 +828,18 @@ private:
 };
 
 // --- COMP ----------------------------------------------------------------
-class Comp final : public FxBase<Comp> {
+class Comp final : public FxBase<Comp, 6> {
 public:
     Comp(const FxParams& p, int sr) {
         init(p, sr);
         resetState();
     }
     FxType type() const override { return FxType::Comp; }
-    void resetState() { cEnv_ = 0.0f; }
+    float grDb() const override { return cGr_; }
+    void resetState() {
+        cEnv_ = 0.0f;
+        cGr_ = 0.0f;
+    }
     void updateCtl(const FxContext&, double) {
         const double sr = static_cast<double>(rate_);
         cThrDb_ = -cur_[0] * 40.0f;
@@ -727,8 +847,14 @@ public:
         cSlope_ = 1.0f - 1.0f / ratio;
         const double relMs = 30.0 * std::pow(1000.0 / 30.0, static_cast<double>(cur_[2]));
         cRel_ = static_cast<float>(1.0 - std::exp(-1.0 / (relMs * 0.001 * sr)));
-        cAtk_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.005 * sr)));
+        // ATTACK: con el valor por defecto, exactamente los 5 ms fijos de antes.
+        const double atkSec = std::fabs(cur_[4] - kCompAtkDef) < 1e-6f ? 0.005 : compAtkMs(cur_[4]) * 0.001;
+        cAtk_ = static_cast<float>(1.0 - std::exp(-1.0 / (atkSec * sr)));
         cMakeup_ = std::pow(10.0f, cur_[3] * 24.0f / 20.0f);
+        // KNEE: se suma a la rodilla de 6 dB; con 0 es la de siempre (hw = 3, w2 = 12).
+        const float kw = kCompKneeBase + cur_[5] * kCompKneeMax;
+        cHw_ = 0.5f * kw;
+        cW2_ = 2.0f * kw;
     }
     inline void tick(float l, float r, float& wl, float& wr) {
         const float lvl = std::max(std::fabs(l), std::fabs(r));
@@ -737,9 +863,10 @@ public:
         float grDb = 0.0f;
         if (cEnv_ > 1e-6f) {
             const float over = 20.0f * std::log10(cEnv_) - cThrDb_;
-            if (over >= 3.0f) grDb = cSlope_ * over;  // rodilla de 6 dB
-            else if (over > -3.0f) grDb = cSlope_ * (over + 3.0f) * (over + 3.0f) / 12.0f;
+            if (over >= cHw_) grDb = cSlope_ * over;  // rodilla de 6 dB (+ KNEE)
+            else if (over > -cHw_) grDb = cSlope_ * (over + cHw_) * (over + cHw_) / cW2_;
         }
+        cGr_ = grDb;
         const float g = std::exp(-grDb * 0.11512925f) * cMakeup_;
         wl = l * g;
         wr = r * g;
@@ -748,6 +875,7 @@ public:
 private:
     float cThrDb_ = 0.0f, cSlope_ = 0.0f, cMakeup_ = 1.0f;
     float cAtk_ = 0.0f, cRel_ = 0.0f, cEnv_ = 0.0f;
+    float cHw_ = 3.0f, cW2_ = 12.0f, cGr_ = 0.0f;
 };
 
 // --- CHORUS (flanger con FDBK alto) --------------------------------------
@@ -907,6 +1035,249 @@ private:
     float wet_[2 * kFxMaxFrames] = {};
 };
 
+
+// --- GEQ 10 / GEQ 31 (ecualizador grafico: un pico RBJ en serie por banda) -----------
+// Cada banda a 0 dB (objetivo y valor actual) no se procesa: con todas planas y OUT a 0 dB la salida es la entrada bit a bit.
+// La ganancia de cada banda y OUT se suavizan (10 ms) con un contador de 16 muestras propio, asi que una banda que entra o
+// sale de 0 dB lo hace con una rampa sin clics y el resultado no depende del troceo del bloque.
+class Geq final : public FxEffect {
+public:
+    Geq(FxType t, const FxParams& p, int sr) : type_(t) {
+        rate_ = sr > 8000 ? sr : 48000;
+        n_ = geqBandsOf(t);
+        hz_ = geqHzOf(t);
+        q_ = static_cast<double>(geqQOf(t));
+        maxHz_ = kGeqMaxFrac * static_cast<double>(rate_);
+        coef_ = static_cast<float>(1.0 - std::exp(-static_cast<double>(kCtl) / (0.010 * static_cast<double>(rate_))));
+        apply(p.p, true);
+    }
+    FxType type() const override { return type_; }
+    void setParams(const float p[kFxParams]) override { apply(p, false); }
+    void reset() override { resetState(); }
+    const float* render(const float* in, int frames, const FxContext&) override {
+        const size_t n = static_cast<size_t>(frames) * 2;
+        std::copy(in, in + n, wet_);
+        process(wet_, frames);
+        for (size_t i = 0; i < n; ++i)
+            if (!(wet_[i] > -1000.0f && wet_[i] < 1000.0f)) {  // salvaguarda (NaN o explosion): reinicia los filtros
+                resetState();
+                std::fill(wet_, wet_ + n, 0.0f);
+                break;
+            }
+        return wet_;
+    }
+
+private:
+    static constexpr int kCtl = 16;
+    static constexpr int kMaxBands = 31;
+    void resetState() {
+        for (auto& b : z_)
+            for (auto& c : b) c[0] = c[1] = 0.0f;
+        ctl_ = 0;
+    }
+    void refreshOn() {
+        for (int b = 0; b < n_; ++b) {
+            const bool on = curDb_[b] != 0.0f || tgtDb_[b] != 0.0f;
+            if (on_[b] && !on)
+                for (auto& c : z_[b]) c[0] = c[1] = 0.0f;
+            on_[b] = on;
+        }
+        const bool oo = outCur_ != 0.0f || outTgt_ != 0.0f;
+        if (outOn_ && !oo) {
+            outGain_ = 1.0f;
+            outStep_ = 0.0f;
+        }
+        outOn_ = oo;
+    }
+    void recalc(int b) {
+        double c[5];
+        peakCoef(static_cast<double>(hz_[b]), q_, static_cast<double>(curDb_[b]), static_cast<double>(rate_), c);
+        for (int k = 0; k < 5; ++k) c_[b][k] = static_cast<float>(c[k]);
+    }
+    void apply(const float* p, bool snap) {
+        bool wasOn[kMaxBands];
+        for (int b = 0; b < n_; ++b) wasOn[b] = on_[b];
+        for (int b = 0; b < n_; ++b) tgtDb_[b] = static_cast<double>(hz_[b]) > maxHz_ ? 0.0f : static_cast<float>(geqDb(p[b]));
+        outTgt_ = static_cast<float>(geqDb(p[n_]));
+        if (snap) {
+            for (int b = 0; b < n_; ++b) curDb_[b] = tgtDb_[b];
+            outCur_ = outTgt_;
+            outGain_ = std::pow(10.0f, outCur_ / 20.0f);
+            outStep_ = 0.0f;
+        }
+        refreshOn();
+        for (int b = 0; b < n_; ++b)
+            if (on_[b] && (snap || !wasOn[b])) recalc(b);
+    }
+    void ctlTick() {
+        for (int b = 0; b < n_; ++b) {
+            if (curDb_[b] == tgtDb_[b]) continue;
+            curDb_[b] += (tgtDb_[b] - curDb_[b]) * coef_;
+            if (std::fabs(tgtDb_[b] - curDb_[b]) < 0.005f) curDb_[b] = tgtDb_[b];
+            recalc(b);
+        }
+        if (outCur_ != outTgt_) {
+            outCur_ += (outTgt_ - outCur_) * coef_;
+            if (std::fabs(outTgt_ - outCur_) < 0.005f) outCur_ = outTgt_;
+        }
+        refreshOn();
+        if (outOn_) outStep_ = (std::pow(10.0f, outCur_ / 20.0f) - outGain_) * (1.0f / static_cast<float>(kCtl));
+    }
+    void process(float* buf, int frames) {
+        bool any = outOn_;
+        for (int b = 0; b < n_ && !any; ++b) any = on_[b];
+        if (!any || frames <= 0) return;
+        int i = 0;
+        while (i < frames) {
+            if (ctl_ <= 0) {
+                ctl_ = kCtl;
+                ctlTick();
+            }
+            const int n = std::min(frames - i, ctl_);
+            float* p = buf + 2 * static_cast<size_t>(i);
+            for (int b = 0; b < n_; ++b) {
+                if (!on_[b]) continue;
+                const float b0 = c_[b][0], b1 = c_[b][1], b2 = c_[b][2], a1 = c_[b][3], a2 = c_[b][4];
+                for (int ch = 0; ch < 2; ++ch) {
+                    float z1 = z_[b][ch][0], z2 = z_[b][ch][1];
+                    for (int k = 0; k < n; ++k) {
+                        const float x = p[2 * k + ch];
+                        const float y = b0 * x + z1;
+                        z1 = b1 * x - a1 * y + z2;
+                        z2 = b2 * x - a2 * y;
+                        p[2 * k + ch] = y;
+                    }
+                    z_[b][ch][0] = flush(z1);
+                    z_[b][ch][1] = flush(z2);
+                }
+            }
+            if (outOn_)
+                for (int k = 0; k < n; ++k) {
+                    p[2 * k] *= outGain_;
+                    p[2 * k + 1] *= outGain_;
+                    outGain_ += outStep_;
+                }
+            ctl_ -= n;
+            i += n;
+        }
+    }
+
+    FxType type_;
+    int rate_ = 48000;
+    int n_ = 0;
+    const float* hz_ = nullptr;
+    double q_ = 1.0, maxHz_ = 0.0;
+    float coef_ = 0.03f;
+    float tgtDb_[kMaxBands] = {}, curDb_[kMaxBands] = {};
+    bool on_[kMaxBands] = {};
+    float outTgt_ = 0.0f, outCur_ = 0.0f, outGain_ = 1.0f, outStep_ = 0.0f;
+    bool outOn_ = false;
+    float c_[kMaxBands][5] = {};
+    float z_[kMaxBands][2][2] = {};
+    int ctl_ = 0;
+    float wet_[2 * kFxMaxFrames] = {};
+};
+
+// --- LIMIT (limitador con anticipacion y techo verdadero) ------------------------------
+// La entrada (con GAIN) pasa por una linea de retardo de N muestras (1,5 ms). Para cada muestra, la ganancia necesaria es
+// min(1, techo / pico). Un minimo deslizante sobre N + 1 muestras, una relajacion de un polo (RELEASE) que nunca supera ese
+// minimo y una media movil de N muestras (la rampa de ataque, lineal y suave) dan una ganancia G que, aplicada a la muestra
+// ya retardada, es <= techo / pico en cada muestra: ningun pico pasa del techo a la tasa interna. Con G = 1 la salida es la
+// entrada retardada N muestras (limpia).
+class Limit final : public FxBase<Limit, 3> {
+public:
+    Limit(const FxParams& p, int sr) {
+        init(p, sr);
+        n_ = std::max(8, static_cast<int>(std::lround(kLimitLookMs * 0.001 * static_cast<double>(rate_))));
+        w_ = n_ + 1;
+        cap_ = w_ + 2;
+        dly_.assign(static_cast<size_t>(n_) * 2, 0.0f);
+        dqVal_.assign(static_cast<size_t>(cap_), 1.0f);
+        dqIdx_.assign(static_cast<size_t>(cap_), 0);
+        bx_.assign(static_cast<size_t>(n_), 1.0f);
+        invN_ = 1.0 / static_cast<double>(n_);
+        resetState();
+        updateCtl(FxContext(), 0.0);
+    }
+    FxType type() const override { return FxType::Limit; }
+    float grDb() const override { return grDb_; }
+    int latencySamples() const override { return n_; }
+    void resetState() {
+        std::fill(dly_.begin(), dly_.end(), 0.0f);
+        std::fill(bx_.begin(), bx_.end(), 1.0f);
+        dw_ = 0;
+        head_ = 0;
+        cnt_ = 0;
+        t_ = 0;
+        bp_ = 0;
+        sum_ = static_cast<double>(n_);
+        env_ = 1.0f;
+        minG_ = 1.0f;
+        grDb_ = 0.0f;
+    }
+    void updateCtl(const FxContext&, double) {
+        gain_ = std::pow(10.0f, cur_[0] * kLimitMaxGainDb / 20.0f);
+        ceil_ = std::pow(10.0f, (kLimitCeilMinDb * (1.0f - cur_[1])) / 20.0f) * 0.9999f;  // margen de redondeo (-0,001 dB)
+        const double relMs = limitRelMs(cur_[2]);
+        rel_ = static_cast<float>(1.0 - std::exp(-1.0 / (relMs * 0.001 * static_cast<double>(rate_))));
+        grDb_ = minG_ < 1.0f ? -20.0f * std::log10(minG_) : 0.0f;
+        minG_ = 1.0f;
+    }
+    inline void tick(float l, float r, float& wl, float& wr) {
+        const float xl = l * gain_, xr = r * gain_;
+        const float pk = std::max(std::fabs(xl), std::fabs(xr));
+        const float need = pk > ceil_ ? ceil_ / pk : 1.0f;
+        // Minimo deslizante de `need` sobre las ultimas w_ muestras.
+        while (cnt_ > 0) {
+            int bk = head_ + cnt_ - 1;
+            if (bk >= cap_) bk -= cap_;
+            if (dqVal_[static_cast<size_t>(bk)] < need) break;
+            --cnt_;
+        }
+        int pos = head_ + cnt_;
+        if (pos >= cap_) pos -= cap_;
+        dqVal_[static_cast<size_t>(pos)] = need;
+        dqIdx_[static_cast<size_t>(pos)] = t_;
+        ++cnt_;
+        while (dqIdx_[static_cast<size_t>(head_)] <= t_ - w_) {
+            if (++head_ >= cap_) head_ = 0;
+            --cnt_;
+        }
+        ++t_;
+        const float m = dqVal_[static_cast<size_t>(head_)];
+        // Relajacion: baja a `m` de golpe y vuelve a 1 con un polo.
+        const float rec = env_ + (1.0f - env_) * rel_;
+        env_ = m < rec ? m : rec;
+        // Media movil de n_ muestras = rampa de ataque.
+        sum_ += static_cast<double>(env_) - static_cast<double>(bx_[static_cast<size_t>(bp_)]);
+        bx_[static_cast<size_t>(bp_)] = env_;
+        if (++bp_ >= n_) bp_ = 0;
+        const float g = static_cast<float>(sum_ * invN_);
+        // Linea de retardo de la senal con ganancia.
+        float* d = &dly_[static_cast<size_t>(dw_) * 2];
+        const float dl = d[0], dr = d[1];
+        d[0] = xl;
+        d[1] = xr;
+        if (++dw_ >= n_) dw_ = 0;
+        float yl = dl * g, yr = dr * g;
+        yl = yl > ceil_ ? ceil_ : (yl < -ceil_ ? -ceil_ : yl);  // red de seguridad (techo que baja con muestras ya dentro)
+        yr = yr > ceil_ ? ceil_ : (yr < -ceil_ ? -ceil_ : yr);
+        if (g < minG_) minG_ = g;
+        wl = yl;
+        wr = yr;
+    }
+
+private:
+    int n_ = 72, w_ = 73, cap_ = 75;
+    std::vector<float> dly_, dqVal_, bx_;
+    std::vector<int64_t> dqIdx_;
+    int dw_ = 0, head_ = 0, cnt_ = 0, bp_ = 0;
+    int64_t t_ = 0;
+    double sum_ = 0.0, invN_ = 0.0;
+    float env_ = 1.0f, minG_ = 1.0f, grDb_ = 0.0f;
+    float gain_ = 1.0f, ceil_ = 1.0f, rel_ = 0.001f;
+};
+
 }  // namespace
 
 std::unique_ptr<FxEffect> fxCreate(const FxParams& p, int sampleRate) {
@@ -919,9 +1290,45 @@ std::unique_ptr<FxEffect> fxCreate(const FxParams& p, int sampleRate) {
         case FxType::Eq: return std::unique_ptr<FxEffect>(new EqFx(p, sampleRate));
         case FxType::Chorus: return std::unique_ptr<FxEffect>(new Chorus(p, sampleRate));
         case FxType::Drive: return std::unique_ptr<FxEffect>(new Drive(p, sampleRate));
+        case FxType::Geq10:
+        case FxType::Geq31: return std::unique_ptr<FxEffect>(new Geq(p.type, p, sampleRate));
+        case FxType::Limit: return std::unique_ptr<FxEffect>(new Limit(p, sampleRate));
         case FxType::Off: break;
     }
     return nullptr;
+}
+
+void fxGeqResponse(FxType t, const float* params, const float* freqs, float* outDb, int n, int sampleRate) {
+    if (!outDb || n <= 0) return;
+    const int nb = geqBandsOf(t);
+    if (nb == 0 || !params || !freqs) {
+        for (int i = 0; i < n; ++i) outDb[i] = 0.0f;
+        return;
+    }
+    const double sr = sampleRate > 8000 ? static_cast<double>(sampleRate) : 48000.0;
+    double c[31][5];
+    int act[31];
+    int na = 0;
+    for (int b = 0; b < nb; ++b) {
+        if (static_cast<double>(geqHzOf(t)[b]) > kGeqMaxFrac * sr) continue;
+        const double db = geqDb(params[b]);
+        if (db == 0.0) continue;
+        peakCoef(static_cast<double>(geqHzOf(t)[b]), static_cast<double>(geqQOf(t)), db, sr, c[na]);
+        act[na++] = b;
+    }
+    const double outG = geqDb(params[nb]);
+    for (int i = 0; i < n; ++i) {
+        const double w = 2.0 * kPi * static_cast<double>(freqs[i]) / sr;
+        const double c1 = std::cos(w), s1 = std::sin(w), c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
+        double db = outG;
+        for (int k = 0; k < na; ++k) {
+            const double nr = c[k][0] + c[k][1] * c1 + c[k][2] * c2, ni = -(c[k][1] * s1 + c[k][2] * s2);
+            const double dr = 1.0 + c[k][3] * c1 + c[k][4] * c2, di = -(c[k][3] * s1 + c[k][4] * s2);
+            const double den = dr * dr + di * di;
+            if (den > 1e-30) db += 10.0 * std::log10((nr * nr + ni * ni) / den);
+        }
+        outDb[i] = static_cast<float>(db);
+    }
 }
 
 // ---------------------------------------------------------------------------

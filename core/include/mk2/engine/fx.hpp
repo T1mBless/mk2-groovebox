@@ -1,7 +1,7 @@
-// Efectos del mezclador (M6 / M6.1): DELAY, REVERB, FILTER, VINYL, COMP, EQ, CHORUS y DRIVE.
+// Efectos del mezclador (M6 / M6.1 / M8): DELAY, REVERB, FILTER, VINYL, COMP, EQ, CHORUS, DRIVE, GEQ10, GEQ31 y LIMIT.
 //
-// Contrato: docs/m6-mixer-fx.md (§2) y docs/m6.1-mixer-pro.md (§1 y §2). Solo cabecera + fx.cpp; sin dependencias de
-// plataforma.
+// Contrato: docs/m6-mixer-fx.md (§2), docs/m6.1-mixer-pro.md (§1 y §2) y docs/m8-mezcla-pro.md (§1 y §2). Solo cabecera +
+// fx.cpp; sin dependencias de plataforma.
 //
 // Capas
 //   - FxEffect: un efecto concreto (una clase por tipo, todo su estado y sus búferes dentro). Se crea y se prepara en el
@@ -25,15 +25,20 @@
 
 namespace mk2 {
 
-// Ids: off delay reverb filter vinyl comp eq chorus drive. Los seis primeros conservan el orden de M6.
-enum class FxType : uint8_t { Off, Delay, Reverb, Filter, Vinyl, Comp, Eq, Chorus, Drive };
-constexpr int kFxTypeCount = 9;
-constexpr int kFxParams = 4;
+// Ids: off delay reverb filter vinyl comp eq chorus drive geq10 geq31 limit. Los seis primeros conservan el orden de M6.
+enum class FxType : uint8_t { Off, Delay, Reverb, Filter, Vinyl, Comp, Eq, Chorus, Drive, Geq10, Geq31, Limit };
+constexpr int kFxTypeCount = 12;
+constexpr int kFxTypesM6 = 9;      // los tipos de M6 / M6.1 (hasta DRIVE); los de M8 van detras
+constexpr int kFxParams = 32;      // parametros normalizados por efecto (M8); cada tipo usa fxParamCount(t)
+constexpr int kFxPageParams = 4;   // parametros por pagina generica
 
 struct FxParams {
     FxType type = FxType::Off;
-    float p[kFxParams] = {0.5f, 0.5f, 0.5f, 0.5f};  // normalizados 0..1
-    float mix = 1.0f;                                // 0..1
+    float p[kFxParams];  // normalizados 0..1 (todos a 0,5 por defecto; fxDefaults pone los de cada tipo)
+    float mix = 1.0f;    // 0..1
+    FxParams() {
+        for (float& v : p) v = 0.5f;
+    }
 };
 
 FxParams fxDefaults(FxType t);          // valores de arranque de cada tipo (mix = 1; CHORUS 0,5)
@@ -43,6 +48,18 @@ const char* fxTypeName(FxType t);       // "DELAY"... (LCD y tablet)
 const char* fxParamName(FxType t, int i);  // "TIME", "FDBK"... (maximo 5 caracteres; "" si no existe)
 std::string fxParamText(FxType t, int i, float v, double bpm);  // "1/8D", "45%", "2.4s", "LP"...
 int fxParamSteps(FxType t, int i);      // 0 = continuo; N = parametro escalonado de N valores
+// Parametros que usa el tipo (0 para OFF; 4 en los de M6.1 salvo COMP = 6; GEQ10 = 11, GEQ31 = 32, LIMIT = 3) y paginas
+// genericas de 4 parametros = ceil(count / 4). fxParamName/Text/Steps cubren de 0 a count - 1 (fuera: "" y 0).
+int fxParamCount(FxType t);
+int fxPageCount(FxType t);
+
+// GEQ: numero de bandas (10 o 31; 0 en el resto), frecuencia central de la banda `b` en Hz (0 si no existe) y respuesta
+// compuesta en dB (funcion pura: suma la de cada banda no plana mas OUT) en las `n` frecuencias `freqs`, a la frecuencia de
+// muestreo `sampleRate` (las bandas por encima de 0,45 fs no se procesan). `params` son los p[] normalizados del efecto
+// (al menos fxParamCount). En un tipo que no es GEQ, deja 0 dB.
+int fxGeqBands(FxType t);
+float fxGeqBandHz(FxType t, int band);
+void fxGeqResponse(FxType t, const float* params, const float* freqs, float* outDb, int n, int sampleRate = 48000);
 
 // --- Cadenas (direcciones) ---
 constexpr int kChainPad0 = 0;      // 0..127: un canal por pad, 2 slots
@@ -76,12 +93,16 @@ public:
     FxEffect(const FxEffect&) = delete;
     FxEffect& operator=(const FxEffect&) = delete;
     virtual FxType type() const = 0;
-    // Objetivos normalizados 0..1 (el efecto los suaviza por muestra).
+    // Objetivos normalizados 0..1 (el efecto los suaviza por muestra); `p` tiene kFxParams valores.
     virtual void setParams(const float p[kFxParams]) = 0;
     // Borra el estado interno (colas, filtros); conserva los parametros.
     virtual void reset() = 0;
     // true si genera senal sin entrada (VINYL): un AUX con uno nunca se duerme por silencio.
     virtual bool generator() const { return false; }
+    // Reduccion de ganancia actual en dB (>= 0) de un LIMIT o un COMP; 0 en el resto. Solo hilo de audio.
+    virtual float grDb() const { return 0.0f; }
+    // Latencia que anade el efecto a la senal humeda, en muestras (LIMIT: 1,5 ms). No se compensa.
+    virtual int latencySamples() const { return 0; }
     // Procesa `frames` (<= kFxMaxFrames) frames estereo intercalados y devuelve la salida 100 % humeda (sin mix), acotada
     // suavemente a +-1,5 (el EQ no). El puntero es de un búfer interno, valido hasta la siguiente llamada.
     virtual const float* render(const float* in, int frames, const FxContext& ctx) = 0;
@@ -120,6 +141,8 @@ public:
     // true si hay algo que procesar (un efecto o uno saliendo).
     bool active() const { return cur_ || old_; }
     bool generator() const { return cur_ && cur_->generator(); }
+    float grDb() const { return cur_ ? cur_->grDb() : 0.0f; }
+    int latencySamples() const { return cur_ ? cur_->latencySamples() : 0; }
     // Procesa `frames` frames estereo intercalados. `in` y `out` pueden ser el mismo puntero.
     // gain0/gainStep: ganancia extra del mix (para swap de la cadena): g(i) = gain0 + gainStep * i.
     void process(const float* in, float* out, int frames, const FxContext& ctx, float gain0 = 1.0f, float gainStep = 0.0f);

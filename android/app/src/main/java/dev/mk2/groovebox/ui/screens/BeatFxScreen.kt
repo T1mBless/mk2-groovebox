@@ -69,25 +69,33 @@ import kotlin.math.roundToInt
  * pantalla o cancelarse el gesto se sueltan los pads que queden pulsados. La tira manda `beatFxSetCtl(x, true)` cada
  * ~15 ms mientras se toca y `beatFxSetCtl(x, false)` al soltar.
  *
- * Páginas (M8): los chips P1/P2 eligen la rejilla mostrada; la página 2 manda `beatFxPad2` (pad 1 OFF, pad 2 DJFX LOOPER, el
- * resto vacíos). Con SHIFT mantenido en el MK2 el núcleo informa `page = 2` y la pantalla la sigue. Un pad se suelta en la
- * página en que se pulsó. `active` y `pending` son ids de efecto (0..16; en la página 1 id = pad, 16 = LOOPER); `held` usa
- * 0..15 para la página 1 y 16..31 (pad + 16) para la 2. Con el LOOPER activo aparecen los chips de longitud (1/16 … BAR) y la
- * tira se llama SPEED, con marcas −2 / 0 / 1× / +2.
+ * Páginas (M8, M7.2): los chips P1/P2 llaman a `beatFxSetPage`, la misma página activa que los botones de banco A / B del MK2, así
+ * que la tablet y el MK2 quedan sincronizados; la rejilla muestra `fx.page` (la activa o, con SHIFT mantenido en el MK2, la otra).
+ * La página 2 manda `beatFxPad2` (los 16 pads tienen efecto: id = 15 + pad). Un pad se suelta en la página en que se pulsó.
+ * `active` es el último efecto pulsado y `activeList` / `pendingList` TODOS los activos y pendientes (ids 0..30; en la página 1
+ * id = pad, en la 2 id = 15 + pad, 16 = LOOPER); `held` usa 0..15 para la página 1 y 16..31 (pad + 16) para la 2. Con MULTI (por
+ * defecto) suenan a la vez 1 efecto de TIEMPO y hasta 3 PROC en cadena de orden fijo; la cadena se escribe en el panel. Con el
+ * LOOPER activo aparecen los chips de longitud (1/16 … BAR) y la tira se llama SPEED, con marcas −2 / 0 / 1× / +2.
+ *
+ * La tira CTL sigue a `fx.ctl` del núcleo (el MK2 también la mueve) salvo mientras se toca en la tablet y hasta que el núcleo
+ * confirma la posición soltada (tope de 800 ms).
  */
 @Composable
 fun BeatFxScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
     val fx = ui.core.beatFx
-    val userPage = remember { mutableIntStateOf(1) }
-    val page = if (fx.page == 2) 2 else userPage.intValue // SHIFT en el MK2 manda
+    // Página pedida desde la tablet, hasta que el núcleo la confirme (patrón "pending", tope de 800 ms).
+    var pendingPage by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(fx.page) { pendingPage = null }
+    LaunchedEffect(pendingPage) { if (pendingPage != null) { delay(800); pendingPage = null } }
+    val page = pendingPage ?: fx.page
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
         BeatPadGrid(ui, fx, page, Modifier.weight(1f).fillMaxHeight())
-        SidePanel(ui, fx, page, { userPage.intValue = it }, Modifier.width(400.dp).fillMaxHeight())
+        SidePanel(ui, fx, page, { pendingPage = it; ui.cmd { beatFxSetPage(it) } }, Modifier.width(400.dp).fillMaxHeight())
     }
 }
 
 /**
- * Color de cada familia (`fam` 0..8): OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI, LOOP (página 2). Saturados, sobre
+ * Color de cada familia (`fam` 0..11): OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI, LOOP, MOD, BUILD, PITCH (página 2). Saturados, sobre
  * pad oscuro.
  */
 internal val BeatFxFamilyColors = listOf(
@@ -100,9 +108,12 @@ internal val BeatFxFamilyColors = listOf(
     Color(0xFFE873C4), // 6 ECHO: magenta
     Color(0xFFF08A3A), // 7 LO-FI: naranja
     Color(0xFFB6E34A), // 8 LOOP: lima
+    Color(0xFF4F8CFF), // 9 MOD: azul (talkbox, flanger, phaser, autopan, ring mod)
+    Color(0xFFFF7FA8), // 10 BUILD: rosa (riser, down lift)
+    Color(0xFF2FE0B4), // 11 PITCH: aguamarina (pitch stutter, octava)
 )
 
-fun beatFxFamilyColor(fam: Int): Color = BeatFxFamilyColors[fam.coerceIn(0, 8)]
+fun beatFxFamilyColor(fam: Int): Color = BeatFxFamilyColors[fam.coerceIn(0, BeatFxFamilyColors.lastIndex)]
 
 // ---------------------------------------------------------------------------------------------
 // Rejilla de pads
@@ -115,7 +126,7 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, page: Int, modifier: Modifier
     val pressed = remember { mutableIntStateOf(0) } // máscara de pads con algún dedo: bit pad (página 1) o pad + 16 (página 2)
     val pageNow = rememberUpdatedState(page)
     val blink = remember { mutableStateOf(false) }
-    val hasPending = fx.pending >= 0
+    val hasPending = fx.pending >= 0 || fx.pendingList.isNotEmpty()
     LaunchedEffect(hasPending) {
         blink.value = false
         while (hasPending) {
@@ -197,10 +208,10 @@ private fun BeatPadCell(idx: Int, fx: BeatFxInfo, page: Int, pressed: State<Int>
     val pad = if (p2) fx.pad2(idx) else fx.pad(idx)
     val empty = p2 && pad.id == "none"
     val color = if (empty) Mk2Colors.KeyBorder else beatFxFamilyColor(pad.fam)
-    // Página 1: el id de efecto es el pad. Página 2: solo el pad 2 (índice 1) tiene efecto, el LOOPER (id 16).
-    val effectId = if (p2) (if (idx == 1) BeatFxDefaults.LOOPER_ID else -2) else idx
-    val isActive = fx.active == effectId
-    val isPending = fx.pending == effectId
+    // Página 1: el id de efecto es el pad. Página 2: 15 + pad (pad 2 = LOOPER = 16); el pad 1 es OFF y nunca está activo.
+    val effectId = if (p2) (if (idx == 0) -2 else 15 + idx) else idx
+    val isActive = effectId > 0 && (effectId in fx.activeList || (fx.activeList.isEmpty() && fx.active == effectId)) // TODOS los activos
+    val isPending = effectId > 0 && (effectId in fx.pendingList || (fx.pendingList.isEmpty() && fx.pending == effectId))
     val code = if (p2) idx + 16 else idx
     val isHeld = code in fx.held
     val inverted = isActive || (isPending && blink.value)
@@ -265,9 +276,10 @@ private fun SidePanel(ui: Mk2Ui, fx: BeatFxInfo, page: Int, onPage: (Int) -> Uni
             ) {
                 Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PageChips(page, fx.page == 2, onPage)
+                        PageChips(page, onPage)
                         QuantChips(ui, fx)
                         LatchSwitch(ui, fx)
+                        MultiSwitch(ui, fx)
                         if (fx.looperOn) LenChips(ui, fx)
                         StatusLines(fx)
                     }
@@ -280,13 +292,26 @@ private fun SidePanel(ui: Mk2Ui, fx: BeatFxInfo, page: Int, onPage: (Int) -> Uni
     }
 }
 
-/** Conmutador de página P1 / P2 (la rejilla mostrada). Con SHIFT mantenido en el MK2 manda la página 2 ([forced]). */
+/** Conmutador de página P1 / P2: llama a `beatFxSetPage` (la página activa del núcleo, la de los botones de banco del MK2). */
 @Composable
-private fun PageChips(page: Int, forced: Boolean, onPage: (Int) -> Unit) {
+private fun PageChips(page: Int, onPage: (Int) -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         LcdText("PAGE", size = 26.sp, modifier = Modifier.weight(1f))
-        LcdChoice("P1", page == 1, { if (!forced) onPage(1) }, Modifier.width(72.dp), size = 22.sp)
+        LcdChoice("P1", page == 1, { onPage(1) }, Modifier.width(72.dp), size = 22.sp)
         LcdChoice("P2", page == 2, { onPage(2) }, Modifier.width(72.dp), size = 22.sp)
+    }
+}
+
+/** MULTI: varios efectos a la vez (1 TIEMPO + 3 PROC). Apagarlo vuelve a un solo efecto y suelta lo que suene. */
+@Composable
+private fun MultiSwitch(ui: Mk2Ui, fx: BeatFxInfo) {
+    var pending by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(fx.multi) { pending = null }
+    LaunchedEffect(pending) { if (pending != null) { delay(800); pending = null } }
+    val shown = pending ?: fx.multi
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        LcdText("MULTI", size = 26.sp, modifier = Modifier.weight(1f))
+        LcdChoice(if (shown) "ON" else "OFF", shown, { val v = !shown; pending = v; ui.cmd { beatFxSetMulti(v) } }, Modifier.width(150.dp), size = 22.sp)
     }
 }
 
@@ -334,8 +359,13 @@ private fun LatchSwitch(ui: Mk2Ui, fx: BeatFxInfo) {
 
 @Composable
 private fun StatusLines(fx: BeatFxInfo) {
-    LcdText("FX: ${fx.activeName}", size = 24.sp, overflow = TextOverflow.Ellipsis)
-    if (fx.pending >= 0) LcdText("SIGUE: ${fx.effectName(fx.pending)}", size = 24.sp, overflow = TextOverflow.Ellipsis)
+    // La cadena activa en el orden real de proceso: TIEMPO → filtros → modulación → gate / pan → color → echo.
+    val chain = fx.chainText
+    LcdText(if (chain.isEmpty()) "FX: -" else "FX: $chain", size = 22.sp, lineHeight = 24.sp, overflow = TextOverflow.Ellipsis)
+    val pend = fx.pendingList.ifEmpty { if (fx.pending >= 0) listOf(fx.pending) else emptyList() }
+    if (pend.isNotEmpty()) {
+        LcdText("SIGUE: ${pend.joinToString(" → ") { fx.effectName(it) }}", size = 22.sp, lineHeight = 24.sp, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 /** Fader vertical de WET (0..1), absoluto, con el patrón de valor local de [DragControl]. */
@@ -375,15 +405,28 @@ private fun WetFader(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
 @Composable
 private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
     val p = LocalLcdPalette.current
-    val x = remember { mutableFloatStateOf(0.5f) }
+    val x = remember { mutableFloatStateOf(0.5f) } // valor local: manda mientras se toca y hasta que el núcleo confirme
     val touching = remember { mutableStateOf(false) }
+    val holdLocal = remember { mutableStateOf(false) } // soltado: se mantiene el local hasta la confirmación (tope de 800 ms)
+    val releases = remember { mutableIntStateOf(0) }
+    LaunchedEffect(releases.intValue) {
+        if (releases.intValue > 0) {
+            delay(800)
+            if (!touching.value) holdLocal.value = false
+        }
+    }
+    LaunchedEffect(fx.ctl, holdLocal.value) {
+        if (holdLocal.value && !touching.value && kotlin.math.abs(fx.ctl - x.floatValue) < 0.02f) holdLocal.value = false
+    }
+    // Sin dedo de la tablet, la tira sigue a `ctl` del núcleo (el MK2 también la mueve con su strip).
+    val shownX = if (touching.value || holdLocal.value) x.floatValue else fx.ctl
     val speed = fx.looperOn
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            LcdText("STRIP: ${if (speed) "SPEED" else fx.ctlLabel}", size = 26.sp, overflow = TextOverflow.Ellipsis)
+            LcdText("STRIP: ${if (speed) "SPEED" else fx.ctlLabel.ifEmpty { BeatFxDefaults.ctlLabelFor(fx.active) }}", size = 26.sp, overflow = TextOverflow.Ellipsis)
             LcdText(
-                if (speed) String.format(Locale.US, "%+.2fx", BeatFxDefaults.looperSpeed(x.floatValue))
-                else String.format(Locale.US, "%d%%", (x.floatValue * 100f).roundToInt()),
+                if (speed) String.format(Locale.US, "%+.2fx", BeatFxDefaults.looperSpeed(shownX))
+                else String.format(Locale.US, "%d%%", (shownX * 100f).roundToInt()),
                 size = 26.sp,
             )
         }
@@ -393,7 +436,7 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                 .weight(1f)
                 .drawBehind {
                     val bw = 2.dp.toPx()
-                    val on = touching.value
+                    val on = touching.value || fx.ctlTouching // también se ilumina si el dedo está en el strip del MK2
                     if (on) drawRect(p.ink.copy(alpha = 0.18f), Offset(bw, bw), Size(size.width - 2 * bw, size.height - 2 * bw))
                     drawRect(p.ink, Offset(bw / 2, bw / 2), Size(size.width - bw, size.height - bw), style = Stroke(bw))
                     for (i in 1..9) { // regla de 10 divisiones
@@ -408,7 +451,7 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                             drawLine(p.lit, Offset(gx, bw), Offset(gx, size.height - bw), strokeWidth = 2.dp.toPx())
                         }
                     }
-                    val mx = size.width * x.floatValue.coerceIn(0f, 1f)
+                    val mx = size.width * shownX.coerceIn(0f, 1f)
                     drawLine(p.ink, Offset(mx, bw), Offset(mx, size.height - bw), strokeWidth = if (on) 8.dp.toPx() else 4.dp.toPx())
                 }
                 .pointerInput(Unit) {
@@ -419,6 +462,7 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                         var cur = fracOf(down.position.x)
                         x.floatValue = cur
                         touching.value = true
+                        holdLocal.value = true
                         var lastAt = SystemClock.uptimeMillis()
                         val first = cur
                         ui.cmd { beatFxSetCtl(first, true) }
@@ -439,6 +483,7 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                             }
                         } finally {
                             touching.value = false
+                            releases.intValue++
                             val v = cur
                             ui.cmd { beatFxSetCtl(v, false) }
                         }

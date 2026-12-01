@@ -44,6 +44,8 @@ public:
     std::string deviceName() const override;
     std::string lastError() const override;
     std::uint64_t underruns() const override { return xruns_.load(); }
+    // Xruns reales (AAudioStream_getXRunCount, acumulados entre reaperturas); lo actualiza el callback de datos.
+    std::uint64_t xruns() const override { return xruns_.load(std::memory_order_relaxed); }
 
     // Informativo
     bool isExclusive() const { return exclusive_.load(); }

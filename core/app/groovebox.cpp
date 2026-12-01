@@ -116,11 +116,25 @@ int beatFxFamily(int pad) {
     static const int fam[16] = {0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7};
     return pad >= 0 && pad < 16 ? fam[pad] : 0;
 }
-int beatFxFamily2(int pad) { return pad == 1 ? 8 : 0; }
+int beatFxFamily2(int pad) {
+    // OFF, LOOPER (8), PSTUT+/- (11 PITCH), TALKBOX/FLANGER/PHASER/AUTOPAN (9 MOD), RISER/DOWNLFT (10 BUILD), BACKSPN (2 TIEMPO),
+    // STGATE (3 GATE), OCT UP (11), RINGMOD (9), FREEZE (6 ECHO), BEATRL (1 REPEAT)
+    static const int fam[16] = {0, 8, 11, 11, 9, 9, 9, 9, 10, 10, 2, 3, 11, 9, 6, 1};
+    return pad >= 0 && pad < 16 ? fam[pad] : 0;
+}
 const char* beatFxCtlLabel(int pad) { return beatFxCtlLabelId(pad >= 0 && pad < 16 ? pad : 0); }
 const char* beatFxCtlLabelId(int effectId) {
     switch (effectId >= 0 && effectId < kBeatFxCount ? static_cast<BeatFxId>(effectId) : BeatFxId::Off) {
         case BeatFxId::Looper: return "SPEED";
+        case BeatFxId::PStutUp: case BeatFxId::PStutDn: case BeatFxId::AutoPan: return "GRID";
+        case BeatFxId::Talkbox: return "VOWEL";
+        case BeatFxId::Flanger: return "FEEDBACK";
+        case BeatFxId::Phaser: return "DEPTH";
+        case BeatFxId::Riser: case BeatFxId::DownLift: case BeatFxId::BackSpin: case BeatFxId::BeatRoll: return "DURATION";
+        case BeatFxId::StGate: return "PATTERN";
+        case BeatFxId::OctUp: return "INTERVAL";
+        case BeatFxId::RingMod: return "FREQ";
+        case BeatFxId::Freeze: return "GRAIN";
         case BeatFxId::TapeStop: return "DURATION";
         case BeatFxId::Scratch: return "POSITION";
         case BeatFxId::Gate8:
@@ -668,6 +682,7 @@ struct Ctl {
     int copyDst = -1;                                  // destino del COPY de SEQ (-1 = la siguiente)
     int exLoops = 1;
     std::vector<SongStep> song;                        // espejo de la song del Engine
+    std::vector<std::vector<SongStep>> songUndoV, songRedoV;  // M7.2: undo / redo de la cancion (la pila del Engine no la cubre): 16 niveles
     bool songMode = false, songLoop = false;
     int songCur = 0;                                   // paso en edicion
     std::array<int, 6> recent{{-1, -1, -1, -1, -1, -1}};  // ultimos slots tocados, el mas reciente primero
@@ -678,7 +693,13 @@ struct Ctl {
     float bfWet = 1.0f;         // 0..1
     // Los pads de BEAT FX se codifican 0..15 = pagina 1 y 16..31 = pagina 2 (pad + 16; 0 y 16 son OFF).
     std::vector<int> bfHeld;    // pila de pads mantenidos; el ultimo manda
-    int bfLatched = -1;         // pad enganchado (latch)
+    std::vector<int> bfLatchedV;  // pads enganchados (latch); sin MULTI, como mucho uno
+    std::vector<int> bfOn;      // pads cuyo efecto esta pedido al Engine (en orden de pulsacion; el ultimo = el del strip)
+    bool bfMulti = true;        // M7.2: varios efectos a la vez (1 TIEMPO + 3 PROC)
+    int bfPageSel = 1;          // M7.2: pagina activa (1 | 2); SHIFT muestra la otra mientras se mantiene
+    bool bfCtlTouch = false;    // M7.2: dedo en el strip (para el JSON ctlTouching)
+    int bfEmptyBtn = -1;        // M7.2: boton de banco (2 = C, 3 = D) que parpadea tras "PAGE EMPTY"
+    std::int64_t bfEmptyUntil = 0;
     int bfReq = -1;             // ultimo pad pedido al Engine (para el "pendiente" de la UI)
     float bfCtlX = 0.5f;
     int bfLen = 2;              // longitud del LOOPER: 0..4 = 1/16, 1/8, 1/4, 1/2, BAR
@@ -753,8 +774,12 @@ struct PageSnap {
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
     bool about = false;                 // creditos abiertos
-    int bfActive = -1, bfPending = -1;  // BEAT FX: id de efecto (0..16) que suena / espera
-    int bfPage = 1;                     // BEAT FX: pagina mostrada (2 con SHIFT)
+    int bfActive = -1, bfPending = -1;  // BEAT FX: id de efecto (0..30) que suena (el ultimo pulsado) / espera
+    std::uint32_t bfActMask = 0, bfPendMask = 0;  // BEAT FX: TODOS los activos / pendientes (bit = id de efecto)
+    std::string bfChain;                // BEAT FX: la cadena activa escrita
+    int bfPage = 1;                     // BEAT FX: pagina mostrada (la activa, o la otra con SHIFT)
+    int bfPageActive = 1;               // BEAT FX: pagina activa (LEDs de banco)
+    int bfEmptyBtn = -1;                // BEAT FX: boton de banco C/D que parpadea ("PAGE EMPTY")
     bool stripFxValid = false;          // modo FX con destino: los LEDs del strip muestran su valor
     double stripFxNorm = 0.0;
     Rgb stepHue;          // color del pad en edicion de STEP
@@ -1423,10 +1448,10 @@ struct Groovebox::Impl {
 
     // ---- Destino de la pagina FX ----
     // Orden de los tipos en el campo `type` (el mismo que los chips de la tablet).
-    static constexpr FxType kFxOrder[kFxTypeCount] = {FxType::Off,    FxType::Eq,    FxType::Filter, FxType::Comp, FxType::Drive,
+    static constexpr FxType kFxOrder[kFxTypesM6] = {FxType::Off,    FxType::Eq,    FxType::Filter, FxType::Comp, FxType::Drive,
                                                      FxType::Chorus, FxType::Delay, FxType::Reverb, FxType::Vinyl};
     static int fxOrderIndex(FxType t) {
-        for (int i = 0; i < kFxTypeCount; ++i)
+        for (int i = 0; i < kFxTypesM6; ++i)
             if (kFxOrder[i] == t) return i;
         return 0;
     }
@@ -1490,10 +1515,10 @@ struct Groovebox::Impl {
     }
     // index 0..3 = p, 4 = mix. Los escalonados se ajustan al paso mas cercano.
     void setFxParamLocked(int chain, int slot, int index, float v) {
-        if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain) || index < 0 || index > kFxParams) return;
+        if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain) || index < 0 || index > kFxPageParams) return;
         v = !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
         FxParams np = ctl.mx.fxc[chain][slot];
-        if (index == kFxParams) {
+        if (index == kFxPageParams) {
             np.mix = v;
         } else {
             const int n = fxParamSteps(np.type, index);
@@ -1545,33 +1570,74 @@ struct Groovebox::Impl {
             default: return false;
         }
     }
+    // El pendiente "principal": el ultimo pad pedido si sigue pendiente; si no, el de mayor id pendiente.
+    int bfPendingIdLocked(std::uint32_t mask) const {
+        if (mask == 0) return -1;
+        if (ctl.bfReq >= 0) {
+            const int id = static_cast<int>(bfIdOf(ctl.bfReq));
+            if (id > 0 && (mask >> id & 1u)) return id;
+        }
+        for (int id = kBeatFxCount - 1; id > 0; --id)
+            if (mask >> id & 1u) return id;
+        return -1;
+    }
     static BeatFxId bfIdOf(int enc) { return enc >= 16 ? beatFxForPad2(enc - 16) : beatFxForPad(enc); }
-    bool bfLooperOnLocked() const { return ctl.bfReq >= 0 && bfIdOf(ctl.bfReq) == BeatFxId::Looper; }
+    bool bfLooperOnLocked() const {
+        for (int p : ctl.bfOn)
+            if (bfIdOf(p) == BeatFxId::Looper) return true;
+        return false;
+    }
+    // Pagina mostrada: la activa o, con SHIFT mantenido, la otra (momentaneo).
+    int bfShownPageLocked() const { return (ctl.bfPageSel == 2) != shift.load() ? 2 : 1; }
+    bool bfLatchedHasLocked(int pad) const { return std::find(ctl.bfLatchedV.begin(), ctl.bfLatchedV.end(), pad) != ctl.bfLatchedV.end(); }
     void bfStartLocked(int pad) {
+        ctl.bfOn.erase(std::remove(ctl.bfOn.begin(), ctl.bfOn.end(), pad), ctl.bfOn.end());
+        ctl.bfOn.push_back(pad);
         ctl.bfReq = pad;
         engine.beatFxStart(bfIdOf(pad), beatFxQuantTicks(ctl.bfQuant));
     }
+    // MULTI: saca solo el efecto de ese pad (los demas siguen).
+    void bfStopOneLocked(int pad) {
+        ctl.bfOn.erase(std::remove(ctl.bfOn.begin(), ctl.bfOn.end(), pad), ctl.bfOn.end());
+        ctl.bfReq = ctl.bfOn.empty() ? -1 : ctl.bfOn.back();
+        engine.beatFxStop(bfIdOf(pad));
+    }
     void bfStopLocked() {
         ctl.bfReq = -1;
-        engine.beatFxStop();
+        ctl.bfOn.clear();
+        engine.beatFxStopAll();
     }
     void bfPadDownLocked(int pad) {
         if (pad < 0 || pad > 31) return;
         if (pad >= 16 && !beatFxPad2Used(pad - 16)) return;  // pagina 2: los pads vacios no hacen nada
-        if (pad == 0 || pad == 16) {  // OFF: suelta todo (mantenidos y enganchado)
+        if (pad == 0 || pad == 16) {  // OFF: suelta todo (mantenidos y enganchados)
             ctl.bfHeld.clear();
-            ctl.bfLatched = -1;
+            ctl.bfLatchedV.clear();
             bfStopLocked();
             return;
         }
         if (std::find(ctl.bfHeld.begin(), ctl.bfHeld.end(), pad) != ctl.bfHeld.end()) return;  // ya pulsado
         ctl.bfHeld.push_back(pad);
-        if (ctl.bfLatch) {
-            if (ctl.bfLatched == pad) {  // el mismo pad lo suelta
-                ctl.bfLatched = -1;
+        if (ctl.bfMulti) {  // cada pad es independiente: mantener, o enganchar con latch (sin la pila de "vuelve al anterior")
+            if (ctl.bfLatch) {
+                if (bfLatchedHasLocked(pad)) {
+                    ctl.bfLatchedV.erase(std::remove(ctl.bfLatchedV.begin(), ctl.bfLatchedV.end(), pad), ctl.bfLatchedV.end());
+                    bfStopOneLocked(pad);
+                } else {
+                    ctl.bfLatchedV.push_back(pad);
+                    bfStartLocked(pad);
+                }
+            } else {
+                bfStartLocked(pad);
+            }
+            return;
+        }
+        if (ctl.bfLatch) {  // sin MULTI: un solo efecto, el ultimo gana
+            if (!ctl.bfLatchedV.empty() && ctl.bfLatchedV.back() == pad) {  // el mismo pad lo suelta
+                ctl.bfLatchedV.clear();
                 bfStopLocked();
             } else {
-                ctl.bfLatched = pad;
+                ctl.bfLatchedV.assign(1, pad);
                 bfStartLocked(pad);
             }
         } else {
@@ -1583,6 +1649,10 @@ struct Groovebox::Impl {
         if (it == ctl.bfHeld.end()) return;
         ctl.bfHeld.erase(it);
         if (ctl.bfLatch) return;  // enganchado: soltar el pad no hace nada
+        if (ctl.bfMulti) {
+            bfStopOneLocked(pad);
+            return;
+        }
         if (!ctl.bfHeld.empty()) bfStartLocked(ctl.bfHeld.back());  // vuelve al anterior que siga pulsado
         else bfStopLocked();
     }
@@ -1593,19 +1663,31 @@ struct Groovebox::Impl {
     }
     void bfSetLatchLocked(bool on) {
         if (on == ctl.bfLatch) return;
-        if (!ctl.bfHeld.empty() || ctl.bfLatched >= 0) bfStopLocked();  // cambiar de modo suelta el efecto
+        if (!ctl.bfHeld.empty() || !ctl.bfLatchedV.empty()) bfStopLocked();  // cambiar de modo suelta el efecto
         ctl.bfHeld.clear();
-        ctl.bfLatched = -1;
+        ctl.bfLatchedV.clear();
         ctl.bfLatch = on;
     }
+    // MULTI ON/OFF: cambiarlo suelta todo (vuelve a un solo efecto o a la cadena en paralelo desde cero).
+    void bfSetMultiLocked(bool on) {
+        if (on == ctl.bfMulti) return;
+        ctl.bfHeld.clear();
+        ctl.bfLatchedV.clear();
+        bfStopLocked();
+        ctl.bfMulti = on;
+        engine.setBeatFxMulti(on);
+    }
+    // Pagina activa (BANK A = 1, BANK B = 2). Los efectos que suenan siguen sonando; cada pad se suelta en la pagina en que se pulso.
+    void bfSetPageLocked(int page) { ctl.bfPageSel = page == 2 ? 2 : 1; }
     void bfSetWetLocked(float w) {
         ctl.bfWet = !(w > 0.0f) ? 0.0f : (w > 1.0f ? 1.0f : w);
         engine.setBeatFxWet(ctl.bfWet);
     }
-    // Strip en BEAT FX: siempre a ctl y, con un efecto cuyo strip es el wet, tambien al wet.
+    // Strip en BEAT FX: siempre a ctl (lo aplica el Engine al ultimo efecto pulsado) y, con un efecto cuyo strip es el wet, tambien al wet.
     void bfCtlLocked(float x, bool touching) {
         x = !(x > 0.0f) ? 0.0f : (x > 1.0f ? 1.0f : x);
         ctl.bfCtlX = x;
+        ctl.bfCtlTouch = touching;
         engine.setBeatFxCtl(x, touching);
         if (touching && ctl.bfReq >= 0 && bfCtlIsWet(bfIdOf(ctl.bfReq))) bfSetWetLocked(x);
     }
@@ -1614,12 +1696,19 @@ struct Groovebox::Impl {
         const bool held = !ctl.bfHeld.empty();
         ctl.bfHeld.clear();
         ctl.bfDownEnc.fill(-1);
-        if (held && ctl.bfLatched < 0) bfStopLocked();
+        ctl.bfCtlTouch = false;
+        if (ctl.bfMulti) {
+            const std::vector<int> on = ctl.bfOn;
+            for (int pad : on)
+                if (!bfLatchedHasLocked(pad)) bfStopOneLocked(pad);
+        } else if (held && ctl.bfLatchedV.empty()) {
+            bfStopLocked();
+        }
     }
     // Proyecto nuevo / cargado: BEAT FX parado y sin pads mantenidos.
     void bfResetLocked() {
         ctl.bfHeld.clear();
-        ctl.bfLatched = -1;
+        ctl.bfLatchedV.clear();
         bfStopLocked();
     }
     void beatFxFields(std::vector<Field>& f) {
@@ -1660,7 +1749,7 @@ struct Groovebox::Impl {
     // ---- Touch strip asignable (FX) y THROW (M7 §4b) ----
     bool tgValid(const StripTgt& t) const {
         switch (t.kind) {
-            case kTgFxParam: return t.a >= 0 && t.a < kChains && t.b >= 0 && t.b < chainSlots(t.a) && t.c >= 0 && t.c <= kFxParams;
+            case kTgFxParam: return t.a >= 0 && t.a < kChains && t.b >= 0 && t.b < chainSlots(t.a) && t.c >= 0 && t.c <= kFxPageParams;
             case kTgAuxRet: return t.a >= 0 && t.a < kAux;
             case kTgPgmVol: return t.a >= 0 && t.a < kBanks;
             case kTgMasterVol: return true;
@@ -1674,7 +1763,7 @@ struct Groovebox::Impl {
     // Valor nativo del destino (dB, -1..1, 0..1, Hz...).
     float tgGet(const StripTgt& t) const {
         switch (t.kind) {
-            case kTgFxParam: return t.c == kFxParams ? ctl.mx.fxc[t.a][t.b].mix : ctl.mx.fxc[t.a][t.b].p[t.c];
+            case kTgFxParam: return t.c == kFxPageParams ? ctl.mx.fxc[t.a][t.b].mix : ctl.mx.fxc[t.a][t.b].p[t.c];
             case kTgAuxRet: return ctl.mx.auxRet[t.a];
             case kTgPgmVol: return ctl.mx.pgmVol[t.a];
             case kTgMasterVol: return static_cast<float>(ctl.volDb);
@@ -1740,7 +1829,7 @@ struct Groovebox::Impl {
         switch (t.kind) {
             case kTgFxParam: {
                 const FxParams& fp = ctl.mx.fxc[t.a][t.b];
-                std::string nm = t.c == kFxParams ? std::string("MIX") : upperAscii(fxParamName(fp.type, t.c));
+                std::string nm = t.c == kFxPageParams ? std::string("MIX") : upperAscii(fxParamName(fp.type, t.c));
                 if (nm.empty()) nm = "P" + std::to_string(t.c + 1);
                 return chainLabel(t.a) + (t.b > 0 ? " " + std::to_string(t.b + 1) : std::string()) + " " + nm;
             }
@@ -1778,7 +1867,7 @@ struct Groovebox::Impl {
                 const int k = id[1] - '1';
                 if (fp.type != FxType::Off && fxParamName(fp.type, k)[0] != 0) out = {kTgFxParam, chain, sl, k};
             } else if (id == "mix") {
-                if (fp.type != FxType::Off) out = {kTgFxParam, chain, sl, kFxParams};
+                if (fp.type != FxType::Off) out = {kTgFxParam, chain, sl, kFxPageParams};
             } else if (id == "ret") {
                 if (chain < kChainPgm0) out = {kTgPadVol, chain, 0, 0};
                 else if (chain < kChainAux0) out = {kTgPgmVol, chain - kChainPgm0, 0, 0};
@@ -1830,6 +1919,7 @@ struct Groovebox::Impl {
     }
     // Se suelta el dedo del strip (o se cambia de modo / se desconecta): vuelven SPRING y THROW, y BEAT FX deja de "tocar".
     void stripReleaseLocked() {
+        ctl.bfCtlTouch = false;
         if (ctl.mode == Mode::BeatFx) engine.setBeatFxCtl(ctl.bfCtlX, false);
         if (ctl.fxTouching) {
             ctl.fxTouching = false;
@@ -2052,7 +2142,7 @@ struct Groovebox::Impl {
         {
             Field x = mk("type", "Type", fxTypeName(fp.type));
             x.adjust = [this, chain, sl](int d, Gran g) {
-                const int t = std::min(std::max(fxOrderIndex(ctl.mx.fxc[chain][sl].type) + enumStep(d, g), 0), kFxTypeCount - 1);
+                const int t = std::min(std::max(fxOrderIndex(ctl.mx.fxc[chain][sl].type) + enumStep(d, g), 0), kFxTypesM6 - 1);
                 setFxTypeLocked(chain, sl, kFxOrder[t]);
             };
             x.setDefault = [this, chain, sl] {
@@ -2060,11 +2150,11 @@ struct Groovebox::Impl {
                                 sl == 0 && chain == kChainAux0 ? FxType::Reverb : (sl == 0 && chain == kChainAux0 + 1 ? FxType::Delay : FxType::Off));
             };
             x.norm = [this, chain, sl](double v) {
-                setFxTypeLocked(chain, sl, kFxOrder[std::min(kFxTypeCount - 1, static_cast<int>(v * kFxTypeCount))]);
+                setFxTypeLocked(chain, sl, kFxOrder[std::min(kFxTypesM6 - 1, static_cast<int>(v * kFxTypesM6))]);
             };
             f.push_back(std::move(x));
         }
-        for (int i = 0; i < kFxParams; ++i) {
+        for (int i = 0; i < kFxPageParams; ++i) {
             const std::string nm = fxParamName(fp.type, i);
             const bool ok = fp.type != FxType::Off && !nm.empty();
             const char id[3] = {'p', static_cast<char>('1' + i), 0};
@@ -2080,10 +2170,10 @@ struct Groovebox::Impl {
             Field x = mk("mix", "Mix", fmt("%.0f%%", static_cast<double>(fp.mix) * 100.0));
             x.adjust = [this, chain, sl](int d, Gran g) {
                 const int pc = static_cast<int>(std::lround(ctl.mx.fxc[chain][sl].mix * 100.0f)) + d * pick(g, 5, 1, 25);
-                setFxParamLocked(chain, sl, kFxParams, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
+                setFxParamLocked(chain, sl, kFxPageParams, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
             };
-            x.setDefault = [this, chain, sl] { setFxParamLocked(chain, sl, kFxParams, 1.0f); };
-            x.norm = [this, chain, sl](double v) { setFxParamLocked(chain, sl, kFxParams, static_cast<float>(v)); };
+            x.setDefault = [this, chain, sl] { setFxParamLocked(chain, sl, kFxPageParams, 1.0f); };
+            x.norm = [this, chain, sl](double v) { setFxParamLocked(chain, sl, kFxPageParams, static_cast<float>(v)); };
             f.push_back(std::move(x));
         }
         {
@@ -2484,11 +2574,97 @@ struct Groovebox::Impl {
     }
 
     // ---- Song (espejo en Groovebox + comandos al Engine) ----
+    static constexpr size_t kSongUndoLevels = 16;
+    // Antes de cada edicion: instantanea de la lista (y se pierde el redo).
+    void songSnapLocked() {
+        ctl.songUndoV.push_back(ctl.song);
+        if (ctl.songUndoV.size() > kSongUndoLevels) ctl.songUndoV.erase(ctl.songUndoV.begin());
+        ctl.songRedoV.clear();
+    }
+    // Reescribe la cancion del Engine con `v` (quita todo e inserta; las ordenes van en cola y se ejecutan en orden).
+    void songApplyLocked(const std::vector<SongStep>& v) {
+        for (size_t i = ctl.song.size(); i > 0; --i) engine.songRemove(static_cast<int>(i - 1));
+        for (size_t i = 0; i < v.size(); ++i) engine.songInsert(static_cast<int>(i), v[i].seq, v[i].reps);
+        ctl.song = v;
+        ctl.songCur = std::min(std::max(ctl.songCur, 0), std::max(0, static_cast<int>(ctl.song.size()) - 1));
+    }
+    void songUndoLocked() {
+        if (ctl.songUndoV.empty()) {
+            say("SONG: NOTHING TO UNDO");
+            return;
+        }
+        ctl.songRedoV.push_back(ctl.song);
+        const std::vector<SongStep> v = ctl.songUndoV.back();
+        ctl.songUndoV.pop_back();
+        songApplyLocked(v);
+        say("SONG UNDO " + std::to_string(ctl.songUndoV.size()));
+    }
+    void songRedoLocked() {
+        if (ctl.songRedoV.empty()) {
+            say("SONG: NOTHING TO REDO");
+            return;
+        }
+        ctl.songUndoV.push_back(ctl.song);
+        const std::vector<SongStep> v = ctl.songRedoV.back();
+        ctl.songRedoV.pop_back();
+        songApplyLocked(v);
+        say("SONG REDO");
+    }
+    // Reordenar (tablet: pulsacion larga y arrastre): el paso `from` pasa a la posicion `to`; el cursor lo sigue. Un solo nivel de undo.
+    void songMoveLocked(int from, int to) {
+        const int n = static_cast<int>(ctl.song.size());
+        if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
+        songSnapLocked();
+        const SongStep s = ctl.song[static_cast<size_t>(from)];
+        ctl.song.erase(ctl.song.begin() + from);
+        ctl.song.insert(ctl.song.begin() + to, s);
+        engine.songRemove(from);
+        engine.songInsert(to, s.seq, s.reps);
+        ctl.songCur = to;
+    }
+    void songSetCursorLocked(int pos) {
+        ctl.songCur = std::min(std::max(pos, 0), std::max(0, static_cast<int>(ctl.song.size()) - 1));
+    }
+    // Pad 1..16 en SONG: anade el paso (secuencia = pad) con 1 repeticion DESPUES del cursor (en una cancion vacia, el primero;
+    // con el cursor al final, al final); con SHIFT, ANTES del cursor. El cursor pasa al paso nuevo.
+    void songPadLocked(int seq, bool before) {
+        const int n = static_cast<int>(ctl.song.size());
+        if (n >= kMaxSongSteps) {
+            say("SONG FULL");
+            return;
+        }
+        const int cur = std::min(std::max(ctl.songCur, 0), std::max(0, n - 1));
+        const int at = n == 0 ? 0 : (before ? cur : cur + 1);
+        songInsertLocked(at, seq, 1);
+        if (static_cast<int>(ctl.song.size()) > n) {
+            ctl.songCur = at;
+            say("STEP " + std::to_string(at + 1) + " SEQ" + seqNum(seq));
+        }
+    }
+    void songDeleteCursorLocked() {
+        if (ctl.song.empty()) {
+            say("SONG EMPTY");
+            return;
+        }
+        const int at = std::min(std::max(ctl.songCur, 0), static_cast<int>(ctl.song.size()) - 1);
+        songRemoveLocked(at);
+        say("STEP " + std::to_string(at + 1) + " DELETED");
+    }
+    // + / -: repeticiones del paso del cursor (1..kMaxSongReps)
+    void songRepsDeltaLocked(int d) {
+        if (ctl.song.empty()) return;
+        const SongStep& s = ctl.song[static_cast<size_t>(std::min(std::max(ctl.songCur, 0), static_cast<int>(ctl.song.size()) - 1))];
+        const int r = std::min(std::max(static_cast<int>(s.reps) + d, 1), kMaxSongReps);
+        if (r == s.reps) return;
+        songSetLocked(ctl.songCur, s.seq, r);
+        say("STEP " + std::to_string(ctl.songCur + 1) + " x" + std::to_string(r));
+    }
     void songInsertLocked(int pos, int seq, int reps) {
         if (ctl.song.size() >= static_cast<size_t>(kMaxSongSteps)) {
             say("SONG FULL");
             return;
         }
+        songSnapLocked();
         pos = std::min(std::max(pos, 0), static_cast<int>(ctl.song.size()));
         SongStep st;
         st.seq = static_cast<std::uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
@@ -2498,12 +2674,14 @@ struct Groovebox::Impl {
     }
     void songRemoveLocked(int pos) {
         if (pos < 0 || pos >= static_cast<int>(ctl.song.size())) return;
+        songSnapLocked();
         ctl.song.erase(ctl.song.begin() + pos);
         engine.songRemove(pos);
         ctl.songCur = std::min(std::max(ctl.songCur, 0), std::max(0, static_cast<int>(ctl.song.size()) - 1));
     }
     void songSetLocked(int pos, int seq, int reps) {
         if (pos < 0 || pos >= static_cast<int>(ctl.song.size())) return;
+        songSnapLocked();
         SongStep& st = ctl.song[static_cast<size_t>(pos)];
         st.seq = static_cast<std::uint8_t>(std::min(std::max(seq, 0), kSequenceCount - 1));
         st.reps = static_cast<std::uint8_t>(std::min(std::max(reps, 1), kMaxSongReps));
@@ -2840,12 +3018,15 @@ struct Groovebox::Impl {
             for (int i = 0; i < 5 && top + i < n; ++i) {
                 const SongStep& s = ctl.song[static_cast<size_t>(top + i)];
                 char b[48];
-                std::snprintf(b, sizeof b, "%02d SEQ%02d %s x%d", top + i + 1, s.seq + 1, ctl.seqNames[s.seq].c_str(), s.reps);
+                std::snprintf(b, sizeof b, "%02d SEQ%02d x%d %s", top + i + 1, s.seq + 1, s.reps, ctl.seqNames[s.seq].c_str());
                 m.sgLines.push_back(b);
             }
             if (n == 0) m.sgLines.push_back("(SONG VACIA)");
             m.sgSel = n > 0 ? curStep - top : -1;
             m.sgPlay = (running && st.songMode && n > 0 && st.songPos >= top && st.songPos < top + 5) ? st.songPos - top : -1;
+            for (int i = 0; i < kSequenceCount; ++i) m.sgUsed[static_cast<size_t>(i)] = st.seqEventCount[static_cast<size_t>(i)] > 0;
+            m.sgCurSeq = n > 0 ? ctl.song[static_cast<size_t>(curStep)].seq : -1;
+            m.sgPlaySeq = (running && st.songMode && n > 0 && st.songPos >= 0 && st.songPos < n) ? ctl.song[static_cast<size_t>(st.songPos)].seq : -1;
             m.titleLeft = "SONG";
             m.titleRight = ctl.songMode ? (ctl.songLoop ? "ON LOOP" : "ON") : "OFF";
         }
@@ -4672,7 +4853,7 @@ struct Groovebox::Impl {
                     ctl.autoRefX = x;
                     ctl.autoRefVal = ctl.mx.fxc[chain][slt].mix;
                 }
-                setFxParamLocked(chain, slt, kFxParams, ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX));
+                setFxParamLocked(chain, slt, kFxPageParams, ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX));
                 showStripPos(static_cast<int>(std::lround(ctl.mx.fxc[chain][slt].mix * 8.0f)), 1);
                 return;
             }
@@ -4769,9 +4950,13 @@ struct Groovebox::Impl {
             return false;
         }
         if (ctl.mode == Mode::BeatFx) {  // BEAT FX: los pads disparan efectos, no samples; con SHIFT, los de la pagina 2
-            const int enc = shift.load() ? p + 16 : p;
+            const int enc = bfShownPageLocked() == 2 ? p + 16 : p;
             ctl.bfDownEnc[static_cast<size_t>(p)] = enc;  // se suelta en la pagina en que se pulso, aunque SHIFT cambie
             bfPadDownLocked(enc);
+            return false;
+        }
+        if (ctl.mode == Mode::Song) {  // SONG (M7.2 §6): los pads arman la cancion (pad N = secuencia N); no suenan ni se graban
+            songPadLocked(p, shift.load());
             return false;
         }
         if (ctl.copyHeld) {
@@ -4967,6 +5152,10 @@ struct Groovebox::Impl {
                 doClear();
                 return false;
             }
+            if (ctl.mode == Mode::Song && !ctl.modeHeld) {  // SONG: ERASE (solo) borra el paso del cursor
+                if (e.pressed) songDeleteCursorLocked();
+                return false;
+            }
             ctl.eraseHeld = e.pressed;
             engine.setErase(e.pressed);
             return false;
@@ -5066,12 +5255,19 @@ struct Groovebox::Impl {
                 }
                 break;
             case Button::UNDO:
-                if (sh) doRedo();
-                else doUndo();
+                if (ctl.mode == Mode::Song && !ctl.modeHeld) {  // SONG: deshace / rehace las ediciones de la cancion
+                    if (sh) songRedoLocked();
+                    else songUndoLocked();
+                } else if (sh) {
+                    doRedo();
+                } else {
+                    doUndo();
+                }
                 break;
             case Button::PLUS:
             case Button::MINUS:  // +-1 paso sobre el campo con foco (Loop solo parado: lo comprueba el campo)
-                if (ctl.mode == Mode::Browse && !ctl.modeHeld) brSetRootLocked(br.rootIdx + (b == Button::PLUS ? 1 : -1));
+                if (ctl.mode == Mode::Song && !ctl.modeHeld) songRepsDeltaLocked(b == Button::PLUS ? 1 : -1);  // SONG: repeticiones del paso del cursor
+                else if (ctl.mode == Mode::Browse && !ctl.modeHeld) brSetRootLocked(br.rootIdx + (b == Button::PLUS ? 1 : -1));
                 else adjustFocus(b == Button::PLUS ? 1 : -1, sh ? Gran::Fine : Gran::Normal);
                 break;
             case Button::NUDGE_LEFT:
@@ -5167,6 +5363,17 @@ struct Groovebox::Impl {
             case Button::BANK_CG:
             case Button::BANK_DH: {
                 const int idx = b == Button::BANK_AE ? 0 : b == Button::BANK_BF ? 1 : b == Button::BANK_CG ? 2 : 3;
+                if (ctl.mode == Mode::BeatFx) {  // M7.2: en BEAT FX los botones de banco cambian la PAGINA de efectos, no el banco
+                    if (idx < 2) {
+                        bfSetPageLocked(idx + 1);
+                        say(idx == 0 ? "PAGE 1" : "PAGE 2");
+                    } else {  // C y D: paginas todavia vacias
+                        ctl.bfEmptyBtn = idx;
+                        ctl.bfEmptyUntil = clock() + 500 * kMs;
+                        say("PAGE EMPTY");
+                    }
+                    break;
+                }
                 setBankLocked(idx + (sh ? 4 : 0));
                 break;
             }
@@ -5365,7 +5572,7 @@ struct Groovebox::Impl {
         const int sl = fxSlotLocked();
         const FxParams& fp = ctl.mx.fxc[chain][sl];
         lcdc::Model& m = ps.sm;
-        for (int i = 0; i < kFxParams; ++i)
+        for (int i = 0; i < kFxPageParams; ++i)
             m.fxBar[static_cast<size_t>(i)] =
                 fp.type == FxType::Off ? 0 : static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[i] * 100.0f), 0L), 100L));
         m.fxChain.clear();
@@ -5413,10 +5620,22 @@ struct Groovebox::Impl {
             ps.stripFxNorm = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].mix;
         }
         if (ctl.mode == Mode::BeatFx) {
-            const BeatFxId a = engine.beatFxActive();
+            const BeatFxId a = engine.beatFxLast();
             ps.bfActive = a == BeatFxId::Off ? -1 : static_cast<int>(a);
-            ps.bfPending = engine.beatFxPending() && ctl.bfReq >= 0 ? static_cast<int>(bfIdOf(ctl.bfReq)) : -1;
-            ps.bfPage = shift.load() ? 2 : 1;
+            ps.bfActMask = engine.beatFxActiveMask();
+            ps.bfPendMask = engine.beatFxPendingMask();
+            ps.bfPending = bfPendingIdLocked(ps.bfPendMask);
+            ps.bfPage = bfShownPageLocked();
+            ps.bfPageActive = ctl.bfPageSel;
+            ps.bfEmptyBtn = clock() < ctl.bfEmptyUntil ? ctl.bfEmptyBtn : -1;
+            {
+                std::string ch;
+                for (int id : beatFxChainIds(ps.bfActMask | ps.bfPendMask)) {
+                    if (!ch.empty()) ch += ">";
+                    ch += lcdc::detail::beatFxChainLabel(id);
+                }
+                ps.bfChain = ch;
+            }
             ps.blink = (clock() / (125 * kMs)) % 2 == 0;
         }
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
@@ -5449,20 +5668,24 @@ struct Groovebox::Impl {
         }
         const PadVis& v = rt.vis[static_cast<size_t>(p)];
         if (ps.view.mode == Mode::BeatFx) {  // un color por familia; activo al maximo, pendiente parpadeando, el resto tenue
-            static const Rgb fam[9] = {mkRgb(127, 127, 127), mkRgb(127, 20, 0), mkRgb(0, 90, 127), mkRgb(127, 100, 0),
+            static const Rgb fam[12] = {mkRgb(127, 127, 127), mkRgb(127, 20, 0), mkRgb(0, 90, 127), mkRgb(127, 100, 0),
                                        mkRgb(100, 0, 127), mkRgb(0, 127, 40), mkRgb(0, 110, 110), mkRgb(127, 0, 60),
-                                       mkRgb(90, 127, 0)};  // 8 = LOOP (pagina 2)
-            if (ps.bfPage == 2) {  // pagina 2 (SHIFT): OFF y LOOPER; los demas pads vacios, apagados
-                if (!beatFxPad2Used(p)) return Rgb{};
-                const Rgb b2 = fam[std::min(std::max(beatFxFamily2(p), 0), 8)];
-                if (p == 1 && ps.bfActive == static_cast<int>(BeatFxId::Looper)) return b2;
-                if (p == 1 && ps.bfPending == static_cast<int>(BeatFxId::Looper)) return ps.blink ? b2 : scaled(b2, 0.12f);
-                return scaled(b2, p == 0 ? 0.10f : 0.20f);
-            }
-            const Rgb base = fam[std::min(std::max(beatFxFamily(p), 0), 8)];
-            if (p == ps.bfActive) return base;
-            if (p == ps.bfPending) return ps.blink ? base : scaled(base, 0.12f);
+                                       mkRgb(90, 127, 0), mkRgb(20, 60, 127), mkRgb(127, 60, 100),
+                                       mkRgb(0, 127, 100)};  // 8 = LOOP, 9 = MOD, 10 = BUILD, 11 = PITCH (pagina 2)
+            const bool p2 = ps.bfPage == 2;
+            if (p2 && !beatFxPad2Used(p)) return Rgb{};
+            const Rgb base = fam[std::min(std::max(p2 ? beatFxFamily2(p) : beatFxFamily(p), 0), 11)];
+            const int id = p2 ? (p == 0 ? 0 : 15 + p) : p;  // id de efecto del pad (0 = OFF: nunca "activo")
+            if (id > 0 && (ps.bfActMask >> id & 1u)) return base;  // todos los activos al maximo
+            if (id > 0 && (ps.bfPendMask >> id & 1u)) return ps.blink ? base : scaled(base, 0.12f);
             return scaled(base, p == 0 ? 0.10f : 0.20f);
+        }
+        if (ps.view.mode == Mode::Song) {  // SONG: con eventos tenue (un color fijo por numero), el del cursor brillante, el que suena parpadea
+            const Rgb sqc = hueColor(p, 16);
+            const bool used = ps.sm.sgUsed[static_cast<size_t>(p)];
+            if (p == ps.sm.sgPlaySeq) return ps.blink ? sqc : scaled(sqc, 0.15f);
+            if (p == ps.sm.sgCurSeq) return sqc;
+            return used ? scaled(sqc, 0.22f) : Rgb{};
         }
         if (ps.view.mode == Mode::StepSeq) {  // pasos del pad en edicion (su familia de color; acento mas brillante) y cabezal
             if (p == ps.sm.sqHead) return mkRgb(127, 127, 127);
@@ -5591,6 +5814,8 @@ struct Groovebox::Impl {
             for (int i = 0; i < 4; ++i) {
                 int v;
                 if (probe >= 0) v = std::min(127, probe + (stair ? i : 0));
+                else if (ps.view.mode == Mode::BeatFx && !ps.view.modeMenu)  // M7.2: la pagina activa en blanco pleno (3); C/D parpadean un momento
+                    v = i == ps.bfPageActive - 1 ? kBankLedLow : (i == ps.bfEmptyBtn && ps.blink ? kBankLedLow : 0);
                 else v = i == curBank % 4 ? (curBank < 4 ? kBankLedLow : kBankLedHigh) : 0;
                 setLed(bankBtn[i], v);
             }
@@ -5780,12 +6005,18 @@ struct Groovebox::Impl {
             m.sgLines = ps.sm.sgLines;
             m.sgSel = ps.sm.sgSel;
             m.sgPlay = ps.sm.sgPlay;
+            m.sgUsed = ps.sm.sgUsed;
+            m.sgCurSeq = ps.sm.sgCurSeq;
+            m.sgPlaySeq = ps.sm.sgPlaySeq;
         } else if (m.mode == Mode::BeatFx) {
             m.titleLeft = "BEAT FX";
             m.titleRight = ps.bfActive >= 0 ? std::string(beatFxName(static_cast<BeatFxId>(ps.bfActive))) : std::string("-");
             m.bfPage = ps.bfPage;
             m.bfActive = ps.bfActive;
             m.bfPending = ps.bfPending;
+            m.bfActMask = ps.bfActMask;
+            m.bfPendMask = ps.bfPendMask;
+            m.bfChain = ps.bfChain;
             m.bfBlink = ps.blink;
         } else if (m.mode == Mode::Mixer || m.mode == Mode::Fx) {
             m.titleLeft = ps.sm.titleLeft;
@@ -5964,10 +6195,16 @@ struct Groovebox::Impl {
             s.throwAux = ctl.throwAux;
             {
                 BeatFxStatus& b = s.beatFx;
-                const BeatFxId a = engine.beatFxActive();
+                const BeatFxId a = engine.beatFxLast();
                 b.active = a == BeatFxId::Off ? -1 : static_cast<int>(a);
-                b.pending = engine.beatFxPending() && ctl.bfReq >= 0 ? static_cast<int>(bfIdOf(ctl.bfReq)) : -1;
-                b.page = shift.load() ? 2 : 1;
+                const std::uint32_t pm = engine.beatFxPendingMask();
+                b.pending = bfPendingIdLocked(pm);
+                b.activeList = beatFxChainIds(engine.beatFxActiveMask());
+                b.pendingList = beatFxChainIds(pm);
+                b.multi = ctl.bfMulti;
+                b.ctl = ctl.bfCtlX;
+                b.ctlTouching = ctl.bfCtlTouch;
+                b.page = bfShownPageLocked();
                 b.len = ctl.bfLen;
                 b.held = ctl.bfHeld;
                 b.quant = ctl.bfQuant;
@@ -6793,7 +7030,7 @@ struct Groovebox::Impl {
             }
         for (float v : ctl.mx.auxRet) f.d(v);
         for (float v : ctl.mx.pgmVol) f.d(v);
-        f.u(static_cast<std::uint64_t>(ctl.bfQuant) + (ctl.bfLatch ? 8 : 0));
+        f.u(static_cast<std::uint64_t>(ctl.bfQuant) + (ctl.bfLatch ? 8 : 0) + (ctl.bfMulti ? 16 : 0) + (ctl.bfPageSel == 2 ? 32 : 0));
         f.d(ctl.bfWet);
         f.u(ctl.stripSpring ? 1 : 0);
         f.u(static_cast<std::uint64_t>(ctl.throwAux));
@@ -6843,6 +7080,8 @@ struct Groovebox::Impl {
         d.beatQuant = ctl.bfQuant;
         d.beatLatch = ctl.bfLatch;
         d.beatWet = ctl.bfWet;
+        d.beatMulti = ctl.bfMulti;
+        d.beatPage = ctl.bfPageSel;
         d.stripSpring = ctl.stripSpring;
         d.throwAux = ctl.throwAux;
         d.stripTarget = {ctl.stripTarget.kind, ctl.stripTarget.a, ctl.stripTarget.b, ctl.stripTarget.c};
@@ -6960,6 +7199,8 @@ struct Groovebox::Impl {
         ctl.songMode = d.songMode;
         ctl.songLoop = d.songLoop;
         ctl.songCur = 0;
+        ctl.songUndoV.clear();
+        ctl.songRedoV.clear();
         ctl.seqWant = -1;
         setClickIdx(d.clickMode);
         ctl.scale = d.scale;
@@ -7049,6 +7290,8 @@ struct Groovebox::Impl {
             bfResetLocked();
             ctl.bfQuant = std::min(std::max(d.beatQuant, 0), 4);
             ctl.bfLatch = d.beatLatch;
+            bfSetMultiLocked(d.beatMulti);
+            bfSetPageLocked(d.beatPage);
             bfSetWetLocked(d.beatWet);
             ctl.stripSpring = d.stripSpring;
             ctl.throwAux = std::min(std::max(d.throwAux, 0), kAux - 1);
@@ -7498,6 +7741,14 @@ void Groovebox::beatFxPad2(int pad, bool down) {
     if (down) p_->bfPadDownLocked(pad + 16);
     else p_->bfPadUpLocked(pad + 16);
 }
+void Groovebox::beatFxSetPage(int page) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetPageLocked(page);
+}
+void Groovebox::beatFxSetMulti(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetMultiLocked(on);
+}
 void Groovebox::beatFxSetLen(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->bfSetLenLocked(index);
@@ -7778,6 +8029,22 @@ void Groovebox::songSetLoop(bool on) {
 void Groovebox::songInsert(int pos, int seq, int reps) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->songInsertLocked(pos, seq, reps);
+}
+void Groovebox::songSetCursor(int pos) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songSetCursorLocked(pos);
+}
+void Groovebox::songMove(int from, int to) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songMoveLocked(from, to);
+}
+void Groovebox::songUndo() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songUndoLocked();
+}
+void Groovebox::songRedo() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->songRedoLocked();
 }
 void Groovebox::songRemove(int pos) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

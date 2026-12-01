@@ -32,6 +32,9 @@ public:
     virtual std::string deviceName() const = 0;
     virtual std::string lastError() const = 0;
     virtual std::uint64_t underruns() const = 0;  // si se puede detectar
+    // Xruns reales del backend (M8): AAudio = AAudioStream_getXRunCount acumulado (sobrevive a las reaperturas); WASAPI y
+    // el resto, 0 (no tienen equivalente). Seguro de leer desde cualquier hilo.
+    virtual std::uint64_t xruns() const { return 0; }
 };
 
 }  // namespace mk2::audio

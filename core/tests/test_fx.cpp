@@ -239,18 +239,18 @@ double eqGainDb(float lowDb, float midDb, float midHz, float highDb, double f) {
 // Textos y tipos
 // ---------------------------------------------------------------------------
 TEST(fx_types_ids_names_and_text) {
-    const FxType all[] = {FxType::Off,  FxType::Delay, FxType::Reverb, FxType::Filter, FxType::Vinyl,
-                          FxType::Comp, FxType::Eq,    FxType::Chorus, FxType::Drive};
+    const FxType all[] = {FxType::Off,  FxType::Delay, FxType::Reverb, FxType::Filter, FxType::Vinyl, FxType::Comp,
+                          FxType::Eq,   FxType::Chorus, FxType::Drive,  FxType::Geq10,  FxType::Geq31, FxType::Limit};
     for (FxType t : all) {
         FxType back = FxType::Comp;
         CHECK(fxTypeFromId(fxTypeId(t), back));
         CHECK(back == t);
-        for (int i = 0; i < kFxParams; ++i) {
+        for (int i = 0; i < fxParamCount(t); ++i) {
             const std::string n = fxParamName(t, i);
-            if (t == FxType::Off) CHECK(n.empty());
-            else CHECK(!n.empty() && n.size() <= 5);
-            if (t != FxType::Off) CHECK(!fxParamText(t, i, 0.5f, 120).empty());
+            CHECK(!n.empty() && n.size() <= 5);
+            CHECK(!fxParamText(t, i, 0.5f, 120).empty());
         }
+        for (int i = fxParamCount(t); i < kFxParams; ++i) CHECK(std::string(fxParamName(t, i)).empty());
     }
     FxType dummy;
     CHECK(!fxTypeFromId("nada", dummy));
@@ -1456,6 +1456,698 @@ TEST(cpu_load_is_reported_and_smoothed) {
 }
 
 // ---------------------------------------------------------------------------
+// M8 parte A: parametros ampliados (32), COMP ATTACK/KNEE, GEQ10/GEQ31, LIMIT, CPU y proteccion de voces
+// ---------------------------------------------------------------------------
+namespace {
+
+// Entrada determinista de la regresion: la misma con la que se capturo la salida de M6.1 (antes de M8) de cada tipo.
+std::vector<float> goldenInput(int frames) {
+    uint32_t s = 0x1234567u;
+    auto rnd = [&s]() {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return static_cast<float>(s >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f;
+    };
+    std::vector<float> in(static_cast<size_t>(frames) * 2);
+    for (int i = 0; i < frames; ++i) {
+        const float e = (i % 6000 < 1500) ? 1.0f : 0.25f;
+        const float v = e * (0.5f * static_cast<float>(std::sin(2 * 3.14159265358979 * 220.0 * i / kSr)) + 0.2f * rnd());
+        in[static_cast<size_t>(i) * 2] = v;
+        in[static_cast<size_t>(i) * 2 + 1] = 0.8f * v + 0.05f * rnd();
+    }
+    return in;
+}
+
+double rmsLeft(const std::vector<float>& v, int from, int to) {
+    double acc = 0.0;
+    int n = 0;
+    for (int i = from; i < to; ++i, ++n) acc += static_cast<double>(v[static_cast<size_t>(i) * 2]) * v[static_cast<size_t>(i) * 2];
+    return std::sqrt(acc / std::max(1, n));
+}
+
+// Ganancia (dB) de un efecto a una frecuencia: seno de 0,1 asentado, medido en el ultimo medio segundo.
+double fxGainDb(const FxParams& p, double hz, int frames = 2 * kSr) {
+    FxUnit u = makeUnit(p);
+    const std::vector<float> in = sine(frames, hz, 0.1f);
+    const std::vector<float> out = runUnit(u, in, 480);
+    return 20.0 * std::log10(rmsLeft(out, frames - kSr / 2, frames) / rmsLeft(in, frames - kSr / 2, frames));
+}
+
+// Renderiza `in` por un efecto suelto en bloques de `block` frames; si `gr` no es nulo, apunta grDb() tras cada bloque.
+std::vector<float> renderFx(FxEffect& e, const std::vector<float>& in, int block, std::vector<float>* gr = nullptr) {
+    std::vector<float> out(in.size());
+    const int frames = static_cast<int>(in.size() / 2);
+    FxContext ctx;
+    for (int pos = 0; pos < frames; pos += block) {
+        const int n = std::min(block, frames - pos);
+        const float* w = e.render(in.data() + 2 * pos, n, ctx);
+        std::copy(w, w + 2 * n, out.data() + 2 * pos);
+        if (gr) gr->push_back(e.grDb());
+    }
+    return out;
+}
+
+// Como runUnit pero cambia los parametros (mismo tipo) al llegar a `changeAt` (multiplo del bloque).
+std::vector<float> runUnitChange(const FxParams& a, const FxParams& b, int changeAt, const std::vector<float>& in, int block) {
+    FxUnit u = makeUnit(a);
+    std::vector<float> out(in.size());
+    const int frames = static_cast<int>(in.size() / 2);
+    FxContext ctx;
+    for (int pos = 0; pos < frames; pos += block) {
+        const int n = std::min(block, frames - pos);
+        if (pos == changeAt) u.setParams(b);
+        u.process(in.data() + 2 * pos, out.data() + 2 * pos, n, ctx);
+    }
+    return out;
+}
+
+std::vector<float> noiseStereo(int frames, float amp, uint32_t seed = 0x777u) {
+    Rng rng;
+    rng.s = seed;
+    std::vector<float> v(static_cast<size_t>(frames) * 2);
+    for (float& x : v) x = amp * rng.bi();
+    return v;
+}
+
+// Estatico: GR (dB) de un COMP con una entrada constante de `levelDb` dBFS.
+float compGrAt(float knee, double levelDb) {
+    FxParams p = fxDefaults(FxType::Comp);
+    p.p[0] = 0.5f;  // THR -20 dB
+    p.p[1] = 1.0f;  // 20:1
+    p.p[4] = 0.0f;  // ATTACK 0,1 ms
+    p.p[5] = knee;
+    auto e = fxCreate(p, kSr);
+    const float a = static_cast<float>(std::pow(10.0, levelDb / 20.0));
+    std::vector<float> in(static_cast<size_t>(kSr / 2) * 2, a);
+    renderFx(*e, in, 480);
+    return e->grDb();
+}
+
+}  // namespace
+
+TEST(m8_param_counts_pages_names_and_texts) {
+    CHECK(kFxParams == 32);
+    CHECK(fxParamCount(FxType::Off) == 0 && fxParamCount(FxType::Delay) == 4 && fxParamCount(FxType::Reverb) == 4);
+    CHECK(fxParamCount(FxType::Filter) == 4 && fxParamCount(FxType::Vinyl) == 4 && fxParamCount(FxType::Eq) == 4);
+    CHECK(fxParamCount(FxType::Chorus) == 4 && fxParamCount(FxType::Drive) == 4);
+    CHECK(fxParamCount(FxType::Comp) == 6 && fxParamCount(FxType::Geq10) == 11 && fxParamCount(FxType::Geq31) == 32);
+    CHECK(fxParamCount(FxType::Limit) == 3);
+    CHECK(fxPageCount(FxType::Off) == 0 && fxPageCount(FxType::Delay) == 1 && fxPageCount(FxType::Comp) == 2);
+    CHECK(fxPageCount(FxType::Geq10) == 3 && fxPageCount(FxType::Geq31) == 8 && fxPageCount(FxType::Limit) == 1);
+    // Nombres (maximo 5 caracteres) y textos para todo el rango declarado; vacio fuera de el.
+    for (int t = 1; t < kFxTypeCount; ++t) {
+        const FxType ty = static_cast<FxType>(t);
+        for (int i = -1; i <= kFxParams; ++i) {
+            const std::string n = fxParamName(ty, i);
+            if (i >= 0 && i < fxParamCount(ty)) {
+                CHECK(!n.empty() && n.size() <= 5);
+                CHECK(!fxParamText(ty, i, 0.5f, 120).empty());
+                CHECK(fxParamSteps(ty, i) == 0 || t <= 8);
+            } else {
+                CHECK(n.empty());
+                CHECK(fxParamText(ty, i, 0.5f, 120).empty());
+                CHECK(fxParamSteps(ty, i) == 0);
+            }
+        }
+    }
+    // Ids y nombres
+    FxType back = FxType::Off;
+    CHECK(fxTypeFromId("geq10", back) && back == FxType::Geq10);
+    CHECK(fxTypeFromId("geq31", back) && back == FxType::Geq31);
+    CHECK(fxTypeFromId("limit", back) && back == FxType::Limit);
+    CHECK(std::string(fxTypeId(FxType::Geq31)) == "geq31" && std::string(fxTypeName(FxType::Limit)) == "LIMIT");
+    CHECK(std::string(fxTypeName(FxType::Geq10)) == "GEQ10" && std::string(fxTypeName(FxType::Geq31)) == "GEQ31");
+    // COMP pagina 2
+    CHECK(std::string(fxParamName(FxType::Comp, 4)) == "ATK" && std::string(fxParamName(FxType::Comp, 5)) == "KNEE");
+    const FxParams cd = fxDefaults(FxType::Comp);
+    CHECK(fxParamText(FxType::Comp, 4, cd.p[4], 120) == "5.0ms");
+    CHECK(fxParamText(FxType::Comp, 4, 0.0f, 120) == "0.1ms");
+    CHECK(fxParamText(FxType::Comp, 4, 1.0f, 120) == "100ms");
+    CHECK(fxParamText(FxType::Comp, 5, cd.p[5], 120) == "0dB");
+    CHECK(fxParamText(FxType::Comp, 5, 1.0f, 120) == "12dB");
+    // GEQ
+    CHECK(std::string(fxParamName(FxType::Geq10, 0)) == "31" && std::string(fxParamName(FxType::Geq10, 9)) == "16K");
+    CHECK(std::string(fxParamName(FxType::Geq10, 10)) == "OUT" && std::string(fxParamName(FxType::Geq31, 31)) == "OUT");
+    CHECK(std::string(fxParamName(FxType::Geq31, 0)) == "20" && std::string(fxParamName(FxType::Geq31, 30)) == "20K");
+    CHECK(fxParamText(FxType::Geq10, 3, 0.5f, 120) == "0.0dB");
+    CHECK(fxParamText(FxType::Geq10, 3, 1.0f, 120) == "+12.0dB");
+    CHECK(fxParamText(FxType::Geq31, 31, 0.0f, 120) == "-12.0dB");
+    CHECK(fxGeqBands(FxType::Geq10) == 10 && fxGeqBands(FxType::Geq31) == 31 && fxGeqBands(FxType::Comp) == 0);
+    CHECK(fxGeqBandHz(FxType::Geq10, 5) == 1000.0f && fxGeqBandHz(FxType::Geq10, 9) == 16000.0f);
+    CHECK(fxGeqBandHz(FxType::Geq31, 0) == 20.0f && fxGeqBandHz(FxType::Geq31, 17) == 1000.0f && fxGeqBandHz(FxType::Geq31, 30) == 20000.0f);
+    CHECK(fxGeqBandHz(FxType::Geq31, 31) == 0.0f && fxGeqBandHz(FxType::Geq10, -1) == 0.0f);
+    for (int b = 1; b < 31; ++b) CHECK(fxGeqBandHz(FxType::Geq31, b) > fxGeqBandHz(FxType::Geq31, b - 1));
+    // LIMIT
+    CHECK(std::string(fxParamName(FxType::Limit, 0)) == "GAIN" && std::string(fxParamName(FxType::Limit, 1)) == "CEIL");
+    CHECK(std::string(fxParamName(FxType::Limit, 2)) == "REL");
+    CHECK(fxParamText(FxType::Limit, 0, 1.0f, 120) == "+18.0dB" && fxParamText(FxType::Limit, 0, 0.0f, 120) == "0.0dB");
+    CHECK(fxParamText(FxType::Limit, 1, 0.0f, 120) == "-12.0dB" && fxParamText(FxType::Limit, 1, 1.0f, 120) == "0.0dB");
+    CHECK(fxParamText(FxType::Limit, 2, 0.0f, 120) == "10ms" && fxParamText(FxType::Limit, 2, 1.0f, 120) == "1.0s");
+    // Todos los parametros normalizados de FxParams arrancan a 0,5; los GEQ son planos por defecto.
+    const FxParams g = fxDefaults(FxType::Geq31);
+    CHECK(g.type == FxType::Geq31 && g.mix == 1.0f);
+    for (int i = 0; i < kFxParams; ++i) CHECK(g.p[i] == 0.5f);
+}
+
+TEST(m8_types_of_m61_sound_identical_with_default_params) {
+    // Salida de cada tipo con sus parametros por defecto capturada ANTES de M8 (10 muestras L/R en 2000 + 2200 k).
+    struct Gold {
+        int type;
+        float v[20];
+    };
+    static const Gold gold[] = {
+        {1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.388125002f, -0.150691733f, -0.0790975168f, -0.0147071071f, -0.141419649f, -0.0587403849f, -0.0862812847f, -0.0476037636f, -0.107534766f, -0.0649601817f}},
+        {2, {0.0311244559f, 0.00722047128f, -0.00278675184f, -0.0373965241f, -0.0720228404f, -0.0157402474f, 0.0517547168f, -0.0331170298f, -0.00522824377f, 0.124163948f, -0.0525961891f, 0.11446438f, -0.0439365879f, 0.0238387138f, 0.0525604859f, 0.0506578013f, -0.132532895f, 0.143500954f, 0.0783605203f, 0.0595298298f}},
+        {3, {0.0940573961f, 0.0689739883f, 0.122293331f, 0.100826211f, 0.49518016f, 0.405885905f, 0.0850952417f, 0.0672254339f, 0.0259113684f, 0.0241640899f, -0.150667578f, -0.123610511f, -0.0862996653f, -0.057400737f, -0.125540048f, -0.113839164f, -0.120739125f, -0.101035014f, -0.0875622705f, -0.067170918f}},
+        {4, {0.120981038f, 0.10423103f, 0.125184149f, 0.141981483f, 0.309561998f, 0.252375782f, 0.0238089319f, 0.0287941061f, 0.0103720771f, 0.0101150814f, -0.308567613f, -0.271338016f, -0.0800802931f, -0.0355722718f, -0.12864098f, -0.112928413f, -0.134355903f, -0.0751008838f, -0.0838442519f, -0.0693811923f}},
+        {5, {0.0575159006f, 0.0396657959f, 0.118535116f, 0.0929974318f, 0.364313841f, 0.308055997f, 0.0707119182f, 0.071774438f, -0.00319174747f, -0.0255455002f, -0.247578949f, -0.194366544f, -0.0394450352f, -0.0168133099f, -0.119037837f, -0.112867855f, -0.0532194935f, -0.0413594507f, -0.0397803448f, -0.0124151539f}},
+        {6, {0.0935238972f, 0.0644986853f, 0.157684177f, 0.123712063f, 0.539984822f, 0.456599623f, 0.111454979f, 0.113129705f, -0.00412119646f, -0.0329844467f, -0.415977657f, -0.326571137f, -0.0590610653f, -0.0251745749f, -0.146789551f, -0.139181137f, -0.0919760764f, -0.0714790672f, -0.0559465177f, -0.0174604971f}},
+        {7, {-0.00284328684f, 0.0675198734f, 0.022229638f, 0.0440824665f, 0.0452154428f, 0.173788652f, 0.0145337731f, 0.0151752084f, -0.041927781f, -0.052626349f, -0.323386043f, -0.305150777f, -0.0577994399f, -0.0430422984f, -0.102058157f, -0.0692435652f, -0.226884022f, 0.111572437f, -0.0940496549f, 0.0338015631f}},
+        {8, {0.0935238972f, 0.0644986853f, 0.157684177f, 0.123712063f, 0.539984822f, 0.456599623f, 0.111454979f, 0.113129705f, -0.00412119646f, -0.0329844467f, -0.415977657f, -0.326571137f, -0.0590610653f, -0.0251745749f, -0.146789551f, -0.139181137f, -0.0919760764f, -0.0714790672f, -0.0559465177f, -0.0174604971f}},
+    };
+    const std::vector<float> in = goldenInput(24000);
+    for (const Gold& g : gold) {
+        FxUnit u = makeUnit(fxDefaults(static_cast<FxType>(g.type)));
+        const std::vector<float> out = runUnit(u, in, 256);
+        float worst = 0.0f;
+        for (int k = 0; k < 10; ++k) {
+            const size_t i = static_cast<size_t>(2000 + k * 2200);
+            worst = std::max(worst, std::fabs(out[2 * i] - g.v[2 * k]));
+            worst = std::max(worst, std::fabs(out[2 * i + 1] - g.v[2 * k + 1]));
+        }
+        if (worst > 1e-6f) std::fprintf(stderr, "  tipo %d: diferencia %g\n", g.type, static_cast<double>(worst));
+        CHECK(worst <= 1e-6f);
+    }
+}
+
+TEST(m8_comp_attack_slow_lets_the_transient_through_and_fast_catches_it) {
+    const int frames = kSr, t0 = 4800;
+    std::vector<float> in(static_cast<size_t>(frames) * 2, 0.0f);
+    for (int i = t0; i < frames; ++i)
+        in[static_cast<size_t>(i) * 2] = in[static_cast<size_t>(i) * 2 + 1] =
+            0.9f * static_cast<float>(std::sin(2.0 * kPi * 440.0 * (i - t0) / kSr));
+    auto peaks = [&](float atk, float& early, float& late) {
+        FxParams p = fxDefaults(FxType::Comp);
+        p.p[0] = 0.5f;  // -20 dB
+        p.p[1] = 1.0f;  // 20:1
+        p.p[2] = 0.3f;
+        p.p[3] = 0.0f;
+        p.p[4] = atk;
+        FxUnit u = makeUnit(p);
+        const std::vector<float> o = runUnit(u, in, 256);
+        early = peakRange(o, t0, t0 + 240);          // primeros 5 ms
+        late = peakRange(o, frames - 4800, frames);  // ultimos 100 ms
+    };
+    float fastE, fastL, midE, midL, slowE, slowL;
+    peaks(0.0f, fastE, fastL);                        // 0,1 ms
+    peaks(fxDefaults(FxType::Comp).p[4], midE, midL);  // 5 ms
+    peaks(1.0f, slowE, slowL);                        // 100 ms
+    CHECK(slowE > 0.8f * 0.9f);        // el transitorio pasa casi entero
+    CHECK(fastE < 0.5f * slowE);       // con ataque rapido lo atrapa
+    CHECK(fastE <= midE && midE <= slowE);
+    CHECK(fastL < 0.5f && slowL < 0.5f);  // en regimen todos comprimen
+    CHECK(slowL >= fastL - 1e-3f && slowL < 2.5f * fastL);  // el ataque lento sigue la media, no el pico: comprime algo menos
+}
+
+TEST(m8_comp_knee_smooths_the_transition_and_zero_is_the_classic_knee) {
+    const float slope = 0.95f;  // 20:1
+    // Rodilla de siempre (6 dB): 2 dB bajo el umbral, GR = slope * (1)^2 / 12.
+    CHECK_NEAR(compGrAt(0.0f, -22.0), slope * 1.0f / 12.0f, 0.01);
+    // Rodilla de 18 dB (KNEE 12 sumados a 6): ya hay compresion apreciable bajo el umbral, GR = slope * 7^2 / 36.
+    CHECK_NEAR(compGrAt(1.0f, -22.0), slope * 49.0f / 36.0f, 0.03);
+    CHECK(compGrAt(1.0f, -22.0) > 10.0f * compGrAt(0.0f, -22.0));
+    // Por encima de la rodilla (10 dB sobre el umbral) la curva es la misma: GR = slope * 10.
+    CHECK_NEAR(compGrAt(0.0f, -10.0), slope * 10.0f, 0.05);
+    CHECK_NEAR(compGrAt(1.0f, -10.0), slope * 10.0f, 0.05);
+    // La GR crece de forma monotona y continua con el nivel para cualquier rodilla.
+    for (float k : {0.0f, 0.5f, 1.0f}) {
+        float prev = -1.0f;
+        for (int l = -40; l <= 0; l += 2) {
+            const float g = compGrAt(k, static_cast<double>(l));
+            CHECK(g >= prev - 1e-4f);
+            prev = g;
+        }
+    }
+}
+
+TEST(m8_geq_each_band_reaches_plus_minus_12_db_at_its_frequency) {
+    for (FxType t : {FxType::Geq10, FxType::Geq31}) {
+        const int n = fxGeqBands(t);
+        for (int b = 0; b < n; ++b) {
+            const double hz = static_cast<double>(fxGeqBandHz(t, b));
+            if (hz > 0.45 * kSr) continue;  // por encima de 0,45 fs no se procesa
+            FxParams p = fxDefaults(t);
+            p.p[b] = 1.0f;
+            const double up = fxGainDb(p, hz);
+            p.p[b] = 0.0f;
+            const double dn = fxGainDb(p, hz);
+            if (std::fabs(up - 12.0) > 1.0 || std::fabs(dn + 12.0) > 1.0)
+                std::fprintf(stderr, "  %s banda %d (%g Hz): +12 -> %.2f dB, -12 -> %.2f dB\n", fxTypeName(t), b, hz, up, dn);
+            CHECK_NEAR(up, 12.0, 1.0);
+            CHECK_NEAR(dn, -12.0, 1.0);
+        }
+    }
+    // OUT: +-12 dB en todo el espectro.
+    for (FxType t : {FxType::Geq10, FxType::Geq31}) {
+        FxParams p = fxDefaults(t);
+        p.p[fxParamCount(t) - 1] = 1.0f;
+        CHECK_NEAR(fxGainDb(p, 1000.0), 12.0, 0.1);
+        p.p[fxParamCount(t) - 1] = 0.25f;
+        CHECK_NEAR(fxGainDb(p, 300.0), -6.0, 0.1);
+    }
+    // Una banda no afecta de forma apreciable a las lejanas (GEQ31: 4 bandas = mas de 1 octava de separacion).
+    FxParams p = fxDefaults(FxType::Geq31);
+    p.p[17] = 1.0f;  // 1 kHz
+    CHECK(std::fabs(fxGainDb(p, 250.0)) < 0.6);
+    CHECK(std::fabs(fxGainDb(p, 4000.0)) < 0.6);
+}
+
+TEST(m8_geq_flat_is_bit_exact_transparent_and_returns_to_it) {
+    const std::vector<float> in = noiseStereo(kSr, 0.5f);
+    for (FxType t : {FxType::Geq10, FxType::Geq31}) {
+        FxUnit u = makeUnit(fxDefaults(t));
+        CHECK(maxDiff(runUnit(u, in, 333), in) == 0.0f);
+        // Una banda y OUT suben y vuelven a 0 dB: pasado el suavizado la salida es la entrada bit a bit.
+        FxParams p = fxDefaults(t);
+        p.p[3] = 1.0f;
+        p.p[fxParamCount(t) - 1] = 0.9f;
+        u.setParams(p);
+        runUnit(u, noiseStereo(kSr / 2, 0.3f), 480);
+        u.setParams(fxDefaults(t));
+        runUnit(u, noiseStereo(kSr / 2, 0.3f), 480);
+        const std::vector<float> o = runUnit(u, in, 480);
+        CHECK(maxDiff(o, in) == 0.0f);
+    }
+}
+
+TEST(m8_geq_response_function_matches_the_measured_curve) {
+    for (FxType t : {FxType::Geq10, FxType::Geq31}) {
+        FxParams p = fxDefaults(t);
+        const int n = fxParamCount(t);
+        for (int b = 0; b < n - 1; ++b) p.p[b] = 0.5f + 0.4f * static_cast<float>(std::sin(0.9 * b + 0.3));
+        p.p[n - 1] = 0.6f;  // OUT +2,4 dB
+        const int kPts = 20;
+        float freqs[kPts], resp[kPts];
+        for (int i = 0; i < kPts; ++i) freqs[i] = static_cast<float>(30.0 * std::pow(15000.0 / 30.0, i / double(kPts - 1)));
+        fxGeqResponse(t, p.p, freqs, resp, kPts);
+        double worst = 0.0;
+        for (int i = 0; i < kPts; ++i) {
+            const double m = fxGainDb(p, static_cast<double>(freqs[i]), 3 * kSr / 2);
+            worst = std::max(worst, std::fabs(m - static_cast<double>(resp[i])));
+        }
+        if (worst > 0.5) std::fprintf(stderr, "  %s: diferencia maxima %.3f dB\n", fxTypeName(t), worst);
+        CHECK(worst <= 0.5);
+    }
+    // Plano = 0 dB; un tipo que no es GEQ deja 0.
+    FxParams f = fxDefaults(FxType::Geq31);
+    float fr[3] = {100.0f, 1000.0f, 10000.0f}, rs[3] = {9, 9, 9};
+    fxGeqResponse(FxType::Geq31, f.p, fr, rs, 3);
+    CHECK(rs[0] == 0.0f && rs[1] == 0.0f && rs[2] == 0.0f);
+    fxGeqResponse(FxType::Comp, f.p, fr, rs, 3);
+    CHECK(rs[0] == 0.0f && rs[1] == 0.0f && rs[2] == 0.0f);
+    f.p[17] = 1.0f;
+    fxGeqResponse(FxType::Geq31, f.p, fr, rs, 3);
+    CHECK_NEAR(rs[1], 12.0, 0.01);
+}
+
+TEST(m8_geq_moves_without_clicks) {
+    const double w = 2.0 * kPi * 1000.0 / kSr;
+    for (FxType t : {FxType::Geq10, FxType::Geq31}) {
+        const int band = t == FxType::Geq10 ? 5 : 17;  // 1 kHz
+        FxParams p = fxDefaults(t);
+        FxUnit u = makeUnit(p);
+        const std::vector<float> in = sine(2 * kSr, 1000.0, 0.3f);
+        std::vector<float> out;
+        auto seg = [&](int from, int to) {
+            FxContext ctx;
+            std::vector<float> o(static_cast<size_t>(to - from) * 2);
+            for (int pos = from; pos < to; pos += 480) {
+                const int n = std::min(480, to - pos);
+                u.process(in.data() + 2 * pos, o.data() + 2 * (pos - from), n, ctx);
+            }
+            out.insert(out.end(), o.begin(), o.end());
+        };
+        seg(0, kSr / 2);
+        p.p[band] = 1.0f;  // 0 -> +12 dB de golpe
+        u.setParams(p);
+        seg(kSr / 2, kSr);
+        p.p[band] = 0.0f;  // +12 -> -12 dB
+        u.setParams(p);
+        seg(kSr, 3 * kSr / 2);
+        p.p[band] = 0.5f;  // -12 -> 0 dB: la banda sale de 0 dB y vuelve
+        p.p[fxParamCount(t) - 1] = 1.0f;  // OUT +12 dB de golpe
+        u.setParams(p);
+        seg(3 * kSr / 2, 2 * kSr);
+        // Maxima pendiente posible = amplitud maxima (0,3 * 4) por omega; con un margen del 15 %.
+        float worst = 0.0f;
+        for (size_t i = 2; i < out.size() / 2; ++i) worst = std::max(worst, std::fabs(out[2 * i] - out[2 * (i - 1)]));
+        const float limit = 1.15f * 0.3f * 3.9811f * static_cast<float>(w);
+        if (worst > limit) std::fprintf(stderr, "  %s: salto maximo %g (limite %g)\n", fxTypeName(t), static_cast<double>(worst), static_cast<double>(limit));
+        CHECK(worst <= limit);
+    }
+}
+
+TEST(m8_geq_and_limit_output_is_identical_for_any_block_split) {
+    const int frames = 24000;
+    std::vector<float> in = noiseStereo(frames, 0.4f, 0xABCDu);
+    const std::vector<float> sn = sine(frames, 700.0, 0.3f);
+    for (size_t i = 0; i < in.size(); ++i) in[i] += sn[i];
+    struct Case {
+        FxType type;
+        FxParams a, b;
+    };
+    std::vector<Case> cases;
+    {
+        Case c{FxType::Geq31, fxDefaults(FxType::Geq31), fxDefaults(FxType::Geq31)};
+        for (int k = 0; k < 31; k += 3) c.a.p[k] = 0.8f;
+        c.b = c.a;
+        for (int k = 0; k < 31; k += 2) c.b.p[k] = 0.15f;
+        c.b.p[31] = 0.7f;
+        cases.push_back(c);
+    }
+    {
+        Case c{FxType::Geq10, fxDefaults(FxType::Geq10), fxDefaults(FxType::Geq10)};
+        c.b.p[2] = 0.9f;
+        c.b.p[7] = 0.1f;
+        cases.push_back(c);
+    }
+    {
+        Case c{FxType::Limit, fxDefaults(FxType::Limit), fxDefaults(FxType::Limit)};
+        c.a.p[0] = 0.8f;
+        c.a.p[1] = 0.6f;
+        c.b = c.a;
+        c.b.p[0] = 1.0f;
+        c.b.p[1] = 0.3f;
+        c.b.p[2] = 0.2f;
+        cases.push_back(c);
+    }
+    {
+        Case c{FxType::Comp, fxDefaults(FxType::Comp), fxDefaults(FxType::Comp)};
+        c.a.p[0] = 0.5f;
+        c.b = c.a;
+        c.b.p[4] = 0.9f;
+        c.b.p[5] = 0.8f;
+        c.b.p[1] = 0.9f;
+        cases.push_back(c);
+    }
+    for (const Case& c : cases) {
+        const std::vector<float> ref = runUnitChange(c.a, c.b, 12000, in, 480);
+        CHECK(allFiniteBelow(ref, 100.0f));
+        for (int block : {1, 96, 100, 2400, 12000}) {
+            const std::vector<float> o = runUnitChange(c.a, c.b, 12000, in, block);
+            if (maxDiff(o, ref) != 0.0f) std::fprintf(stderr, "  %s: bloque %d difiere (%g)\n", fxTypeName(c.type), block, static_cast<double>(maxDiff(o, ref)));
+            CHECK(maxDiff(o, ref) == 0.0f);
+        }
+    }
+}
+
+TEST(m8_limit_never_exceeds_the_ceiling_even_with_plus_18_db_of_gain) {
+    const float ceils[] = {0.0f, 0.5f, 0.975f, 1.0f};  // -12, -6, -0,3 y 0 dBFS
+    for (float cp : ceils) {
+        FxParams p = fxDefaults(FxType::Limit);
+        p.p[0] = 1.0f;  // +18 dB
+        p.p[1] = cp;
+        auto e = fxCreate(p, kSr);
+        Rng rng;
+        std::vector<float> in(static_cast<size_t>(2 * kSr) * 2);
+        for (size_t i = 0; i < in.size(); ++i) in[i] = 0.4f * rng.bi();
+        for (int i = 0; i < 2 * kSr; ++i) {  // seno fuerte, clics de fondo de escala y un tramo de silencio
+            const float s = 0.8f * static_cast<float>(std::sin(2.0 * kPi * 110.0 * i / kSr));
+            in[static_cast<size_t>(i) * 2] += s;
+            in[static_cast<size_t>(i) * 2 + 1] -= s;
+            if (i % 5000 == 77) in[static_cast<size_t>(i) * 2] = in[static_cast<size_t>(i) * 2 + 1] = (i % 10000 == 77) ? 1.0f : -1.0f;
+            if (i > kSr + 20000 && i < kSr + 30000) in[static_cast<size_t>(i) * 2] = in[static_cast<size_t>(i) * 2 + 1] = 0.0f;
+        }
+        std::vector<float> gr;
+        const std::vector<float> o = renderFx(*e, in, 480, &gr);
+        const double ceil = std::pow(10.0, -12.0 * (1.0 - static_cast<double>(cp)) / 20.0);
+        const float pk = peakRange(o, 0, 2 * kSr);
+        const double over = 20.0 * std::log10(static_cast<double>(pk) / ceil);
+        if (over > 0.01) std::fprintf(stderr, "  CEIL %g: pico %g sobre el techo %g (%.4f dB)\n", static_cast<double>(cp), static_cast<double>(pk), ceil, over);
+        CHECK(over <= 0.01);
+        CHECK(pk > 0.85 * ceil);  // y el limitador no se pasa de frenada
+        CHECK(*std::max_element(gr.begin(), gr.end()) > 3.0f);
+        CHECK(allFiniteBelow(o, 1.01f));
+    }
+    // Con el techo por encima de la senal (GAIN 0, CEIL 0 dB) pasa limpia, solo retardada 1,5 ms.
+    FxParams p = fxDefaults(FxType::Limit);
+    p.p[1] = 1.0f;
+    auto e = fxCreate(p, kSr);
+    CHECK(e->latencySamples() == 72);  // 1,5 ms a 48 kHz
+    const std::vector<float> in = noiseStereo(kSr, 0.3f);
+    std::vector<float> gr;
+    const std::vector<float> o = renderFx(*e, in, 480, &gr);
+    const int N = e->latencySamples();
+    float worst = 0.0f;
+    for (int i = N; i < kSr; ++i) {
+        worst = std::max(worst, std::fabs(o[static_cast<size_t>(i) * 2] - in[static_cast<size_t>(i - N) * 2]));
+        worst = std::max(worst, std::fabs(o[static_cast<size_t>(i) * 2 + 1] - in[static_cast<size_t>(i - N) * 2 + 1]));
+    }
+    CHECK(worst == 0.0f);
+    CHECK(*std::max_element(gr.begin(), gr.end()) == 0.0f);
+    CHECK(peakRange(o, 0, N) == 0.0f);
+}
+
+TEST(m8_limit_release_follows_the_release_time) {
+    // 0,3 s de senal a fondo de escala con techo -6 dB y despues silencio: la ganancia vuelve a 1 con un polo (RELEASE).
+    auto grCurve = [](float relNorm, std::vector<float>& gr) {
+        FxParams p = fxDefaults(FxType::Limit);
+        p.p[1] = 0.5f;  // -6 dB
+        p.p[2] = relNorm;
+        auto e = fxCreate(p, kSr);
+        std::vector<float> in(static_cast<size_t>(2 * kSr) * 2, 0.0f);
+        const int burst = kSr / 4;
+        for (int i = 0; i < burst; ++i) in[static_cast<size_t>(i) * 2] = in[static_cast<size_t>(i) * 2 + 1] = 1.0f;
+        renderFx(*e, in, 48, &gr);  // grDb tras cada bloque de 1 ms
+        return burst;
+    };
+    std::vector<float> gr;
+    const int burst = grCurve(0.5f, gr);  // 100 ms
+    const int b0 = burst / 48;
+    CHECK_NEAR(gr[static_cast<size_t>(b0 - 5)], 6.02f, 0.2f);  // limitando: 6 dB de GR
+    // tras t ms desde el final de la senal: 1 - env = (1 - 0,5) * exp(-t / 100 ms), con 1,5 ms de retraso de la rampa
+    auto expected = [&](double ms) { return -20.0 * std::log10(1.0 - 0.5012 * std::exp(-(ms - 1.5) / 100.0)); };
+    for (double ms : {50.0, 100.0, 200.0}) {
+        const float g = gr[static_cast<size_t>(b0 + static_cast<int>(ms))];
+        if (std::fabs(g - expected(ms)) > 0.5) std::fprintf(stderr, "  release 100 ms, t = %g ms: GR %g (esperado %g)\n", ms, static_cast<double>(g), expected(ms));
+        CHECK_NEAR(g, expected(ms), 0.5);
+    }
+    // Un RELEASE corto (10 ms) recupera mucho antes que uno largo (1 s).
+    std::vector<float> grFast, grSlow;
+    grCurve(0.0f, grFast);
+    grCurve(1.0f, grSlow);
+    CHECK(grFast[static_cast<size_t>(b0 + 60)] < 0.2f);
+    CHECK(grSlow[static_cast<size_t>(b0 + 60)] > 4.0f);
+    CHECK(grFast[static_cast<size_t>(b0 + 20)] < grSlow[static_cast<size_t>(b0 + 20)]);
+}
+
+TEST(m8_new_types_stay_finite_with_abrupt_parameter_and_type_changes) {
+    const FxType types[] = {FxType::Geq10, FxType::Geq31, FxType::Limit, FxType::Comp, FxType::Eq, FxType::Delay};
+    Rng rng;
+    FxUnit u = makeUnit(fxDefaults(FxType::Geq31));
+    FxContext ctx;
+    bool ok = true;
+    float worst = 0.0f;
+    for (int blockNo = 0; blockNo < 600; ++blockNo) {
+        FxParams p;
+        p.type = u.type();
+        if (blockNo % 40 == 0) p.type = types[rng.u() % 6u];
+        for (float& v : p.p) {
+            const uint32_t k = rng.u() % 4u;
+            v = k == 0 ? 0.0f : (k == 1 ? 1.0f : rng.f());
+        }
+        p.mix = rng.f() < 0.5f ? 1.0f : rng.f();
+        if (p.type == FxType::Off) p.type = FxType::Limit;
+        u.setParams(p);
+        std::vector<float> in(2 * 480), out(2 * 480);
+        for (float& x : in) x = rng.bi();
+        u.process(in.data(), out.data(), 480, ctx);
+        for (float x : out) {
+            worst = std::max(worst, std::fabs(x));
+            if (!(std::fabs(x) < 400.0f)) ok = false;
+        }
+    }
+    if (!ok) std::fprintf(stderr, "  pico %g\n", static_cast<double>(worst));
+    CHECK(ok);
+}
+
+TEST(m8_engine_fx_gr_reports_limit_and_comp_and_zero_for_the_rest) {
+    Rig g;
+    auto smp = makeSample(std::vector<float>(4 * kSr, 0.8f));
+    for (int i = 0; i < 8; ++i) g.eng.sampler().setSample(i, smp);
+    FxParams lim = fxDefaults(FxType::Limit);
+    lim.p[1] = 0.5f;  // -6 dB
+    FxParams cmp = fxDefaults(FxType::Comp);
+    cmp.p[0] = 0.5f;
+    cmp.p[1] = 0.8f;
+    CHECK(g.eng.setFx(kChainMaster, 0, lim));
+    CHECK(g.eng.setFx(kChainMaster, 1, cmp));
+    CHECK(g.eng.setFx(kChainMaster, 2, fxDefaults(FxType::Eq)));
+    CHECK(g.eng.fxGr(kChainMaster, 0) == 0.0f);
+    g.run(480);
+    for (int i = 0; i < 8; ++i) g.eng.sampler().noteOn(i, 127);
+    g.run(kSr / 2);
+    CHECK(g.eng.fxGr(kChainMaster, 0) > 3.0f);   // LIMIT: la suma (8 x 0,8) pasa mucho del techo
+    CHECK(g.eng.fxGr(kChainMaster, 1) > 1.0f);   // COMP (tras el limitador): comprime la senal limitada
+    CHECK(g.eng.fxGr(kChainMaster, 2) == 0.0f);  // EQ: 0
+    CHECK(g.eng.fxGr(kChainMaster, 3) == 0.0f);  // slot vacio
+    CHECK(g.eng.fxGr(kChainAux0, 0) == 0.0f);    // REVERB
+    CHECK(g.eng.fxGr(-1, 0) == 0.0f && g.eng.fxGr(kChains, 0) == 0.0f && g.eng.fxGr(0, 5) == 0.0f && g.eng.fxGr(0, -1) == 0.0f);
+    // Quitar el limitador pone su GR a 0.
+    g.eng.setFx(kChainMaster, 0, FxParams());
+    g.run(kSr / 4);
+    CHECK(g.eng.fxGr(kChainMaster, 0) == 0.0f);
+    // El COMP solo (sin limitador delante) reporta GR.
+    g.eng.setFx(kChainMaster, 1, cmp);
+    g.run(kSr / 4);
+    CHECK(g.eng.fxGr(kChainMaster, 1) > 1.0f);
+    g.eng.collectGarbage();
+}
+
+TEST(m8_cpu_peak_holds_three_seconds_and_overloads_are_counted) {
+    Rig g;
+    CHECK(g.eng.cpuPeak() == 0.0f && g.eng.overloads() == 0u);
+    g.eng.setCpuLoadOverrideForTest(0.9f);
+    g.run(kSr / 2, 480);  // 0,5 s: la media suavizada sube hasta ~0,9
+    const float peak = g.eng.cpuPeak();
+    CHECK(peak > 0.85f && peak <= 0.9001f);
+    CHECK(g.eng.overloads() == 0u);
+    g.eng.setCpuLoadOverrideForTest(0.1f);
+    g.run(kSr, 480);  // 1 s despues: cpuLoad ya bajo, el pico se mantiene
+    CHECK(g.eng.cpuLoad() < 0.2f);
+    CHECK_NEAR(g.eng.cpuPeak(), peak, 1e-6);
+    g.run(kSr, 480);  // 2 s
+    CHECK_NEAR(g.eng.cpuPeak(), peak, 1e-6);
+    g.run(kSr * 3 / 2, 480);  // 3,5 s tras el pico: ya se solto
+    CHECK(g.eng.cpuPeak() < 0.2f);
+    // overloads: un callback por encima de 1,0
+    g.eng.setCpuLoadOverrideForTest(1.5f);
+    g.run(480 * 10, 480);
+    CHECK(g.eng.overloads() == 10u);
+    g.eng.setCpuLoadOverrideForTest(1.0f);  // justo en el limite: no cuenta
+    g.run(480 * 10, 480);
+    CHECK(g.eng.overloads() == 10u);
+    g.eng.setCpuLoadOverrideForTest(-1.0f);  // medida real: el callback es mucho mas corto que su bloque
+    g.run(480 * 10, 480);
+    CHECK(g.eng.overloads() == 10u);
+}
+
+TEST(m8_voice_guard_steps_down_and_recovers_with_hysteresis_and_never_touches_effects) {
+    Rig g;
+    auto smp = makeSample(std::vector<float>(60 * kSr, 0.01f));
+    for (int i = 0; i < 32; ++i) g.eng.sampler().setSample(i, smp);
+    CHECK(g.eng.setFx(kChainMaster, 0, fxDefaults(FxType::Limit)));
+    CHECK(g.eng.setFx(kChainAux0 + 2, 0, fxDefaults(FxType::Geq31)));
+    const int used = g.eng.fxUsed();
+    const int alive = fxEffectsAlive();
+    for (int i = 0; i < 32; ++i) g.eng.sampler().noteOn(i, 100);
+    g.run(480, 480);
+    CHECK(g.eng.voiceCap() == 32 && g.eng.guardEvents() == 0u);
+    CHECK(g.eng.sampler().activeVoices() == 32);
+
+    g.eng.setCpuLoadOverrideForTest(0.95f);
+    g.run(kSr * 15 / 100, 480);  // 0,15 s: la media aun no llega a 0,85
+    CHECK(g.eng.voiceCap() == 32 && g.eng.guardEvents() == 0u);
+    g.run(kSr * 55 / 100, 480);  // 0,70 s: > 0,85 desde ~0,22 s; a los 300 ms baja un escalon
+    CHECK(g.eng.voiceCap() == 24 && g.eng.guardEvents() == 1u);
+    CHECK(g.eng.sampler().activeVoices() <= 24);
+    g.run(kSr / 2, 480);  // 1,20 s: segundo escalon
+    CHECK(g.eng.voiceCap() == 16 && g.eng.guardEvents() == 2u);
+    CHECK(g.eng.sampler().activeVoices() <= 16);
+    g.run(kSr, 480);  // sigue alta: no baja de 16 ni cuenta mas
+    CHECK(g.eng.voiceCap() == 16 && g.eng.guardEvents() == 2u);
+    // Con el limite en 16, nuevas notas no pasan de 16 voces vivas.
+    for (int i = 0; i < 32; ++i) g.eng.sampler().noteOn(i, 100);
+    g.run(480, 480);
+    CHECK(g.eng.sampler().activeVoices() <= 16);
+
+    // Histeresis: entre 0,6 y 0,85 no sube ni baja, por mucho tiempo que pase.
+    g.eng.setCpuLoadOverrideForTest(0.7f);
+    g.run(5 * kSr, 480);
+    CHECK(g.eng.voiceCap() == 16 && g.eng.guardEvents() == 2u);
+    // Por debajo de 0,6 durante 2 s sube un escalon (y otros 2 s, el siguiente).
+    g.eng.setCpuLoadOverrideForTest(0.3f);
+    g.run(kSr * 3 / 2, 480);  // aun no han pasado los 2 s
+    CHECK(g.eng.voiceCap() == 16);
+    g.run(kSr, 480);
+    CHECK(g.eng.voiceCap() == 24);
+    g.run(kSr, 480);
+    CHECK(g.eng.voiceCap() == 24);
+    g.run(kSr * 3 / 2, 480);
+    CHECK(g.eng.voiceCap() == 32);
+    g.run(5 * kSr, 480);
+    CHECK(g.eng.voiceCap() == 32 && g.eng.guardEvents() == 2u);
+    // Los efectos no se tocaron.
+    CHECK(g.eng.fxUsed() == used && fxEffectsAlive() == alive);
+    CHECK(g.eng.fx(kChainMaster, 0).type == FxType::Limit && g.eng.fx(kChainAux0 + 2, 0).type == FxType::Geq31);
+    // Y vuelve a haber hasta 32 voces.
+    for (int i = 0; i < 32; ++i) g.eng.sampler().noteOn(i, 100);
+    g.run(480, 480);
+    CHECK(g.eng.sampler().activeVoices() == 32);
+    // prepare() restablece el limite y las estadisticas.
+    g.eng.setCpuLoadOverrideForTest(0.95f);
+    g.run(kSr * 2, 480);
+    CHECK(g.eng.voiceCap() < 32);
+    g.eng.prepare(kSr, 1024);
+    CHECK(g.eng.voiceCap() == 32 && g.eng.guardEvents() == 0u && g.eng.overloads() == 0u && g.eng.cpuPeak() == 0.0f);
+    g.eng.collectGarbage();
+}
+
+TEST(m8_process_with_geq_limit_and_comp_pages_does_not_allocate) {
+    Rig g;
+    std::vector<float> mono(static_cast<size_t>(kSr));
+    {
+        Rng r;
+        for (float& x : mono) x = 0.3f * r.bi();
+    }
+    auto smp = makeSample(mono);
+    PadParams pp;
+    pp.send[0] = 0.7f;
+    for (int i = 0; i < 4; ++i) {
+        g.eng.sampler().setSample(i, smp);
+        g.eng.sampler().setPadParams(i, pp);
+    }
+    FxParams g31 = fxDefaults(FxType::Geq31), g10 = fxDefaults(FxType::Geq10), lim = fxDefaults(FxType::Limit),
+             cmp = fxDefaults(FxType::Comp);
+    CHECK(g.eng.setFx(0, 0, g31));
+    CHECK(g.eng.setFx(1, 0, g10));
+    CHECK(g.eng.setFx(2, 1, lim));
+    CHECK(g.eng.setFx(kChainAux0, 1, g31));
+    CHECK(g.eng.setFx(kChainMaster, 0, g31));
+    CHECK(g.eng.setFx(kChainMaster, 1, lim));
+    CHECK(g.eng.setFx(kChainMaster, 2, cmp));
+    std::vector<float> buf(2 * 480);
+    g.eng.process(buf.data(), 480, 0);
+    for (int i = 0; i < 4; ++i) g.eng.sampler().noteOn(i, 100);
+    Rng rng;
+    long worst = 0;
+    for (int round = 0; round < 80; ++round) {
+        // Mover bandas, OUT, los parametros de la segunda pagina del COMP y del LIMIT (del hilo de control, sin contar).
+        for (int k = 0; k < 32; ++k) g31.p[k] = rng.f();
+        for (int k = 0; k < 11; ++k) g10.p[k] = rng.f();
+        for (int k = 0; k < 4; ++k) lim.p[k] = rng.f();
+        for (int k = 0; k < 6; ++k) cmp.p[k] = rng.f();
+        g.eng.setFx(0, 0, g31);
+        g.eng.setFx(1, 0, g10);
+        g.eng.setFx(2, 1, lim);
+        g.eng.setFx(kChainAux0, 1, g31);
+        g.eng.setFx(kChainMaster, 0, g31);
+        g.eng.setFx(kChainMaster, 1, lim);
+        g.eng.setFx(kChainMaster, 2, cmp);
+        if (round % 20 == 19) g.eng.swapFx(kChainMaster, 0, 1);
+        g_allocCount = 0;
+        g_countAllocs = true;
+        for (int b = 0; b < 3; ++b) g.eng.process(buf.data(), 480, 0);
+        g_countAllocs = false;
+        worst = std::max(worst, g_allocCount.load());
+        if (round % 10 == 9) g.eng.sampler().noteOn(round % 4, 100);
+    }
+    CHECK(worst == 0L);
+    g.eng.collectGarbage();
+}
+
+// ---------------------------------------------------------------------------
 // Rendimiento (solo imprime; las comprobaciones son de finitud)
 // ---------------------------------------------------------------------------
 namespace {
@@ -1551,6 +2243,89 @@ TEST(perf_worst_case_24_effects_32_voices_32_channels) {
         const double ms = std::chrono::duration<double, std::milli>(b - a).count();
         std::printf("  [perf] %-6s: %.1f ms para 5 s = %.2f %% de tiempo real\n", fxTypeName(t), ms, 100.0 * ms / 5000.0);
     }
+}
+
+TEST(perf_m8_geq_and_limit_cost_per_effect) {
+    Rng rng;
+    std::vector<float> in(static_cast<size_t>(5 * kSr) * 2);
+    for (float& x : in) x = 0.3f * rng.bi();
+    struct Item {
+        const char* label;
+        FxParams p;
+    };
+    std::vector<Item> items;
+    auto geq = [&](FxType t, int active, const char* label) {
+        FxParams p = fxDefaults(t);
+        const int n = fxGeqBands(t);
+        for (int k = 0; k < active && k < n; ++k) {
+            const int b = active >= n ? k : k * n / active;  // repartidas por el espectro
+            p.p[b] = (k % 2) ? 0.2f : 0.85f;
+        }
+        items.push_back({label, p});
+    };
+    geq(FxType::Geq10, 10, "GEQ10, 10 bandas activas");
+    geq(FxType::Geq10, 4, "GEQ10, 4 bandas activas");
+    geq(FxType::Geq31, 31, "GEQ31, 31 bandas activas");
+    geq(FxType::Geq31, 4, "GEQ31, 4 bandas activas");
+    FxParams lim = fxDefaults(FxType::Limit);
+    lim.p[0] = 0.8f;
+    lim.p[1] = 0.5f;
+    items.push_back({"LIMIT limitando (+14 dB, techo -6 dB)", lim});
+    FxParams cmp = fxDefaults(FxType::Comp);
+    items.push_back({"COMP (defecto, para comparar)", cmp});
+    for (const Item& it : items) {
+        FxUnit u = makeUnit(it.p);
+        const auto a = std::chrono::steady_clock::now();
+        const std::vector<float> o = runUnit(u, in, 256);
+        const auto b = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(b - a).count();
+        std::printf("  [perf] %-40s: %.1f ms para 5 s = %.2f %% de tiempo real\n", it.label, ms, 100.0 * ms / 5000.0);
+        CHECK(allFiniteBelow(o, 1000.0f));
+    }
+}
+
+TEST(perf_m8_worst_case_of_m61_plus_geq31_in_master_and_limit) {
+    Rig g;
+    Rng rng;
+    std::vector<float> noise(6 * kSr);
+    for (float& x : noise) x = 0.03f * rng.bi();
+    auto smp = makeSample(noise);
+    PadParams pp;
+    pp.eqLowDb = 4.0f;
+    pp.eqMidDb = -3.0f;
+    pp.eqHighDb = 2.0f;
+    for (float& s : pp.send) s = 0.4f;
+    for (int i = 0; i < 32; ++i) {
+        g.eng.sampler().setSample(i, smp);
+        g.eng.sampler().setPadParams(i, pp);
+    }
+    // Como el peor caso de M6.1 (24 efectos) pero con el MASTER = GEQ31 (todas las bandas activas) + COMP + EQ + LIMIT.
+    const FxType heavy[] = {FxType::Reverb, FxType::Delay, FxType::Chorus, FxType::Vinyl, FxType::Comp, FxType::Drive, FxType::Filter, FxType::Eq};
+    int n = 0;
+    auto put = [&](int chain, int slot) {
+        FxParams p = fxDefaults(heavy[n % 8]);
+        p.mix = 0.5f;
+        if (g.eng.setFx(chain, slot, p)) ++n;
+    };
+    for (int a = 0; a < 4; ++a)
+        for (int s = 0; s < 3; ++s) put(kChainAux0 + a, s);
+    for (int b = 0; b < 2; ++b)
+        for (int s = 0; s < 2; ++s) put(kChainPgm0 + b, s);
+    for (int i = 0; i < 4; ++i) put(i, 0);
+    FxParams g31 = fxDefaults(FxType::Geq31);
+    for (int k = 0; k < 31; ++k) g31.p[k] = (k % 2) ? 0.3f : 0.7f;
+    FxParams lim = fxDefaults(FxType::Limit);
+    lim.p[0] = 0.5f;
+    CHECK(g.eng.setFx(kChainMaster, 0, g31));
+    CHECK(g.eng.setFx(kChainMaster, 1, fxDefaults(FxType::Comp)));
+    CHECK(g.eng.setFx(kChainMaster, 2, fxDefaults(FxType::Eq)));
+    CHECK(g.eng.setFx(kChainMaster, 3, lim));
+    CHECK(g.eng.fxUsed() == kFxPool);
+    g.run(4800);
+    for (int i = 0; i < 32; ++i) g.eng.sampler().noteOn(i, 100);
+    runPerf(g, 3 * kSr, "peor caso de M6.1 con MASTER = GEQ31 (31 bandas) + COMP + EQ + LIMIT");
+    CHECK(g.eng.sampler().activeChannels() == 32);
+    CHECK(g.eng.fxGr(kChainMaster, 3) >= 0.0f);
 }
 
 int main() {

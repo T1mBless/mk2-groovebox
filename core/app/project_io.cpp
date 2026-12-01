@@ -145,7 +145,7 @@ void writeFx(json::Writer& w, const FxParams& u) {
     w.beginObject();
     w.kv("type", fxTypeId(u.type));
     w.key("p").beginArray();
-    for (float v : u.p) w.numF(v);
+    for (int i = 0; i < kFxPageParams; ++i) w.numF(u.p[i]);
     w.endArray();
     w.kvF("mix", u.mix);
     w.endObject();
@@ -169,17 +169,21 @@ bool readFx(Reader& r, const Value& e, FxParams& u) {
         return false;
     }
     if (const Value* pv = e.get("p")) {
-        if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxParams)) {
+        if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxPageParams)) {
             r.fail("fx.p no valido");
             return false;
         }
-        for (int k = 0; k < kFxParams; ++k) {
+        for (int k = 0; k < kFxPageParams; ++k) {
             const Value& n = pv->items[static_cast<size_t>(k)];
             if (!n.isNumber()) {
                 r.fail("fx.p no valido");
                 return false;
             }
             x.p[k] = static_cast<float>(std::min(std::max(n.n, 0.0), 1.0));
+        }
+        {  // p[4..] (COMP: ATTACK y KNEE) no se guardan en este formato: toman los de fabrica del tipo
+            const FxParams def = fxDefaults(x.type);
+            for (int k = kFxPageParams; k < kFxParams; ++k) x.p[k] = def.p[k];
         }
     } else if (x.type != FxType::Off) {
         x = fxDefaults(x.type);
@@ -390,7 +394,7 @@ std::string projectToJson(const ProjectData& d) {
         w.endObject();
     }
     w.endArray();
-    w.key("beatfx").beginObject().kvInt("quant", d.beatQuant).kvBool("latch", d.beatLatch).kvF("wet", d.beatWet).endObject();
+    w.key("beatfx").beginObject().kvInt("quant", d.beatQuant).kvBool("latch", d.beatLatch).kvF("wet", d.beatWet).kvBool("multi", d.beatMulti).kvInt("page", d.beatPage).endObject();
     w.key("strip").beginObject().kvBool("spring", d.stripSpring).kvInt("throwAux", d.throwAux);
     w.key("target").beginObject().kvInt("kind", d.stripTarget.kind).kvInt("a", d.stripTarget.a).kvInt("b", d.stripTarget.b);
     w.kvInt("c", d.stripTarget.c).endObject().endObject();
@@ -647,6 +651,8 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
             d.beatQuant = static_cast<int>(std::lround(r.num(*bf, "quant", 1, 0, 4)));
             d.beatLatch = r.boolean(*bf, "latch", false);
             d.beatWet = static_cast<float>(r.num(*bf, "wet", 1.0, 0.0, 1.0));
+            d.beatMulti = r.boolean(*bf, "multi", true);                                    // v7; ausente = ON
+            d.beatPage = static_cast<int>(std::lround(r.num(*bf, "page", 1, 1, 2)));       // v7; ausente = pagina 1
         }
     }
     if (const Value* sp = root.get("strip")) {

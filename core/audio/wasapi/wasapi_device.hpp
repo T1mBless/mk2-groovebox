@@ -29,6 +29,7 @@ public:
     std::string deviceName() const override;
     std::string lastError() const override;
     std::uint64_t underruns() const override { return underruns_.load(); }
+    std::uint64_t xruns() const override { return 0; }  // WASAPI no tiene un equivalente de AAudioStream_getXRunCount
 
     // Informativo: true si se usó IAudioClient3 (periodo bajo) y modo exclusivo.
     bool usedClient3() const { return usedClient3_.load(); }

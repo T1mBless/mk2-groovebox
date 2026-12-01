@@ -279,10 +279,15 @@ struct MixerStatus {
 // Estado del modo BEAT FX (statusJson "beatfx"). active y pending son ids de efecto (0..16: en la pagina 1 el id es el pad;
 // 16 = LOOPER, pad 2 de la pagina 2); -1 = ninguno. held: pila de pads mantenidos, 0..15 = pagina 1 y 16..31 = pagina 2 (pad + 16).
 struct BeatFxStatus {
-    int active = -1;           // lo que suena de verdad (Engine), -1 = nada
-    int pending = -1;          // arranque esperando su rejilla
+    int active = -1;           // el ultimo efecto pulsado que sigue activo (Engine), -1 = nada
+    int pending = -1;          // el ultimo arranque esperando su rejilla
+    std::vector<int> activeList;   // M7.2: TODOS los activos (ids de efecto) en el orden de la cadena
+    std::vector<int> pendingList;  // M7.2: los pendientes, en el mismo orden
+    bool multi = true;             // M7.2: varios efectos a la vez (1 TIEMPO + 3 PROC)
+    float ctl = 0.5f;              // M7.2: posicion del strip (0..1) que se aplica al ultimo efecto
+    bool ctlTouching = false;      // M7.2: hay un dedo en el strip
     std::vector<int> held;     // pads mantenidos (la pila, el ultimo manda)
-    int page = 1;              // pagina que se esta mostrando: 2 con SHIFT mantenido en el MK2
+    int page = 1;              // pagina que se muestra: la activa (BANK A/B) o, con SHIFT mantenido en el MK2, la otra
     int len = 2;               // longitud del LOOPER: 0..4 = 1/16, 1/8, 1/4, 1/2, BAR
     int quant = 1;             // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     bool latch = false;
@@ -473,6 +478,10 @@ public:
     void songSetLoop(bool on);
     void songInsert(int pos, int seq, int reps);
     void songRemove(int pos);
+    void songSetCursor(int pos);   // M7.2: mueve el cursor (paso en edicion) del MK2 y de la tablet
+    void songMove(int from, int to);  // M7.2: reordena (el paso `from` pasa a `to`; el cursor lo sigue)
+    void songUndo();               // M7.2: deshace / rehace las ediciones de la cancion (16 niveles)
+    void songRedo();
     void songSet(int pos, int seq, int reps);
     // Renderiza offline en el trabajador: what = "seq" (la secuencia activa x loops, 1..16) o "song" (la lista
     // completa), mas 2 s de cola, a WAV float32 en <projectsDir>/../exports/<proyecto>_<seq|song>_<fecha>.wav.
@@ -491,6 +500,8 @@ public:
     // beatFxPad: pulsar / soltar el pad 0..15 como en el modo BEAT FX del MK2 (pila de mantenidos o latch).
     void beatFxPad(int pad, bool down);
     void beatFxPad2(int pad, bool down);                     // pagina 2 (pad 0 OFF, pad 1 LOOPER, el resto vacio)
+    void beatFxSetPage(int page);                            // M7.2: pagina activa 1 | 2 (los botones de banco A / B); se guarda en el proyecto
+    void beatFxSetMulti(bool on);                            // M7.2: varios efectos a la vez (por defecto ON); cambiarlo suelta todo
     void beatFxSetLen(int index);                            // longitud del LOOPER 0..4 (1/16, 1/8, 1/4, 1/2, BAR)
     void beatFxSetQuant(int index);                          // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     void beatFxSetLatch(bool on);                            // cambiar de modo suelta el efecto

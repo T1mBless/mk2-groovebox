@@ -206,6 +206,13 @@ public:
     int activeChannels() const { return activeChans_.load(std::memory_order_relaxed); }
     uint32_t chanOverflow() const { return chanOverflow_.load(std::memory_order_relaxed); }
 
+    // --- Proteccion de CPU (M8, §3) ---
+    // Limite de voces VIVAS (1..kMaxVoices; `prepare` lo devuelve a kMaxVoices). Si baja por debajo de las vivas, las mas
+    // viejas que sobran salen con el fundido de 3 ms (no se cortan en seco). Solo HILO DE AUDIO (lo llama el Engine); los
+    // efectos no se tocan.
+    void setVoiceCap(int cap);
+    int voiceCap() const { return voiceCap_.load(std::memory_order_relaxed); }
+
     // --- Estadísticas (atómicas, legibles desde cualquier hilo) ---
     int activeVoices() const { return activeVoices_.load(std::memory_order_relaxed); }
     float peakL() const { return peakL_.load(std::memory_order_relaxed); }
@@ -367,6 +374,7 @@ private:
 
     std::array<std::atomic<float>, kSlots> slotMeter_{};
     std::atomic<int> activeVoices_{0};
+    std::atomic<int> voiceCap_{kMaxVoices};
     std::atomic<float> peakL_{0.0f}, peakR_{0.0f};
     std::atomic<uint64_t> clippedBlocks_{0};
 };

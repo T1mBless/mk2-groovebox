@@ -262,17 +262,26 @@ public:
     // Efectos ritmicos sobre la suma de programas y AUX (antes de la cadena MASTER). beatFxStart: con el transporte en marcha
     // y quantGrid > 0 (ticks de la rejilla, 960 PPQ) espera al siguiente multiplo de quantGrid del cabezal y empieza en esa
     // muestra exacta (un limite mas de los cortes del bloque); con el transporte parado, en cuenta previa o con quantGrid <= 0
-    // empieza al instante. Off equivale a beatFxStop(). beatFxStop: inmediato (crossfade de 5 ms) y cancela un arranque
-    // pendiente. wet 0..1 (por defecto 1). ctl 0..1 = posicion del strip (touching: el dedo esta puesto; SCRATCH lo usa).
+    // empieza al instante. Off equivale a beatFxStopAll(). M7.2 (docs/m7.2-beatfx-multi.md): con multi (por defecto) hay 1 ranura
+    // TIEMPO y 3 PROC en cadena de orden fijo y cada arranque se cuantiza por su cuenta; sin multi cada arranque sustituye a todo.
+    // beatFxStop(id): saca ese efecto (o cancela su arranque pendiente); beatFxStopAll(): todos y todos los pendientes (inmediato,
+    // crossfade de 5 ms). wet 0..1 (por defecto 1), para todo el bloque. ctl 0..1 = posicion del strip, aplicado al ULTIMO efecto
+    // pulsado que siga activo (touching: el dedo esta puesto; SCRATCH lo usa).
     void beatFxStart(BeatFxId fx, int quantGrid);
-    void beatFxStop();
+    void beatFxStop(BeatFxId fx);
+    void beatFxStopAll();
+    void setBeatFxMulti(bool on);
     void setBeatFxWet(float wet);
     void setBeatFxCtl(float x, bool touching);
     // Longitud del LOOPER 0..4 (1/16, 1/8, 1/4, 1/2, BAR). Con el LOOPER sonando recaptura en vivo (crossfade de 5 ms).
     void setBeatFxLen(int index);
     // Publicados por el hilo de audio al final de cada process(): lo que suena y si hay un arranque esperando su rejilla.
-    BeatFxId beatFxActive() const { return static_cast<BeatFxId>(sBfxActive_.load(std::memory_order_relaxed)); }
-    bool beatFxPending() const { return sBfxPending_.load(std::memory_order_relaxed); }
+    // beatFxActive() == beatFxLast() (compatibilidad); las mascaras llevan un bit por id (hasta 32 efectos).
+    BeatFxId beatFxLast() const { return static_cast<BeatFxId>(sBfxActive_.load(std::memory_order_relaxed)); }
+    BeatFxId beatFxActive() const { return beatFxLast(); }
+    uint32_t beatFxActiveMask() const { return sBfxMask_.load(std::memory_order_relaxed); }
+    uint32_t beatFxPendingMask() const { return sBfxPendMask_.load(std::memory_order_relaxed); }
+    bool beatFxPending() const { return beatFxPendingMask() != 0; }
     // Medidores (lineales, legibles desde cualquier hilo, caida de ~20 dB/s, actualizados una vez por callback).
     // slotMeter: pico post-fader del pad. auxMeter: salida del AUX tras el retorno. programMeter: salida del programa
     // tras su vol (con el programa en suma directa es el maximo de los slotMeter de sus 16 pads, igual en L y R).
@@ -283,6 +292,22 @@ public:
     float masterMeter(int ch) const;
     // Fraccion del tiempo del callback (frames / frecuencia) que usa process(), suavizada (1 = tiempo real justo).
     float cpuLoad() const { return sCpu_.load(std::memory_order_relaxed); }
+
+    // --- CPU y estres (M8, §3; legibles desde cualquier hilo) ---
+    // Pico de cpuLoad con retencion de 3 s (tras 3 sin superarlo, baja al valor actual).
+    float cpuPeak() const { return sCpuPeak_.load(std::memory_order_relaxed); }
+    // Callbacks en los que process() tardo mas que la duracion del bloque (desde prepare).
+    uint32_t overloads() const { return sOverloads_.load(std::memory_order_relaxed); }
+    // Proteccion de voces: si cpuLoad pasa de 0,85 durante mas de 300 ms el limite de voces vivas baja un escalon
+    // (32 -> 24 -> 16) y las mas viejas que sobran salen con fundido; tras 2 s por debajo de 0,6 sube un escalon. Nunca toca
+    // los efectos. voiceCap = limite actual; guardEvents = cuantas bajadas (desde prepare).
+    int voiceCap() const { return sVoiceCap_.load(std::memory_order_relaxed); }
+    uint32_t guardEvents() const { return sGuardEvents_.load(std::memory_order_relaxed); }
+    // Reduccion de ganancia en dB (>= 0) de un LIMIT o un COMP en esa cadena y slot (0 en el resto o si no existe).
+    // La publica el hilo de audio una vez por callback.
+    float fxGr(int chain, int slot) const;
+    // SOLO PRUEBAS: sustituye la medida de CPU de cada callback (fraccion del bloque) por `load`; negativo = medir de verdad.
+    void setCpuLoadOverrideForTest(float load) { sCpuForce_.store(load, std::memory_order_relaxed); }
 
     // Mute por slot (tiempo real, por la cola de comandos): un slot silenciado no suena ni en vivo,
     // ni desde la secuencia, ni con repeat, y sus golpes en vivo no se graban.
@@ -376,7 +401,7 @@ private:
         Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
         SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
         EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol,
-        BfxStart, BfxStop, BfxWet, BfxCtl, BfxLen
+        BfxStart, BfxStop, BfxWet, BfxCtl, BfxLen, BfxMulti
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -640,11 +665,13 @@ private:
     int pgmIdle_[kBanks] = {};
     double fxFreeTick_ = 0.0;               // reloj del LFO con el transporte parado
     BeatFx beatFx_;                         // BEAT FX (hilo de audio)
-    bool bfxPend_ = false;                  // arranque esperando su limite de rejilla
-    BeatFxId bfxPendId_ = BeatFxId::Off;
-    double bfxRemain_ = 0.0;                // ticks hasta ese limite (baja con el transporte en marcha)
+    uint32_t bfxPendMask_ = 0;              // arranques esperando su limite de rejilla (bit = id)
+    double bfxRemain_[kBeatFxCount] = {};   // ticks hasta ese limite (bajan con el transporte en marcha)
+    uint32_t bfxPendOrd_[kBeatFxCount] = {};  // orden de pedido (para lanzar en orden si vencen a la vez)
+    uint32_t bfxOrdCtr_ = 0;
     std::atomic<uint8_t> sBfxActive_{0};
-    std::atomic<bool> sBfxPending_{false};
+    std::atomic<uint32_t> sBfxMask_{0};
+    std::atomic<uint32_t> sBfxPendMask_{0};
     static constexpr int kMeters = kAux * 2 + kBanks * 2 + 2;  // AUX L/R, PGM L/R, MASTER L/R
     float mtrPk_[kMeters] = {};             // picos del callback actual
     float mtrVal_[kMeters] = {};
@@ -652,6 +679,21 @@ private:
     std::array<std::atomic<bool>, kBanks> sPgmDirect_{};
     std::atomic<float> sCpu_{0.0f};
     float cpuSmooth_ = 0.0f;
+    // M8: estadisticas de CPU, proteccion de voces y GR de los efectos
+    void guardStep(float cpu, double dur);
+    void publishFxGr();
+    std::atomic<float> sCpuPeak_{0.0f};
+    std::atomic<uint32_t> sOverloads_{0};
+    std::atomic<uint32_t> sGuardEvents_{0};
+    std::atomic<int> sVoiceCap_{kMaxVoices};
+    std::atomic<float> sCpuForce_{-1.0f};
+    float cpuPeakVal_ = 0.0f;
+    double cpuPeakAge_ = 0.0;
+    uint32_t overloadsN_ = 0, guardN_ = 0;
+    double guardHi_ = 0.0, guardLo_ = 0.0;
+    int guardCap_ = kMaxVoices;
+    std::array<std::atomic<float>, static_cast<size_t>(kChains) * kFxMaxSlots> sFxGr_{};
+    float fxGrShadow_[static_cast<size_t>(kChains) * kFxMaxSlots] = {};
 
     Hook hook_ = nullptr;
     void* hookCtx_ = nullptr;
