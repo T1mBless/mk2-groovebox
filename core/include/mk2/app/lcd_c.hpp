@@ -74,6 +74,9 @@ struct Model {
     std::vector<int> seMarkPx, seMarkNo;   // cortes visibles: columna y numero de slice (1-based)
     int seSelA = -1, seSelB = -1;          // columnas [A, B) del slice seleccionado (inverso)
     std::string seCursorTxt;               // posicion del cursor en segundos ("1.250")
+    // LIVE CHOP: en seMarkNo va el numero de PAD (1..16); sePlayPx = cabezal (-1 = parada o fuera de la vista)
+    bool seLive = false;
+    int seLiveCount = 0, sePlayPx = -1;
     // Pagina REC IN
     std::string riState, riTime;           // "REC", "00:03.4"
     int riL = 0, riR = 0, riThr = 0;       // medidores y linea del umbral, 0..100 (-60..0 dBFS)
@@ -139,6 +142,7 @@ struct Model {
                seStartPx == o.seStartPx && seEndPx == o.seEndPx && seCursorPx == o.seCursorPx &&
                seStartLeft == o.seStartLeft && seEndRight == o.seEndRight && seMarkPx == o.seMarkPx &&
                seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt &&
+               seLive == o.seLive && seLiveCount == o.seLiveCount && sePlayPx == o.sePlayPx &&
                riState == o.riState && riTime == o.riTime && riL == o.riL && riR == o.riR && riThr == o.riThr &&
                riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
@@ -469,6 +473,10 @@ inline void drawSample(Ctx& c, const Model& m) {
         }
         if (m.seCursorPx >= 0 && m.seCursorPx < kSeCols)
             for (int y = yTop; y < yTop + hgt; y += 2) c.fb.setPixel(x0 + m.seCursorPx, y, c.ink);
+        if (m.sePlayPx >= 0 && m.sePlayPx < kSeCols) {  // cabezal de LIVE: linea continua y puntas
+            c.fb.vline(x0 + m.sePlayPx, yTop - 2, hgt + 4, c.ink);
+            c.fb.hline(x0 + m.sePlayPx - 1, yTop - 2, 3, c.ink);
+        }
     }
     // Fila 1: S0.000 E2.530 C1.250 Z4X
     {
@@ -486,7 +494,12 @@ inline void drawSample(Ctx& c, const Model& m) {
         int x = 2;
         const std::string chop = val(m, "chop");
         x += seg(c, x, 53, chop, focused(m, "chop"));
-        if (chop != "MANUAL") x += seg(c, x, 53, "N" + val(m, "count"), focused(m, "count"));
+        if (chop == "LIVE") {
+            x += seg(c, x, 53, "SN " + val(m, "snap"), focused(m, "snap"));
+            x += seg(c, x, 53, "M" + std::to_string(m.seLiveCount), false);
+        } else if (chop != "MANUAL") {
+            x += seg(c, x, 53, "N" + val(m, "count"), focused(m, "count"));
+        }
         if (chop == "TRANS") x += seg(c, x, 53, "S" + val(m, "sens"), focused(m, "sens"));
         if (chop == "BPM") x += seg(c, x, 53, "B" + val(m, "bars"), focused(m, "bars"));
         const std::string sl = "SL" + val(m, "slice");

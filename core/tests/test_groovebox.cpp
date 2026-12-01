@@ -4641,6 +4641,469 @@ TEST(sample_page_pads_light_one_per_slice_on_the_mk2) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// LIVE CHOP
+// ---------------------------------------------------------------------------
+namespace {
+
+int liveHead(Rig& r) { return static_cast<int>(r.gb.status().sampleEdit.playhead); }
+// Renderiza bloques hasta que el cabezal de la preescucha llega a `frame` (frames del sample).
+void liveRenderTo(Rig& r, int frame) {
+    for (int i = 0; i < 3000 && liveHead(r) < frame; ++i) r.render(1);
+}
+// Espera a que el cabezal llegue a `frame` y golpea el pad; devuelve el cabezal leido justo antes de golpear.
+int liveHit(Rig& r, int pad, int frame) {
+    liveRenderTo(r, frame);
+    const int head = liveHead(r);
+    r.gb.sampleLiveHit(pad);
+    return head;
+}
+
+}  // namespace
+
+TEST(live_chop_hits_drop_markers_at_the_playhead_replace_and_keep_time_order) {
+    Rig r;
+    seLoad(r, 5, synthRamp(200000));
+    CHECK(r.gb.sampleChop("live", 8, 50, 1));
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("live"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));  // solo start; sin marcadores
+    CHECK_EQ(se.slicePad.size(), static_cast<size_t>(1));
+    CHECK(se.snap && !se.livePlaying);
+    CHECK_EQ(se.liveCount, 0);
+    CHECK_EQ(se.playhead, static_cast<std::int64_t>(-1));
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    // parado, un pad sin marcador avisa y no coloca nada
+    r.gb.sampleLiveHit(3);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO SLICE 4"));
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 0);
+    // PLAY de la preescucha: no mueve el transporte
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    se = r.gb.status().sampleEdit;
+    CHECK(se.livePlaying);
+    CHECK(se.playhead >= 0);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    CHECK(r.gb.engine().previewActive());
+    // golpes en cualquier orden de pads: el marcador queda en el cabezal y `slices` en orden temporal
+    const int h4 = liveHit(r, 4, 20000);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 1);
+    CHECK_EQ(static_cast<int>(se.slices[1]), h4);
+    CHECK_EQ(se.slicePad[1], 4);
+    const int h1 = liveHit(r, 1, 40000);
+    const int h9 = liveHit(r, 9, 60000);
+    CHECK(h4 < h1 && h1 < h9);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 3);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
+    CHECK_EQ(static_cast<int>(se.slices[1]), h4);
+    CHECK_EQ(static_cast<int>(se.slices[2]), h1);
+    CHECK_EQ(static_cast<int>(se.slices[3]), h9);
+    CHECK_EQ(se.slicePad[0], -1);
+    CHECK_EQ(se.slicePad[1], 4);
+    CHECK_EQ(se.slicePad[2], 1);
+    CHECK_EQ(se.slicePad[3], 9);
+    CHECK_EQ(se.sel, 3);  // el ultimo colocado queda seleccionado
+    // volver a golpear un pad con marcador lo MUEVE (reemplaza), sin duplicar
+    const int h4b = liveHit(r, 4, 80000);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 3);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
+    CHECK_EQ(static_cast<int>(se.slices[1]), h1);
+    CHECK_EQ(static_cast<int>(se.slices[2]), h9);
+    CHECK_EQ(static_cast<int>(se.slices[3]), h4b);
+    CHECK_EQ(se.slicePad[1], 1);
+    CHECK_EQ(se.slicePad[2], 9);
+    CHECK_EQ(se.slicePad[3], 4);
+    for (size_t i = 1; i < se.slices.size(); ++i) CHECK(se.slices[i] > se.slices[i - 1]);
+    // un golpe en el mismo instante que otro marcador no lo pisa: se desplaza
+    r.gb.sampleLiveHit(12);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 4);
+    for (size_t i = 1; i < se.slices.size(); ++i) CHECK(se.slices[i] > se.slices[i - 1]);
+    // PLAY otra vez (toggle) para: la preescucha acaba y deja de haber cabezal
+    r.gb.sampleLiveToggle();
+    r.render(60);
+    se = r.gb.status().sampleEdit;
+    CHECK(!se.livePlaying);
+    CHECK_EQ(se.playhead, static_cast<std::int64_t>(-1));
+    CHECK(!r.gb.engine().previewActive());
+    // parado, el pad con marcador audiciona su region y uno libre avisa
+    const auto starts = r.gb.engine().previewStartCount();
+    r.gb.sampleLiveHit(9);
+    r.render(2);
+    CHECK_EQ(r.gb.engine().previewStartCount(), starts + 1);
+    r.gb.sampleLiveHit(15);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO SLICE 16"));
+}
+
+TEST(live_chop_mk2_play_stop_and_pads_work_without_touching_the_transport_or_allocating) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(200000));
+    r.gb.sampleChop("live", 8, 50, 1);
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.render(4);
+    CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
+    r.press(Button::PLAY);  // en SAMPLE + LIVE: lanza la preescucha, no el transporte
+    r.render(40);
+    CHECK(r.gb.status().sampleEdit.livePlaying);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    CHECK(r.gb.engine().previewActive());
+    r.padHit(5, 100);
+    r.padHit(2, 100);
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 2);
+    CHECK_EQ(r.gb.status().sampleEdit.slicePad[1], 5);
+    CHECK_EQ(r.gb.status().sampleEdit.slicePad[2], 2);
+    CHECK_EQ(countNoteOn(r), 0);  // los pads no tocan los slots ni se graban
+    g_allocCount = 0;
+    g_countAllocs = true;
+    t_countHere = true;
+    r.render(60);
+    t_countHere = false;
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);  // el cabezal se publica sin reservas en process()
+    CHECK(r.gb.status().sampleEdit.playhead > 0);
+    r.press(Button::STOP);  // STOP con la preescucha sonando: la corta y no rebobina el transporte
+    r.render(40);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    CHECK(!r.gb.engine().previewActive());
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    // sin preescucha, PLAY la lanza y otro PLAY la para
+    r.press(Button::PLAY);
+    r.render(4);
+    CHECK(r.gb.status().sampleEdit.livePlaying);
+    r.press(Button::PLAY);
+    r.render(40);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    // el boton UNDO quita el ultimo marcador colocado (el pad 2), luego el del pad 5
+    r.press(Button::UNDO);
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 1);
+    CHECK_EQ(r.gb.status().sampleEdit.slicePad[1], 5);
+    r.press(Button::UNDO);
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 0);
+    // fuera de LIVE, PLAY es el transporte de siempre
+    r.gb.sampleChop("equal", 8, 50, 1);
+    r.press(Button::PLAY);
+    r.render(4);
+    CHECK(r.gb.status().transport != Transport::Stopped);
+}
+
+TEST(live_chop_snap_moves_the_marker_to_the_onset_in_the_window_or_to_a_zero_crossing) {
+    // Funcion pura: silencio y un click en el frame 22050
+    {
+        auto s = std::make_shared<Sample>();
+        s->sampleRate = kSeRate;
+        s->channels = 1;
+        s->data.assign(44100, 0.0f);
+        s->data[22050] = 1.0f;
+        s->data[22051] = -0.5f;
+        const std::uint32_t c = 22050;
+        const std::uint32_t zr = kSeRate * kLiveZeroMs / 1000;
+        bool on = false;
+        std::uint32_t res = snapLiveHit(*s, c + 882, 1, 44099, &on);  // golpe 20 ms despues
+        CHECK(on);
+        CHECK(res <= c && res + zr >= c);
+        on = false;
+        res = snapLiveHit(*s, c + 40 * 44, 1, 44099, &on);  // limite de la ventana: 40 ms despues
+        CHECK(on);
+        CHECK(res <= c && res + zr >= c);
+        on = true;
+        res = snapLiveHit(*s, c - 3 * 44, 1, 44099, &on);  // golpe 3 ms ANTES del click: cae en la ventana (+5 ms)
+        CHECK(on);
+        CHECK(res <= c && res + zr >= c);
+        on = true;
+        res = snapLiveHit(*s, c + 100 * 44, 1, 44099, &on);  // el click queda fuera (100 ms): sin transitorio
+        CHECK(!on);
+        CHECK(res + zr >= c + 100 * 44 && res <= c + 100 * 44 + zr);
+        on = false;
+        res = snapLiveHit(*s, c + 882, c - 10, 44099, &on);  // nunca sale de [lo, hi]
+        CHECK(res >= c - 10);
+    }
+    // Sin transitorio: seno estacionario -> cruce por cero a +-3 ms
+    {
+        auto s = std::make_shared<Sample>();
+        s->sampleRate = kSeRate;
+        s->channels = 1;
+        s->data.resize(44100);
+        for (size_t i = 0; i < s->data.size(); ++i) s->data[i] = 0.3f * std::sin(static_cast<float>(i) * 0.0313f + 0.4f);
+        bool on = true;
+        const std::uint32_t t = 30000;
+        const std::uint32_t res = snapLiveHit(*s, t, 1, 44099, &on);
+        CHECK(!on);
+        CHECK(res + 132 >= t && res <= t + 132);
+        CHECK(std::fabs(s->data[res]) < 0.02f);
+    }
+    // Integrado: golpes de bateria sinteticos (0.5 s, 1.5 s, 2.5 s)
+    Rig r;
+    seLoad(r, 5, synthHits(4.0, {{0.5, 0.8f}, {1.5, 0.8f}, {2.5, 0.8f}}, 2));
+    r.gb.sampleChop("live", 8, 50, 1);
+    CHECK(r.gb.status().sampleEdit.snap);  // por defecto ON
+    r.gb.setPreviewLatencyMs(0.0);
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    // golpe ~20 ms tarde: el marcador se va al ataque
+    const int onset1 = static_cast<int>(0.5 * kSeRate);
+    liveRenderTo(r, onset1 + 882);
+    r.gb.sampleLiveHit(0);
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 1);
+    CHECK(std::abs(static_cast<int>(se.slices[1]) - onset1) <= 132);
+    CHECK(static_cast<int>(se.slices[1]) <= onset1 + 4);
+    // otro, ~35 ms tarde
+    const int onset2 = static_cast<int>(1.5 * kSeRate);
+    liveRenderTo(r, onset2 + 1540);
+    r.gb.sampleLiveHit(1);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 2);
+    CHECK(std::abs(static_cast<int>(se.slices[2]) - onset2) <= 132);
+    // con SNAP OFF el marcador queda donde estaba el cabezal
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    const int h3 = liveHit(r, 2, static_cast<int>(2.5 * kSeRate) + 882);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(static_cast<int>(se.slices[3]), h3);
+    CHECK(!se.snap);
+    // y sin transitorio en la ventana (cola del golpe): cruce por cero cerca del cabezal
+    r.gb.sampleSetSnap(true);
+    const int h4 = liveHit(r, 3, static_cast<int>(3.2 * kSeRate));
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 4);
+    CHECK(std::abs(static_cast<int>(se.slices[4]) - h4) <= 132);
+}
+
+TEST(live_chop_undo_removes_the_last_marker_and_restores_a_replaced_one) {
+    Rig r;
+    seLoad(r, 5, synthRamp(200000));
+    r.gb.sampleChop("live", 8, 50, 1);
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    CHECK(!r.gb.sampleLiveUndo());  // nada que deshacer
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    const int a = liveHit(r, 0, 10000);
+    const int b = liveHit(r, 1, 30000);
+    const int c = liveHit(r, 0, 50000);  // reemplaza el del pad 0
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 2);
+    CHECK(se.liveUndo);
+    CHECK_EQ(static_cast<int>(se.slices[1]), b);
+    CHECK_EQ(static_cast<int>(se.slices[2]), c);
+    CHECK(r.gb.sampleLiveUndo());  // deshace el reemplazo: el pad 0 vuelve a `a`
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 2);
+    CHECK_EQ(static_cast<int>(se.slices[1]), a);
+    CHECK_EQ(se.slicePad[1], 0);
+    CHECK_EQ(static_cast<int>(se.slices[2]), b);
+    CHECK_EQ(se.slicePad[2], 1);
+    CHECK(r.gb.sampleLiveUndo());  // quita el del pad 1
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 1);
+    CHECK_EQ(se.slicePad[1], 0);
+    CHECK(r.gb.sampleLiveUndo());  // quita el del pad 0
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 0);
+    CHECK(!r.gb.sampleLiveUndo());
+    CHECK(!r.gb.status().sampleEdit.liveUndo);
+    // el historial se borra al cambiar de sample
+    r.gb.sampleLiveHit(5);
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 1);
+    seLoad(r, 6, synthRamp(50000));
+    r.gb.selectSlot(6);
+    CHECK(!r.gb.sampleLiveUndo());
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("live"));
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 0);  // el sample nuevo empieza sin marcadores
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+}
+
+TEST(live_chop_apply_sends_each_marker_to_its_pad_in_pads_and_new_modes_with_undo) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    r.gb.sampleChop("live", 8, 50, 1);
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    // sin marcadores no hay nada que aplicar
+    CHECK(r.gb.sampleApply(-1, "pads"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO MARKERS"));
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    const int h4 = liveHit(r, 4, 10000);
+    const int h1 = liveHit(r, 1, 30000);
+    const int h9 = liveHit(r, 9, 50000);
+    r.gb.sampleLiveToggle();
+    r.render(60);
+    const auto src = r.gb.slotSample(5);
+    CHECK(r.gb.sampleApply(-1, "pads"));  // destino automatico: banco B (16..31), pad P -> 16 + P
+    settle(r);
+    CHECK_EQ(r.gb.status().message, std::string("APPLIED 3>B01"));
+    CHECK(r.gb.slotSample(20) == src);
+    CHECK(r.gb.slotSample(17) == src);
+    CHECK(r.gb.slotSample(25) == src);
+    CHECK(r.gb.slotSample(16) == nullptr);
+    CHECK(r.gb.slotSample(18) == nullptr);
+    CHECK(r.gb.slotSample(24) == nullptr);
+    struct Exp { int slot; int a; int b; } exp[] = {{20, h4, h1}, {17, h1, h9}, {25, h9, 80000}};
+    for (const auto& e : exp) {
+        r.gb.selectSlot(e.slot);
+        r.gb.setMode(Mode::Program);
+        CHECK(std::abs(num(fieldValue(r, "start")) - e.a / static_cast<double>(kSeRate)) < 0.0011);
+        CHECK(std::abs(num(fieldValue(r, "end")) - e.b / static_cast<double>(kSeRate)) < 0.0011);
+    }
+    r.gb.selectSlot(5);
+    r.gb.setMode(Mode::SampleEdit);
+    CHECK(r.gb.status().sampleEdit.applyUndo);
+    // el campo undo (sin marcadores pendientes en el historial) deshace el apply
+    r.gb.focusField(fieldIdx(r, "undo"));
+    r.gb.pressEnter();
+    CHECK(r.gb.slotSample(20) == nullptr);
+    CHECK(r.gb.slotSample(17) == nullptr);
+    CHECK(r.gb.slotSample(25) == nullptr);
+    CHECK_EQ(r.gb.status().message, std::string("APPLY UNDONE"));
+    // NEW, con destino explicito en otro banco: se usa el banco del destino (32..47)
+    CHECK(r.gb.sampleApply(37, "new"));
+    settle(r);
+    CHECK_EQ(r.gb.slotInfo(32 + 4).frames, h1 - h4);
+    CHECK_EQ(r.gb.slotInfo(32 + 1).frames, h9 - h1);
+    CHECK_EQ(r.gb.slotInfo(32 + 9).frames, 80000 - h9);
+    CHECK(r.gb.slotSample(32 + 4) != src);
+    CHECK(r.gb.slotSample(32) == nullptr);
+    CHECK(r.gb.slotSample(32 + 4)->data[0] == src->data[static_cast<size_t>(h4) * 2]);
+    CHECK(r.gb.slotSample(48) == nullptr);
+}
+
+TEST(live_chop_compensates_the_output_latency_so_the_marker_lands_where_it_was_heard) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(200000));
+    r.gb.sampleChop("live", 8, 50, 1);
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(50.0);  // 50 ms = 2205 frames del sample a 44,1 k
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    // el cabezal publicado (oido) va 2205 frames por detras del de lectura del motor
+    liveRenderTo(r, 20000);
+    const int heard = liveHead(r);
+    const int raw = static_cast<int>(r.gb.engine().previewPlayhead());
+    CHECK(std::abs((raw - heard) - 2205) <= 1);
+    r.gb.sampleLiveHit(3);
+    CHECK_EQ(static_cast<int>(r.gb.status().sampleEdit.slices[1]), heard);
+    CHECK(static_cast<int>(r.gb.status().sampleEdit.slices[1]) < raw - 2000);
+    // sin dato (< 0): 1 bloque + 10 ms = (256 / 48000 + 0,010) s = ~676 frames del sample
+    r.gb.setPreviewLatencyMs(-1.0);
+    const int heard2 = liveHead(r);
+    const int raw2 = static_cast<int>(r.gb.engine().previewPlayhead());
+    CHECK(std::abs((raw2 - heard2) - 676) <= 3);
+    // con la preescucha sonando, el LED de PLAY va pleno en SAMPLE/LIVE y tenue al parar
+    r.render(2);
+    r.gb.pumpUi();
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const int playOn = r.lastLed(static_cast<int>(Button::PLAY));
+    r.gb.sampleLiveToggle();
+    r.render(60);
+    r.gb.pumpUi();
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const int playOff = r.lastLed(static_cast<int>(Button::PLAY));
+    CHECK(playOn > playOff && playOff > 0);
+}
+
+TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
+    Rig r;
+    seLoad(r, 5, synthRamp(80000));
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(14));
+    CHECK(r.gb.sampleChop("equal", 8, 50, 1));
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
+    CHECK(r.gb.status().sampleEdit.slicePad.empty());
+    CHECK(!r.gb.status().sampleEdit.livePlaying && r.gb.status().sampleEdit.liveCount == 0);
+    CHECK(r.gb.sampleChop("trans", 4, 50, 1));
+    CHECK(r.gb.sampleChop("manual", 4, 50, 1));
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("manual"));
+    r.gb.sliceAdd(20000);
+    r.gb.sliceAdd(40000);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(3));
+    // MANUAL -> LIVE con el campo chop (un paso mas): empieza vacio y aparece snap despues de chop
+    r.gb.adjustField(fieldIdx(r, "chop"), 1, false);
+    CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
+    const auto livePg = r.gb.page();
+    CHECK_EQ(livePg.fields.size(), static_cast<size_t>(15));
+    CHECK_EQ(livePg.fields[static_cast<size_t>(fieldIdx(r, "chop")) + 1].id, std::string("snap"));
+    CHECK_EQ(fieldValue(r, "snap"), std::string("ON"));
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
+    r.gb.adjustField(fieldIdx(r, "snap"), -1, false);
+    CHECK_EQ(fieldValue(r, "snap"), std::string("OFF"));
+    CHECK(!r.gb.status().sampleEdit.snap);
+    r.gb.adjustField(fieldIdx(r, "chop"), 5, false);  // tope: LIVE es el ultimo
+    CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
+    // el jog en el campo slice corta en el cursor y asigna el primer pad libre (como MANUAL)
+    r.gb.sampleSetCursor(30000);
+    r.gb.focusField(fieldIdx(r, "slice"));
+    r.gb.pressEnter();
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 1);
+    CHECK_EQ(se.slicePad[1], 0);
+    CHECK_EQ(static_cast<int>(se.slices[1]), 30000);
+    // mover un marcador a mano no cruza al vecino (se recorta)
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    liveHit(r, 3, 50000);
+    r.gb.sampleLiveToggle();
+    r.render(60);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 2);
+    r.gb.sliceMove(1, 79000);  // intenta pasar del marcador siguiente
+    se = r.gb.status().sampleEdit;
+    CHECK(se.slices[1] < se.slices[2]);
+    CHECK_EQ(se.slicePad[1], 0);
+    CHECK_EQ(se.slicePad[2], 3);
+    // volver a MANUAL conserva los cortes (sin pads) y LIVE -> EQUAL recalcula
+    CHECK(r.gb.sampleChop("manual", 8, 50, 1));
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK(se.slicePad.empty());
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(14));
+    CHECK(r.gb.sampleChop("equal", 8, 50, 1));
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
+    CHECK(!r.gb.sampleChop("loop", 8, 50, 1));
+}
+
+TEST(live_chop_pads_light_with_the_sample_hue_and_the_lcd_shows_markers_and_playhead) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(200000));
+    r.gb.sampleChop("live", 8, 50, 1);
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    liveHit(r, 4, 20000);
+    liveHit(r, 1, 60000);
+    r.render(2);
+    r.gb.pumpUi();
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    std::vector<std::uint8_t> last;
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+        if (it->size() == 7 + 16 * 4 + 1 && (*it)[6] == 0x40) {
+            last = *it;
+            break;
+        }
+    CHECK_EQ(last.size(), static_cast<size_t>(7 + 16 * 4 + 1));
+    auto lum = [&](size_t p) { return last.size() == 72 ? last[7 + p * 4 + 1] + last[7 + p * 4 + 2] + last[7 + p * 4 + 3] : 0; };
+    CHECK(lum(4) > 0 && lum(1) > 0);
+    CHECK(lum(0) > 0 && lum(0) < lum(1) && lum(0) < lum(4));  // libres tenues, con marcador mas brillantes
+    CHECK(lum(15) == lum(0));
+    CHECK_EQ(fieldValue(r, "snap"), std::string("OFF"));
+    // el LCD real (hilo de UI) dibuja la pagina LIVE con la preescucha sonando sin romperse
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+}
+
 TEST(sample_save_and_load_with_shared_pads_writes_one_wav_and_keeps_the_slices) {
     Rig r;
     Lib l("proj_sliced");
@@ -4759,6 +5222,42 @@ TEST(sample_lcd_frames_stay_within_the_png_budget) {
             std::printf("  LCD SAMPLE %-7s paleta %d: %zu B de PNG, %zu B de SysEx en total\n", c.name, pal, png, total);
             CHECK(png < (c.dense ? 3400u : 2900u));
         }
+    // LIVE: marcadores con numero de pad, cabezal, "LIVE", ajuste y cuenta (modelo a mano, mismo presupuesto)
+    {
+        r.gb.sampleChop("live", 8, 50, 1);
+        app::lcdc::Model m;
+        m.mode = Mode::SampleEdit;
+        m.titleLeft = "SAMPLE A06";
+        m.titleRight = "amen_break";
+        m.fields = r.gb.page().fields;
+        m.seValid = true;
+        for (int i = 0; i < app::lcdc::kSeCols; ++i) m.seWave.push_back(static_cast<std::uint8_t>(40 + (i * 7) % 200));
+        m.seStartPx = 6;
+        m.seEndPx = 150;
+        m.seLive = true;
+        m.seLiveCount = 16;
+        m.sePlayPx = 77;
+        for (int i = 0; i < 16; ++i) {
+            m.seMarkPx.push_back(10 + i * 8);
+            m.seMarkNo.push_back(16 - i);
+        }
+        m.seCursorTxt = "1.250";
+        Framebuffer a, b;
+        app::lcdc::draw(a, m);
+        m.sePlayPx = -1;
+        app::lcdc::draw(b, m);
+        CHECK(!(a.toLcdMessages() == b.toLcdMessages()));  // el cabezal se ve
+        const auto msgs = a.toLcdMessages();
+        CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+        std::size_t png = 0;
+        for (const auto& s : msgs) {
+            CHECK(s.size() <= kLcdMaxSysexSafe);
+            const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+            if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+        }
+        CHECK(png < 3400u);
+        r.gb.sampleChop("equal", 16, 50, 1);
+    }
     // y el LCD real (hilo de UI) dibuja la pagina sin romperse
     CHECK(r.attach());
     r.gb.setMode(Mode::SampleEdit);

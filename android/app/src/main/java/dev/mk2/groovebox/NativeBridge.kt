@@ -127,7 +127,7 @@ object NativeBridge {
     external fun sliceMove(index: Int, frame: Int)
     /** Deja solo el corte de start. */
     external fun sliceClear()
-    /** [mode] = "equal" | "trans" | "bpm" | "manual"; [count] 2..64, [sens] 0..100 (%), [bars] 1..16. */
+    /** [mode] = "equal" | "trans" | "bpm" | "manual" | "live";[count] 2..64, [sens] 0..100 (%), [bars] 1..16. */
     external fun sampleChop(mode: String, count: Int, sens: Float, bars: Int)
     external fun sampleSelectSlice(index: Int)
     external fun sampleSetCursor(frame: Int)
@@ -137,6 +137,15 @@ object NativeBridge {
     external fun sampleCrop()
     /** Audicion por el canal de preescucha: index >= 0 = ese slice, -1 = region completa, -2 = parar. No se graba. */
     external fun sampleAudition(index: Int)
+    // --- LIVE CHOP (sampleChop("live")): preescucha de start..end por el canal de preescucha; golpes = marcadores. ---
+    /** Lanza / para la preescucha LIVE (no toca el transporte). Estado en sampleEdit.livePlaying / playhead. */
+    external fun sampleLiveToggle()
+    /** Con la preescucha sonando pone un marcador en el cabezal para el pad [pad] 0..15 (-1 = el primer pad libre); parada, audiciona. */
+    external fun sampleLiveHit(pad: Int)
+    /** Quita el ultimo marcador colocado. */
+    external fun sampleLiveUndo()
+    /** Ajuste de cada golpe al transitorio / cruce por cero (por defecto true). */
+    external fun sampleSetSnap(on: Boolean)
     /** Picos absolutos 0..1 por bucket de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo. */
     external fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
 

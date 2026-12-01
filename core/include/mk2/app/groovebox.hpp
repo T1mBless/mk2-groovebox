@@ -174,7 +174,7 @@ struct SampleEditStatus {
     std::vector<std::uint32_t> slices;   // puntos de corte (frames), ordenados; el primero es start
     int sel = 0;                         // slice seleccionado
     std::int64_t cursor = 0;
-    std::string chop = "equal";          // "equal" | "trans" | "bpm" | "manual"
+    std::string chop = "equal";          // "equal" | "trans" | "bpm" | "manual" | "live"
     int count = 8, sens = 50, bars = 1;  // count 2..64, sens 0..100 %, bars 1..16
     double bpm = 0.0;                    // acidBpm del sample o, si no hay, el de la region como bars compases de 4/4
     int zoom = 1;                        // 1, 2, 4 ... 64
@@ -182,6 +182,14 @@ struct SampleEditStatus {
     std::string amode = "pads";          // "pads" (no destructivo) | "new"
     bool busy = false;                   // analisis de transitorios, apply o crop en curso
     bool cropUndo = false, applyUndo = false;
+    // LIVE CHOP (chop == "live"; con otro modo quedan en su valor por defecto). En live `slices` sigue ordenado y su
+    // primer elemento es start (sin pad: -1); slicePad es paralelo a slices (pad 0..15 del banco).
+    std::vector<int> slicePad;
+    bool snap = true;                    // ajuste de cada golpe al transitorio
+    int liveCount = 0;                   // marcadores colocados
+    bool livePlaying = false;            // suena la preescucha LIVE
+    std::int64_t playhead = -1;          // cabezal de la preescucha, en frames del sample (-1 = parada)
+    bool liveUndo = false;               // hay un marcador que deshacer
 };
 
 // Entrada de audio elegible (la lista la da el anfitrion). id 0 = la de por defecto; es el valor de
@@ -418,6 +426,9 @@ public:
     // modo "solo al grabar" y la compensación de latencia. Con sampleRate <= 0 usa 48000.
     void prepareAudio(int sampleRate, int maxBlockFrames, double outputLatencyMs);
     void setOutputLatencyMs(double ms);  // seguro con el audio en marcha
+    // Latencia de salida (ms) con la que LIVE CHOP retrasa el cabezal al marcar (lo oido, no lo leido); < 0 = sin dato
+    // (1 bloque + 10 ms). Seguro desde cualquier hilo; el anfitrion la refresca de vez en cuando.
+    void setPreviewLatencyMs(double ms);
     // Hilo de audio: Engine::process(out, frames, nowNs()) + medida de CPU. Sin locks ni reservas.
     void renderAudio(float* outStereo, int frames);
     // false = AUDIO OFF en el LCD y en status(). Por defecto true.
@@ -639,6 +650,16 @@ public:
     // Audicion por el canal de preescucha del Engine (no se graba ni usa slots): index >= 0 = ese slice (y lo
     // selecciona), -1 = la region completa, -2 = parar.
     void sampleAudition(int index);
+    // LIVE CHOP (chop "live"; ver sampleChop): la preescucha de start..end por el canal de preescucha (no el transporte).
+    //   sampleLiveToggle: lanza / para esa preescucha (PLAY / STOP del MK2).
+    //   sampleLiveHit: con la preescucha sonando pone un marcador en el cabezal asignado al pad 0..15 del banco (-1 = el
+    //                  primer pad sin marcador; si ya tenia, lo mueve); parada, audiciona la region del pad.
+    //   sampleLiveUndo: quita el ultimo marcador colocado (false si no hay).
+    //   sampleSetSnap: ajuste de cada golpe al transitorio / cruce por cero (por defecto si).
+    void sampleLiveToggle();
+    void sampleLiveHit(int pad);
+    bool sampleLiveUndo();
+    void sampleSetSnap(bool on);
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
     // Todo es asincrono: las llamadas encolan trabajo para el hilo trabajador y vuelven. El resultado se lee en

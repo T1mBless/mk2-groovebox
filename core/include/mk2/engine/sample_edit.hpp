@@ -43,6 +43,17 @@ std::vector<std::uint32_t> chopTransients(const Sample& s, std::uint32_t start, 
 // Frame del cruce por cero (de la mezcla mono) mas cercano a `frame` dentro de +-radius, sin salir de [lo, hi].
 std::uint32_t nearestZeroCrossing(const Sample& s, std::uint32_t frame, std::uint32_t lo, std::uint32_t hi, int radius);
 
+// Ajuste de un golpe de LIVE CHOP (hilo de control; coste acotado: ~60 ms de audio). `t` es el frame donde estaba el
+// cabezal al golpear; busca el transitorio mas fuerte en [t - kLiveSnapBeforeMs, t + kLiveSnapAfterMs] (energia en
+// bloques de 1 ms con preenfasis, ventana de 4 ms, subida en dB respecto al maximo de los 12 ms anteriores; "claro" si la
+// subida pasa de kLiveSnapRiseDb y hay nivel audible). Con transitorio: primer frame que supera el 15 % del pico de los
+// 10 ms siguientes, retrasado hasta el cruce por cero ANTERIOR mas cercano (hasta kLiveZeroMs hacia atras). Sin
+// transitorio: cruce por cero mas cercano a `t` (+-kLiveZeroMs). El resultado queda siempre en [lo, hi] (hi inclusive).
+// `onset` (opcional) dice si hubo transitorio claro.
+constexpr int kLiveSnapBeforeMs = 40, kLiveSnapAfterMs = 5, kLiveZeroMs = 3;
+constexpr float kLiveSnapRiseDb = 9.0f;
+std::uint32_t snapLiveHit(const Sample& s, std::uint32_t t, std::uint32_t lo, std::uint32_t hi, bool* onset = nullptr);
+
 // Copia de los frames [from, to) (a la misma frecuencia y canales). nullptr si el rango esta vacio o fuera del sample.
 std::shared_ptr<Sample> extractFrames(const Sample& s, std::uint32_t from, std::uint32_t to);
 

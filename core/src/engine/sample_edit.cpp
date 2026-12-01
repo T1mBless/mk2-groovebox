@@ -193,6 +193,92 @@ std::vector<std::uint32_t> chopTransients(const Sample& s, std::uint32_t start, 
     return v;
 }
 
+std::uint32_t snapLiveHit(const Sample& s, std::uint32_t t, std::uint32_t lo, std::uint32_t hi, bool* onset) {
+    if (onset) *onset = false;
+    const size_t frames = s.frames();
+    if (frames == 0 || s.sampleRate <= 0) return t;
+    if (hi >= frames) hi = static_cast<std::uint32_t>(frames - 1);
+    if (lo > hi) return t;
+    t = std::min(std::max(t, lo), hi);
+    const std::int64_t rate = s.sampleRate;
+    const std::int64_t hop = std::max<std::int64_t>(1, rate / 1000);
+    const std::int64_t w0 = std::max<std::int64_t>(lo, static_cast<std::int64_t>(t) - kLiveSnapBeforeMs * hop);
+    const std::int64_t w1 = std::min<std::int64_t>(hi, static_cast<std::int64_t>(t) + kLiveSnapAfterMs * hop);
+    const std::int64_t a0 = std::max<std::int64_t>(0, w0 - 16 * hop);  // contexto previo para la subida
+    const std::int64_t endF = std::min<std::int64_t>(static_cast<std::int64_t>(frames), w1 + 4 * hop);
+    const std::int64_t nbl = (endF - a0) / hop;
+    std::uint32_t res = 0;
+    bool found = false;
+    if (nbl >= 8) {
+        const size_t nb = static_cast<size_t>(nbl);
+        std::vector<float> b(nb);
+        float prev = monoAt(s, static_cast<size_t>(a0));
+        for (size_t k = 0; k < nb; ++k) {
+            double sum = 0.0;
+            const size_t f0 = static_cast<size_t>(a0) + k * static_cast<size_t>(hop);
+            for (std::int64_t i = 0; i < hop; ++i) {
+                const float x = monoAt(s, f0 + static_cast<size_t>(i));
+                const float y = x - 0.97f * prev;
+                prev = x;
+                sum += static_cast<double>(y) * y;
+            }
+            b[k] = static_cast<float>(sum / static_cast<double>(hop));
+        }
+        const size_t nw = nb - 3;
+        std::vector<float> L(nw), W(nw);
+        for (size_t k = 0; k < nw; ++k) {
+            W[k] = 0.25f * (b[k] + b[k + 1] + b[k + 2] + b[k + 3]);
+            L[k] = static_cast<float>(10.0 * std::log10(static_cast<double>(W[k]) + 1e-9));
+        }
+        float bestRise = kLiveSnapRiseDb;
+        std::int64_t bestDist = 0;
+        std::int64_t bestK = -1;
+        for (size_t k = 1; k < nw; ++k) {
+            const std::int64_t att = a0 + static_cast<std::int64_t>(k + 3) * hop;  // bloque de ataque de la ventana k
+            if (att + hop <= w0 || att > w1) continue;
+            if (W[k] < 1e-5f && (k + 3 >= nw || W[k + 3] < 1e-5f)) continue;  // sin nivel audible
+            float m = L[k - 1];
+            for (size_t j = k >= 12 ? k - 12 : 0; j < k; ++j) m = std::max(m, L[j]);
+            const float rise = L[k] - m;
+            const std::int64_t dist = std::llabs(att - static_cast<std::int64_t>(t));
+            if (rise > bestRise || (rise == bestRise && bestK >= 0 && dist < bestDist)) {
+                bestRise = rise;
+                bestDist = dist;
+                bestK = static_cast<std::int64_t>(k);
+            }
+        }
+        if (bestK >= 0) {
+            // Refinado: primer frame que supera el 15 % del pico en los ~14 ms desde el inicio de la ventana de ataque
+            const std::int64_t fa = a0 + bestK * hop;
+            const std::int64_t fb = std::min<std::int64_t>(static_cast<std::int64_t>(frames), fa + 14 * hop);
+            float peak = 0.0f;
+            for (std::int64_t f = fa; f < fb; ++f) peak = std::max(peak, std::fabs(monoAt(s, static_cast<size_t>(f))));
+            std::int64_t pos = fa + 3 * hop;
+            if (peak > 0.0f)
+                for (std::int64_t f = fa; f < fb; ++f)
+                    if (std::fabs(monoAt(s, static_cast<size_t>(f))) >= 0.15f * peak) {
+                        pos = f;
+                        break;
+                    }
+            // Cruce por cero ANTERIOR mas cercano (nunca despues del ataque)
+            const std::int64_t zr = std::max<std::int64_t>(1, rate * kLiveZeroMs / 1000);
+            std::int64_t out = pos;
+            for (std::int64_t p = pos - 1; p >= pos - zr && p >= 0; --p) {
+                const float x = monoAt(s, static_cast<size_t>(p)), y = monoAt(s, static_cast<size_t>(p) + 1);
+                if (x == 0.0f || (x < 0.0f) != (y < 0.0f) || y == 0.0f) {
+                    out = std::min(pos, std::fabs(x) <= std::fabs(y) ? p : p + 1);
+                    break;
+                }
+            }
+            res = static_cast<std::uint32_t>(std::min<std::int64_t>(std::max<std::int64_t>(out, lo), hi));
+            found = true;
+        }
+    }
+    if (onset) *onset = found;
+    if (found) return res;
+    return nearestZeroCrossing(s, t, lo, hi, static_cast<int>(std::max<std::int64_t>(1, rate * kLiveZeroMs / 1000)));
+}
+
 std::shared_ptr<Sample> extractFrames(const Sample& s, std::uint32_t from, std::uint32_t to) {
     const size_t frames = s.frames();
     if (to > frames) to = static_cast<std::uint32_t>(frames);

@@ -235,6 +235,7 @@ int main(int argc, char** argv) {
     }
     const int rate = audioDev.sampleRate();
     gb.setOutputLatencyMs(audioDev.outputLatencyMs());
+    gb.setPreviewLatencyMs(audioDev.outputLatencyMs());
     std::printf("Audio      : %s\n", audioDev.deviceName().c_str());
     std::printf("Modo       : %s%s\n", audioDev.isExclusive() ? "exclusivo" : "compartido",
                 audioDev.usedClient3() ? " (IAudioClient3)" : "");

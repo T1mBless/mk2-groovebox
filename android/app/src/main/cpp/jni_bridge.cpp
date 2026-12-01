@@ -181,6 +181,7 @@ bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
                         " Hz: " + audio->lastError());
     }
     gb->setOutputLatencyMs(audio->outputLatencyMs());
+    gb->setPreviewLatencyMs(audio->outputLatencyMs());
     gb->setXrunSource([audio] { return audio->xruns(); });  // M8: xruns reales de AAudio (cpu.xruns y la prueba de estres)
     // REC IN: la entrada (AAudio) solo se abre al entrar en la pagina REC IN o al armar con fuente INPUT.
     gb->setAudioInput(std::make_shared<mk2::audio::AAudioInput>());
@@ -586,6 +587,28 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleCrop(JNIEnv*, j
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleAudition(JNIEnv*, jobject, jint index) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->sampleAudition(index);
+}
+
+// LIVE CHOP (ver Groovebox::sampleLiveToggle / sampleLiveHit / sampleLiveUndo / sampleSetSnap).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleLiveToggle(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleLiveToggle();
+}
+
+// pad 0..15 del banco; -1 = el primer pad sin marcador.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleLiveHit(JNIEnv*, jobject, jint pad) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleLiveHit(pad);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleLiveUndo(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleLiveUndo();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetSnap(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetSnap(on != JNI_FALSE);
 }
 
 // Picos 0..1 por bloque de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo.
@@ -1292,7 +1315,14 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             j += ",\"amode\":" + jsonStr(e.amode);
             j += std::string(",\"busy\":") + jsonBool(e.busy);
             j += std::string(",\"cropUndo\":") + jsonBool(e.cropUndo);
-            j += std::string(",\"applyUndo\":") + jsonBool(e.applyUndo) + "}";
+            j += std::string(",\"applyUndo\":") + jsonBool(e.applyUndo);
+            j += std::string(",\"snap\":") + jsonBool(e.snap);
+            j += ",\"slicePad\":[";
+            for (size_t i = 0; i < e.slicePad.size(); ++i) j += (i ? "," : "") + std::to_string(e.slicePad[i]);
+            j += "],\"liveCount\":" + std::to_string(e.liveCount);
+            j += std::string(",\"livePlaying\":") + jsonBool(e.livePlaying);
+            j += ",\"playhead\":" + std::to_string(e.playhead);
+            j += std::string(",\"liveUndo\":") + jsonBool(e.liveUndo) + "}";
         }
     }
 
@@ -1437,7 +1467,9 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += ",\"framesPerBurst\":" + std::to_string(a.framesPerBurst());
     j += ",\"bufferSizeFrames\":" + std::to_string(a.bufferSizeFrames());
     j += ",\"callbackFrames\":" + std::to_string(a.bufferFrames());
-    j += ",\"latencyMs\":" + jsonNum(a.outputLatencyMs());
+    const double outLat = a.outputLatencyMs();
+    g.gb->setPreviewLatencyMs(outLat);  // refresco periodico (hilo de control, sin tocar el audio) para LIVE CHOP
+    j += ",\"latencyMs\":" + jsonNum(outLat);
     j += ",\"underruns\":" + std::to_string(a.underruns());
     j += ",\"sharing\":" + jsonStr(a.isExclusive() ? "EXCLUSIVE" : "SHARED");
     j += ",\"lastError\":" + jsonStr(a.lastError());

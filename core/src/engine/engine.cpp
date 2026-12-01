@@ -146,6 +146,7 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
         prevB_ = PrevVoice();
         for (auto& st : prevStuck_) st.reset();
         sPreviewActive_.store(false, std::memory_order_relaxed);
+        sPreviewPos_.store(-1, std::memory_order_relaxed);
     }
     seqRev_ = 0;
     recomputeTps();
@@ -1037,7 +1038,10 @@ void Engine::drainPreview() {
             prevA_.step = prevA_.s->sampleRate > 0 ? static_cast<double>(prevA_.s->sampleRate) / static_cast<double>(rate_) : 1.0;
             prevA_.env = 0.0f;
             prevA_.fadingOut = false;
-            sPreviewStarts_.fetch_add(1, std::memory_order_relaxed);
+            // Publica ya el estado (antes del contador): quien vea el contador nuevo ve tambien activo + cabezal
+            sPreviewActive_.store(true, std::memory_order_relaxed);
+            sPreviewPos_.store(static_cast<int64_t>(c.startF), std::memory_order_relaxed);
+            sPreviewStarts_.fetch_add(1, std::memory_order_release);
         } else {
             retirePreview(std::move(c.s));
         }
@@ -2278,6 +2282,7 @@ void Engine::publishStatus() {
     sSwing_.store(swing_, rx);
     sSeqRev_.store(seqRev_, rx);
     sPreviewActive_.store(prevA_.s != nullptr, rx);
+    sPreviewPos_.store(prevA_.s ? static_cast<int64_t>(prevA_.pos) : -1, rx);
     sBfxActive_.store(static_cast<uint8_t>(beatFx_.last()), rx);
     sBfxMask_.store(beatFx_.activeMask(), rx);
     sBfxPendMask_.store(bfxPendMask_, rx);

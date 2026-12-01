@@ -370,7 +370,10 @@ public:
     void collectPreviewGarbage();
     // Estado publicado por el hilo de audio.
     bool previewActive() const { return sPreviewActive_.load(std::memory_order_relaxed); }
-    uint32_t previewStartCount() const { return sPreviewStarts_.load(std::memory_order_relaxed); }
+    uint32_t previewStartCount() const { return sPreviewStarts_.load(std::memory_order_acquire); }
+    // Cabezal de la preescucha en FRAMES DEL SAMPLE (ya descontado el remuestreo a la frecuencia del motor: es la
+    // posicion de lectura de la voz principal al final del ultimo bloque); -1 si no suena nada. Lo publica process().
+    int64_t previewPlayhead() const { return sPreviewPos_.load(std::memory_order_relaxed); }
     static constexpr float kPreviewGain = 0.5011872f;  // -6 dB
 
     // --- Tap del master y referencia de compas (grabador de samples: fuente RESAMPLE y modo SYNC) ---
@@ -711,6 +714,7 @@ private:
     std::shared_ptr<const Sample> prevStuck_[kPrevStuck];  // basura que no cupo en la cola (se reintenta)
     std::atomic<bool> sPreviewActive_{false};
     std::atomic<uint32_t> sPreviewStarts_{0};
+    std::atomic<int64_t> sPreviewPos_{-1};
     StereoRing tap_;
     std::atomic<bool> tapOn_{false};
     std::atomic<uint32_t> barCount_{0};

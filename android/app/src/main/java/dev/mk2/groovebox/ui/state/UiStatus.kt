@@ -102,7 +102,7 @@ data class MachineInfo(val preset: String = "", val name: String = "") {
 
 /**
  * Bloque `sampleEdit` de statusJson. Con [frames] = 0 el pad no tiene sample. [slices] son los frames de inicio de
- * cada slice; [sel] el slice seleccionado (-1 = ninguno); [chop] es "equal", "trans", "bpm" o "manual"; [amode] "pads" o "new".
+ * cada slice; [sel] el slice seleccionado (-1 = ninguno); [chop] es "equal", "trans", "bpm", "manual" o "live"; [amode] "pads" o "new".
  */
 @androidx.compose.runtime.Immutable
 data class SampleEditInfo(
@@ -127,7 +127,19 @@ data class SampleEditInfo(
     val busy: Boolean = false,
     val cropUndo: Boolean = false,
     val applyUndo: Boolean = false,
+    // LIVE CHOP (chop = "live"): [slicePad] paralelo a [slices] (pad 0..15; el corte 0 = start lleva -1)
+    val snap: Boolean = true,
+    val slicePad: List<Int> = emptyList(),
+    val liveCount: Int = 0,
+    val livePlaying: Boolean = false,
+    val playhead: Int = -1,
+    val liveUndo: Boolean = false,
 ) {
+    val isLive: Boolean get() = chop == "live"
+
+    /** Indice en [slices] del marcador del pad [pad] (0..15) o -1. */
+    fun markerOfPad(pad: Int): Int = (1 until slicePad.size).firstOrNull { slicePad[it] == pad } ?: -1
+
     val hasSample: Boolean get() = frames > 0
     val durationSec: Double get() = if (rate > 0) frames.toDouble() / rate else 0.0
 
@@ -164,6 +176,12 @@ private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
         busy = o.optBoolean("busy"),
         cropUndo = o.optBoolean("cropUndo"),
         applyUndo = o.optBoolean("applyUndo"),
+        snap = o.optBoolean("snap", true),
+        slicePad = o.optJSONArray("slicePad").let { a -> if (a == null) emptyList() else List(a.length()) { a.optInt(it, -1) } },
+        liveCount = o.optInt("liveCount"),
+        livePlaying = o.optBoolean("livePlaying"),
+        playhead = o.optInt("playhead", -1),
+        liveUndo = o.optBoolean("liveUndo"),
     )
 }
 

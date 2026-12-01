@@ -163,7 +163,7 @@ private fun NoSamplePanel(ui: Mk2Ui, info: SampleEditInfo?) {
 // Barra de troceo
 // ---------------------------------------------------------------------------------------------
 
-private val ChopModes = listOf("equal" to "EQUAL", "trans" to "TRANS", "bpm" to "BPM", "manual" to "MANUAL")
+private val ChopModes = listOf("equal" to "EQUAL", "trans" to "TRANS", "bpm" to "BPM", "manual" to "MANUAL", "live" to "LIVE")
 
 @Composable
 private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
@@ -176,8 +176,18 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                 LcdChoice(label, info.chop == id, { chop(mode = id) }, Modifier.weight(1f))
             }
         }
-        Row(Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (info.chop == "manual") {
+        Row(Modifier.fillMaxWidth().height(if (info.isLive) 52.dp else 44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (info.isLive) {
+                // LIVE CHOP: PLAY lanza la región start..end por la preescucha; tocar la onda (o los pads) mientras suena
+                // pone un marcador en el cabezal. El núcleo asigna el siguiente pad libre al tocar la onda.
+                LcdButton(
+                    if (info.livePlaying) "■ STOP" else "PLAY", { ui.cmd { sampleLiveToggle() } },
+                    Modifier.width(190.dp), inverse = info.livePlaying, size = 34.sp,
+                )
+                LcdChoice(if (info.snap) "SNAP ON" else "SNAP OFF", info.snap, { ui.cmd { sampleSetSnap(!info.snap) } }, Modifier.width(150.dp))
+                LcdButton("DESHACER", { ui.cmd { sampleLiveUndo() } }, Modifier.width(150.dp), enabled = info.liveUndo, size = 24.sp)
+                LcdText("MARC ${info.liveCount}/16  TOCA LA ONDA", Modifier.padding(start = 6.dp), size = 22.sp)
+            } else if (info.chop == "manual") {
                 LcdText("MANUAL: DOBLE TOQUE = SLICE · PULSACIÓN LARGA = QUITAR", size = 22.sp)
             } else {
                 LcdChoice("−", false, { chop(count = (info.count - 1).coerceAtLeast(1)) }, Modifier.width(48.dp), size = 28.sp)
@@ -334,6 +344,13 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
         if (c < view.vs || c > view.vs + view.span) view.centerOn(c)
     }
 
+    // LIVE sonando con zoom: la vista sigue al cabezal (se recoloca al acercarse a un borde)
+    LaunchedEffect(info.playhead, info.livePlaying) {
+        if (info.isLive && info.livePlaying && info.playhead >= 0 && view.span < 1f) {
+            val c = info.playhead.toFloat() / frames
+            if (c < view.vs + view.span * 0.1f || c > view.vs + view.span * 0.8f) view.centerOn((c + view.span * 0.3f).coerceAtMost(1f))
+        }
+    }
     Canvas(
         modifier
             .onSizeChanged { widthPx = it.width }
@@ -463,7 +480,11 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                         }
                         else -> {
                             // Toque: sobre un marcador no hace nada; si no, selecciona y escucha el slice o (doble toque) añade uno.
-                            if (target == null) {
+                            if (inf0.isLive && inf0.livePlaying) {
+                                // LIVE sonando: cualquier toque marca el cabezal en el siguiente pad libre (1..16)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                ui.cmd { sampleLiveHit(-1) }
+                            } else if (target == null) {
                                 val f = frameOf(down.position.x)
                                 val now = SystemClock.uptimeMillis()
                                 if (now - lastTapAt <= 350 && abs(down.position.x - lastTapX) < 40.dp.toPx()) {
@@ -474,7 +495,11 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                                     lastTapX = down.position.x
                                     val inf = inf0
                                     val idx = inf.slices.indices.lastOrNull { inf.slices[it] <= f }
-                                    if (idx != null && f < inf.sliceEnd(idx)) ui.cmd { sampleSelectSlice(idx); sampleAudition(idx) }
+                                    if (idx != null && f < inf.sliceEnd(idx)) {
+                                        // En LIVE el slice 0 es start (sin pad) y la audición se pide por pad
+                                        val a = if (inf.isLive) inf.slicePad.getOrElse(idx) { -1 } else idx
+                                        if (a >= 0) ui.cmd { sampleSelectSlice(idx); sampleAudition(a) }
+                                    }
                                 }
                             }
                         }
@@ -539,10 +564,12 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
         slices.forEachIndexed { i, f ->
             val x = xOf(f)
             if (x < -2f || x > w + 2f) return@forEachIndexed
+            // LIVE: el corte 0 es start (lo dibuja su asa) y cada marcador lleva el número de su pad
+            if (info.isLive && info.slicePad.getOrElse(i) { -1 } < 0) return@forEachIndexed
             val onSel = sel in slices.indices && (i == sel || i == sel + 1)
             val lineColor = if (onSel) p.lit else p.ink
             drawLine(lineColor, Offset(x, 0f), Offset(x, h), strokeWidth = 2.dp.toPx())
-            val label = "${i + 1}"
+            val label = if (info.isLive) "${info.slicePad[i] + 1}" else "${i + 1}"
             val tw = (8 + 9 * label.length).dp.toPx()
             val th = 22.dp.toPx()
             val tx = x + 1.dp.toPx()
@@ -563,6 +590,16 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
         }
         handle(xOf(startF), true, "S")
         handle(xOf(endF), false, "E")
+
+        // Cabezal de LIVE: línea gruesa con triángulo arriba, se mueve con cada sondeo.
+        if (info.isLive && info.livePlaying && info.playhead >= 0) {
+            val px = xOf(info.playhead)
+            if (px in 0f..w) {
+                drawLine(p.lit, Offset(px, 0f), Offset(px, h), strokeWidth = 6.dp.toPx())
+                drawLine(p.ink, Offset(px, 0f), Offset(px, h), strokeWidth = 3.dp.toPx())
+                drawRect(p.ink, Offset(px - 6.dp.toPx(), 0f), Size(12.dp.toPx(), 8.dp.toPx()))
+            }
+        }
 
         // Cursor: línea clara bajo una oscura para que se vea sobre el vídeo inverso.
         val cx = xOf(cursorF)
@@ -657,7 +694,9 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
     fun go(delta: Int) {
         if (n <= 0) return
         val idx = if (sel !in 0 until n) (if (delta > 0) 0 else n - 1) else (sel + delta + n) % n
-        ui.cmd { sampleSelectSlice(idx); sampleAudition(idx) }
+        // En LIVE el slice 0 es start (sin pad) y la audición se pide por pad
+        val a = if (info != null && info.isLive) info.slicePad.getOrElse(idx) { -1 } else idx
+        ui.cmd { sampleSelectSlice(idx); if (a >= 0) sampleAudition(a) }
     }
     FKeyRow(
         listOf(
@@ -706,14 +745,16 @@ private fun SliceGrid(ui: Mk2Ui, info: SampleEditInfo?) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 row.forEach { k ->
                     val idx = k - 1
+                    val live = info?.isLive == true
+                    // LIVE: el pad k marca el cabezal si suena la preescucha y, parado, escucha su región
                     HardKey(
                         label = String.format(Locale.US, "%02d", k),
-                        onClick = { ui.cmd { sampleAudition(idx) } },
+                        onClick = { if (live) ui.cmd { sampleLiveHit(idx) } else ui.cmd { sampleAudition(idx) } },
                         modifier = Modifier.weight(1f),
                         height = 52.dp,
                         shadow = 2.dp,
-                        enabled = idx < n,
-                        active = idx == sel,
+                        enabled = if (live) info?.hasSample == true else idx < n,
+                        active = if (live) (info?.markerOfPad(idx) ?: -1).let { it >= 0 && it == sel } else idx == sel,
                     )
                 }
             }
@@ -733,8 +774,12 @@ private fun InfoPanel(info: SampleEditInfo?) {
         LcdText(String.format(Locale.US, "RATE  %.1f kHz", info.rate / 1000.0), size = 26.sp)
         LcdText("CANAL ${info.channels} (${fmtCh(info.channels)})", size = 26.sp)
         LcdText(if (info.bpm > 0) String.format(Locale.US, "BPM   ~%.1f", info.bpm) else "BPM   --", size = 26.sp)
-        LcdText("SLICES ${info.slices.size}", size = 26.sp)
-        if (info.sel in info.slices.indices) {
+        LcdText(if (info.isLive) "MARCADORES ${info.liveCount}" else "SLICES ${info.slices.size}", size = 26.sp)
+        if (info.isLive) {
+            val pad = info.slicePad.getOrElse(info.sel) { -1 }
+            if (pad >= 0) LcdText(String.format(Locale.US, "PAD %d: %.3f s", pad + 1, info.sliceDurationSec(info.sel)), size = 26.sp)
+            else LcdText("SEL --", size = 26.sp)
+        } else if (info.sel in info.slices.indices) {
             LcdText(String.format(Locale.US, "SEL %d: %.3f s", info.sel + 1, info.sliceDurationSec(info.sel)), size = 26.sp)
         } else {
             LcdText("SEL --", size = 26.sp)
