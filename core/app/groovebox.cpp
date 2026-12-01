@@ -43,7 +43,8 @@ std::int64_t nowNs() {
 const char* controlsHelp() {
     return "Controles (MK2, canal 1):\n"
            "  Pads            golpes (con grabacion, note repeat y erase); presion = velocity del repeat\n"
-           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 9 MIXER .. 13 MACH, 14 FX .. 16 AJUSTES); el LCD muestra el mapa\n"
+           "  MODE (mantenido) + pad  cambia de pagina (1 MAIN .. 9 MIXER .. 13 MACH, 14 FX, 15 BEAT FX, 16 AJUSTES); el LCD muestra el mapa\n"
+           "  SHIFT + MODE + pad 1  proyecto nuevo en blanco (con cambios sin guardar pide confirmacion con el jog)\n"
            "  MAIN / BROWSE / PROGRAM SELECT  van a su pagina; PAD MUTE alterna el modo mute\n"
            "  BROWSE          jog = mueve (SHIFT o jog pulsado +-8); pulsar jog (al soltar) = entra / carga en el pad / pide LOAD? (2a pulsacion\n"
            "                  carga el proyecto); SHIFT + pulsar jog = preescucha on/off; < > = carpeta padre / entra;\n"
@@ -63,7 +64,8 @@ const char* controlsHelp() {
            "  16 LEVELS       los 16 pads tocan el ultimo pad variando VEL / TUNE / FILTER / DECAY;\n"
            "                  SHIFT + 16 LEVELS recorre el tipo\n"
            "  LOCATE / << / >>  al inicio / un compas atras / un compas adelante\n"
-           "  Boton del strip recorre TUNE -> VOL -> FOCO -> FILTER -> PITCH (que controla el strip)\n"
+           "  Boton del strip recorre AUTO -> TUNE -> VOL -> FILTER -> PITCH -> FX -> THROW (que controla el strip);\n"
+           "                  en FX, SHIFT + tocar el strip en MIXER / FX asigna el campo con foco\n"
            "  BANK A-E/B-F/C-G/D-H  banco A-D; con SHIFT, E-H\n"
            "  FULL LEVEL      velocity fija 127\n"
            "  PLAY / PLAY START / STOP / RECORD / OVERDUB  transporte (como siempre)\n"
@@ -78,13 +80,13 @@ const char* controlsHelp() {
 
 const char* modeId(Mode m) {
     static const char* const n[kModeCount] = {"main",  "sample", "recin",     "browse",   "program", "seq",     "step",
-                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings", "machine", "fx"};
+                                              "song",  "mixer",  "padmute", "trackmute", "nextseq", "settings", "machine", "fx", "beatfx"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "main";
 }
 const char* modeTitle(Mode m) {
     static const char* const n[kModeCount] = {"MAIN", "SAMPLE", "REC IN",   "BROWSE",     "PROGRAM",  "SEQ EDIT", "STEP SEQ",
-                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS", "MACHINE", "FX"};
+                                              "SONG", "MIXER",  "PAD MUTE", "TRACK MUTE", "NEXT SEQ", "SETTINGS", "MACHINE", "FX", "BEAT FX"};
     const int i = static_cast<int>(m);
     return i >= 0 && i < kModeCount ? n[i] : "MAIN";
 }
@@ -103,8 +105,41 @@ const char* stripModeId(StripMode m) {
         case StripMode::Focus: return "focus";
         case StripMode::Filter: return "filter";
         case StripMode::Pitch: return "pitch";
+        case StripMode::Fx: return "fx";
+        case StripMode::Throw: return "throw";
+        case StripMode::Auto: return "auto";
     }
     return "tune";
+}
+
+int beatFxFamily(int pad) {
+    static const int fam[16] = {0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7};
+    return pad >= 0 && pad < 16 ? fam[pad] : 0;
+}
+const char* beatFxCtlLabel(int pad) {
+    switch (beatFxForPad(pad)) {
+        case BeatFxId::TapeStop: return "DURATION";
+        case BeatFxId::Scratch: return "POSITION";
+        case BeatFxId::Gate8:
+        case BeatFxId::Gate16: return "DEPTH";
+        case BeatFxId::DjFilter: return "CUTOFF";
+        case BeatFxId::EchoOut: return "FEEDBACK";
+        case BeatFxId::Crush: return "AMOUNT";
+        default: return "WET";
+    }
+}
+int beatFxQuantTicks(int q) {
+    switch (q) {
+        case 1: return static_cast<int>(kPpq / 4);   // 1/16
+        case 2: return static_cast<int>(kPpq / 2);   // 1/8
+        case 3: return static_cast<int>(kPpq);       // 1/4
+        case 4: return static_cast<int>(kTicksPerBar);
+        default: return 0;
+    }
+}
+const char* beatFxQuantName(int q) {
+    static const char* const n[5] = {"OFF", "1/16", "1/8", "1/4", "BAR"};
+    return n[q >= 0 && q < 5 ? q : 0];
 }
 const char* levels16TypeId(Levels16Type t) {
     switch (t) {
@@ -327,6 +362,10 @@ constexpr int kPreviewDebounceMs = 150;
 constexpr int kMaxLoadSeconds = 300;  // limite de carga: 5 minutos de audio
 constexpr std::int64_t kAutosaveNs = 60 * kSec;
 constexpr std::int64_t kConfirmNs = 10 * kSec;
+// LEDs bicolor de los botones de banco: banco A-D = primer color (blanco esperado), E-H = segundo (rojo esperado).
+// Pendiente de confirmar en hardware: si los colores salen al reves, intercambiar.
+constexpr int kBankLedLow = 2;
+constexpr int kBankLedHigh = 4;
 
 std::string upperAscii(std::string s) {
     for (char& c : s)
@@ -427,8 +466,30 @@ struct SeState {
 };
 constexpr int kSeCountMin = 2, kSeCountMax = 64;
 
+// Destino del touch strip en modo FX (M7 §4b). kind 0 = ninguno.
+//   1 parametro de FX: a = cadena, b = slot, c = indice (0..3 = p1..p4, 4 = mix)
+//   2 retorno de AUX (a = 0..3)   3 vol de programa (a = banco)   4 vol master
+//   5 vol de pad (a = slot)   6 pan de pad (a = slot)   7 envio de pad (a = slot, b = aux)
+//   8 EQ de pad (a = slot, b = banda: 0 LOW, 1 MID, 2 MID Hz, 3 HIGH)
+struct StripTgt {
+    int kind = 0, a = 0, b = 0, c = 0;
+};
+constexpr int kTgFxParam = 1, kTgAuxRet = 2, kTgPgmVol = 3, kTgMasterVol = 4, kTgPadVol = 5, kTgPadPan = 6, kTgPadSend = 7,
+              kTgPadEq = 8;
+// Rampa de vuelta (SPRING y THROW): cada elemento lleva su destino y los valores nativos de origen y destino.
+struct RampItem {
+    StripTgt t;
+    float from = 0.0f, to = 0.0f;
+};
+struct ThrowSaved {
+    int slot = 0, aux = 0;
+    float prior = 0.0f;
+};
+constexpr std::int64_t kSpringMs = 150, kThrowMs = 100;
+
 struct ConfirmState {
-    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad), 5 apply, 6 crop
+    int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad), 5 apply, 6 crop,
+                   // 7..10 secuencias, 11 proyecto nuevo
     int slot = -1, arg = 0;
     std::string id, text;
     std::int64_t until = 0;
@@ -474,7 +535,7 @@ struct RecUndo {
     Rgb hue;
 };
 
-enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop, Export };
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop, Export, New };
 struct Job {
     JobKind kind = JobKind::List;
     std::string id, name;
@@ -548,9 +609,9 @@ struct Ctl {
     int volDb = 0;
     // Paginas y pads
     Mode mode = Mode::Main, prevMode = Mode::Main;
-    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune; MIXER: vol)
+    std::array<int, kModeCount> focus{{0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0}};  // por pagina (PROGRAM: Tune; MIXER: pan, porque el strip AUTO ya mueve el vol)
     int selectedSlot = 0;
-    StripMode strip = StripMode::Tune;
+    StripMode strip = StripMode::Auto;
     bool levels16 = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int levelsSlot = 0;
@@ -600,6 +661,28 @@ struct Ctl {
     int songCur = 0;                                   // paso en edicion
     std::array<int, 6> recent{{-1, -1, -1, -1, -1, -1}};  // ultimos slots tocados, el mas reciente primero
     std::string exportPath;
+    // BEAT FX (M7 §4)
+    int bfQuant = 1;            // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
+    bool bfLatch = false;
+    float bfWet = 1.0f;         // 0..1
+    std::vector<int> bfHeld;    // pila de pads (1..15) mantenidos; el ultimo manda
+    int bfLatched = -1;         // pad enganchado (latch)
+    int bfReq = -1;             // ultimo pad pedido al Engine (para el "pendiente" de la UI)
+    float bfCtlX = 0.5f;
+    // Touch strip FX / THROW (M7 §4b)
+    StripTgt stripTarget;
+    bool stripSpring = false;
+    int throwAux = 1;                       // 0..3 (A..D), por defecto B
+    bool autoRefValid = false;              // AUTO relativo: referencia del toque actual (posicion y valor al tocar)
+    double autoRefX = 0.0;
+    float autoRefVal = 0.0f;
+    int autoRefKey = -1;                    // canal / slot al que pertenece la referencia (si cambia, se vuelve a tomar)
+    bool stripLearnTouch = false;           // el toque actual es SHIFT + toque (asignar): sus posiciones se ignoran
+    bool fxTouching = false;                // modo FX: hay un valor "de antes" guardado para SPRING
+    float fxBefore = 0.0f;
+    std::vector<ThrowSaved> throwSaved;     // THROW: valores de envio de antes de tocar
+    std::vector<RampItem> ramp;             // vuelta en curso
+    std::int64_t rampT0 = 0, rampDur = 0;
 };
 
 // Estado del hilo de UI. Protegido por Impl::uiMu.
@@ -650,6 +733,9 @@ struct PageSnap {
     PadParams selParams;
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
+    int bfActive = -1, bfPending = -1;  // BEAT FX: pads (0..15) que suena / espera
+    bool stripFxValid = false;          // modo FX con destino: los LEDs del strip muestran su valor
+    double stripFxNorm = 0.0;
     Rgb stepHue;          // color del pad en edicion de STEP
     std::string confirm;  // texto de la confirmacion pendiente ("" = ninguna)
     BrowseLcd bl;
@@ -1111,6 +1197,7 @@ struct Groovebox::Impl {
         if (m == ctl.mode) return;
         if (ctl.mode == Mode::Browse) brLeaveLocked();
         if (ctl.mode == Mode::SampleEdit) engine.previewStop();  // la audicion de slices acaba al salir de la pagina
+        if (ctl.mode == Mode::BeatFx) bfLeaveLocked();           // lo mantenido se para; lo enganchado sigue
         const bool wasRec = ctl.mode == Mode::RecIn;
         ctl.prevMode = ctl.mode;
         ctl.mode = m;
@@ -1427,6 +1514,343 @@ struct Groovebox::Impl {
         else setVolDb(static_cast<int>(std::lround(db)));
     }
 
+    // ---- BEAT FX (M7 §4) ----
+    // Efectos cuyo strip es el wet (el resto usa el strip como ctl propio: duracion, posicion, profundidad...).
+    static bool bfCtlIsWet(BeatFxId id) {
+        switch (id) {
+            case BeatFxId::Rep4: case BeatFxId::Rep8: case BeatFxId::Rep16: case BeatFxId::Rep32: case BeatFxId::Rep16T:
+            case BeatFxId::Rev: case BeatFxId::Half: case BeatFxId::Chop: return true;
+            default: return false;
+        }
+    }
+    void bfStartLocked(int pad) {
+        ctl.bfReq = pad;
+        engine.beatFxStart(beatFxForPad(pad), beatFxQuantTicks(ctl.bfQuant));
+    }
+    void bfStopLocked() {
+        ctl.bfReq = -1;
+        engine.beatFxStop();
+    }
+    void bfPadDownLocked(int pad) {
+        if (pad < 0 || pad > 15) return;
+        if (pad == 0) {  // OFF: suelta todo (mantenidos y enganchado)
+            ctl.bfHeld.clear();
+            ctl.bfLatched = -1;
+            bfStopLocked();
+            return;
+        }
+        if (std::find(ctl.bfHeld.begin(), ctl.bfHeld.end(), pad) != ctl.bfHeld.end()) return;  // ya pulsado
+        ctl.bfHeld.push_back(pad);
+        if (ctl.bfLatch) {
+            if (ctl.bfLatched == pad) {  // el mismo pad lo suelta
+                ctl.bfLatched = -1;
+                bfStopLocked();
+            } else {
+                ctl.bfLatched = pad;
+                bfStartLocked(pad);
+            }
+        } else {
+            bfStartLocked(pad);
+        }
+    }
+    void bfPadUpLocked(int pad) {
+        const auto it = std::find(ctl.bfHeld.begin(), ctl.bfHeld.end(), pad);
+        if (it == ctl.bfHeld.end()) return;
+        ctl.bfHeld.erase(it);
+        if (ctl.bfLatch) return;  // enganchado: soltar el pad no hace nada
+        if (!ctl.bfHeld.empty()) bfStartLocked(ctl.bfHeld.back());  // vuelve al anterior que siga pulsado
+        else bfStopLocked();
+    }
+    void bfSetQuantLocked(int i) { ctl.bfQuant = std::min(std::max(i, 0), 4); }
+    void bfSetLatchLocked(bool on) {
+        if (on == ctl.bfLatch) return;
+        if (!ctl.bfHeld.empty() || ctl.bfLatched >= 0) bfStopLocked();  // cambiar de modo suelta el efecto
+        ctl.bfHeld.clear();
+        ctl.bfLatched = -1;
+        ctl.bfLatch = on;
+    }
+    void bfSetWetLocked(float w) {
+        ctl.bfWet = !(w > 0.0f) ? 0.0f : (w > 1.0f ? 1.0f : w);
+        engine.setBeatFxWet(ctl.bfWet);
+    }
+    // Strip en BEAT FX: siempre a ctl y, con un efecto cuyo strip es el wet, tambien al wet.
+    void bfCtlLocked(float x, bool touching) {
+        x = !(x > 0.0f) ? 0.0f : (x > 1.0f ? 1.0f : x);
+        ctl.bfCtlX = x;
+        engine.setBeatFxCtl(x, touching);
+        if (touching && ctl.bfReq >= 0 && bfCtlIsWet(beatFxForPad(ctl.bfReq))) bfSetWetLocked(x);
+    }
+    // Salir del modo: lo enganchado sigue sonando; lo mantenido se para (los pads soltados despues ya no cuentan).
+    void bfLeaveLocked() {
+        const bool held = !ctl.bfHeld.empty();
+        ctl.bfHeld.clear();
+        if (held && ctl.bfLatched < 0) bfStopLocked();
+    }
+    // Proyecto nuevo / cargado: BEAT FX parado y sin pads mantenidos.
+    void bfResetLocked() {
+        ctl.bfHeld.clear();
+        ctl.bfLatched = -1;
+        bfStopLocked();
+    }
+    void beatFxFields(std::vector<Field>& f) {
+        {
+            Field x = mk("quant", "Quant", beatFxQuantName(ctl.bfQuant));
+            x.adjust = [this](int d, Gran g) { bfSetQuantLocked(ctl.bfQuant + enumStep(d, g)); };
+            x.setDefault = [this] { bfSetQuantLocked(1); };
+            x.norm = [this](double v) { bfSetQuantLocked(std::min(4, static_cast<int>(v * 5))); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("latch", "Latch", ctl.bfLatch ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { bfSetLatchLocked(d > 0); };
+            x.setDefault = [this] { bfSetLatchLocked(false); };
+            x.enter = [this] { bfSetLatchLocked(!ctl.bfLatch); };
+            x.norm = [this](double v) { bfSetLatchLocked(v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("wet", "Wet", fmt("%.0f%%", static_cast<double>(ctl.bfWet) * 100.0));
+            x.adjust = [this](int d, Gran g) {
+                const int pc = static_cast<int>(std::lround(ctl.bfWet * 100.0f)) + d * pick(g, 5, 1, 25);
+                bfSetWetLocked(static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
+            };
+            x.setDefault = [this] { bfSetWetLocked(1.0f); };
+            x.norm = [this](double v) { bfSetWetLocked(static_cast<float>(std::round(v * 100.0) / 100.0)); };
+            f.push_back(std::move(x));
+        }
+    }
+
+    // ---- Touch strip asignable (FX) y THROW (M7 §4b) ----
+    bool tgValid(const StripTgt& t) const {
+        switch (t.kind) {
+            case kTgFxParam: return t.a >= 0 && t.a < kChains && t.b >= 0 && t.b < chainSlots(t.a) && t.c >= 0 && t.c <= kFxParams;
+            case kTgAuxRet: return t.a >= 0 && t.a < kAux;
+            case kTgPgmVol: return t.a >= 0 && t.a < kBanks;
+            case kTgMasterVol: return true;
+            case kTgPadVol:
+            case kTgPadPan: return t.a >= 0 && t.a < kSlots;
+            case kTgPadSend: return t.a >= 0 && t.a < kSlots && t.b >= 0 && t.b < kAux;
+            case kTgPadEq: return t.a >= 0 && t.a < kSlots && t.b >= 0 && t.b <= 3;
+            default: return false;
+        }
+    }
+    // Valor nativo del destino (dB, -1..1, 0..1, Hz...).
+    float tgGet(const StripTgt& t) const {
+        switch (t.kind) {
+            case kTgFxParam: return t.c == kFxParams ? ctl.mx.fxc[t.a][t.b].mix : ctl.mx.fxc[t.a][t.b].p[t.c];
+            case kTgAuxRet: return ctl.mx.auxRet[t.a];
+            case kTgPgmVol: return ctl.mx.pgmVol[t.a];
+            case kTgMasterVol: return static_cast<float>(ctl.volDb);
+            case kTgPadVol: return padParams[static_cast<size_t>(t.a)].gainDb;
+            case kTgPadPan: return padParams[static_cast<size_t>(t.a)].pan;
+            case kTgPadSend: return padParams[static_cast<size_t>(t.a)].send[t.b];
+            case kTgPadEq: {
+                const PadParams& q = padParams[static_cast<size_t>(t.a)];
+                return t.b == 0 ? q.eqLowDb : (t.b == 1 ? q.eqMidDb : (t.b == 2 ? q.eqMidHz : q.eqHighDb));
+            }
+            default: return 0.0f;
+        }
+    }
+    // Mismos caminos que los campos (proyecto, dirty y undo se comportan igual).
+    void tgSet(const StripTgt& t, float v) {
+        switch (t.kind) {
+            case kTgFxParam: setFxParamLocked(t.a, t.b, t.c, v); break;
+            case kTgAuxRet: auxReturnLocked(t.a, v); break;
+            case kTgPgmVol: pgmVolLocked(t.a, v); break;
+            case kTgMasterVol: setVolDb(static_cast<int>(std::lround(v))); break;
+            case kTgPadVol: mixVolLocked(t.a, v); break;
+            case kTgPadPan: mixPanLocked(t.a, v); break;
+            case kTgPadSend: mixSendLocked(t.a, t.b, v); break;
+            case kTgPadEq: mixEqLocked(t.a, t.b, v); break;
+            default: break;
+        }
+    }
+    float tgFromNorm(const StripTgt& t, double x) const {
+        x = std::min(std::max(x, 0.0), 1.0);
+        switch (t.kind) {
+            case kTgFxParam:
+            case kTgPadSend: return static_cast<float>(x);
+            case kTgAuxRet:
+            case kTgPgmVol:
+            case kTgPadVol: return static_cast<float>(std::round(-60.0 + x * 66.0));
+            case kTgMasterVol: return static_cast<float>(std::round(-40.0 + x * 46.0));
+            case kTgPadPan: return static_cast<float>(std::round(-50.0 + x * 100.0) / 50.0);
+            case kTgPadEq:
+                if (t.b == 2) return static_cast<float>(200.0 * std::pow(40.0, x));
+                return static_cast<float>(std::round((-15.0 + x * 30.0) * 2.0) / 2.0);
+            default: return 0.0f;
+        }
+    }
+    double tgToNorm(const StripTgt& t) const {
+        const double v = tgGet(t);
+        double x = 0.0;
+        switch (t.kind) {
+            case kTgFxParam:
+            case kTgPadSend: x = v; break;
+            case kTgAuxRet:
+            case kTgPgmVol:
+            case kTgPadVol: x = (v + 60.0) / 66.0; break;
+            case kTgMasterVol: x = (v + 40.0) / 46.0; break;
+            case kTgPadPan: x = (v + 1.0) / 2.0; break;
+            case kTgPadEq: x = t.b == 2 ? std::log(std::max(v, 200.0) / 200.0) / std::log(40.0) : (v + 15.0) / 30.0; break;
+            default: break;
+        }
+        return std::min(std::max(x, 0.0), 1.0);
+    }
+    std::string tgText(const StripTgt& t) const {
+        if (!tgValid(t)) return std::string();
+        static const char* const eq[4] = {"EQ LOW", "EQ MID", "EQ FREQ", "EQ HIGH"};
+        switch (t.kind) {
+            case kTgFxParam: {
+                const FxParams& fp = ctl.mx.fxc[t.a][t.b];
+                std::string nm = t.c == kFxParams ? std::string("MIX") : upperAscii(fxParamName(fp.type, t.c));
+                if (nm.empty()) nm = "P" + std::to_string(t.c + 1);
+                return chainLabel(t.a) + (t.b > 0 ? " " + std::to_string(t.b + 1) : std::string()) + " " + nm;
+            }
+            case kTgAuxRet: return chainLabel(kChainAux0 + t.a) + " RET";
+            case kTgPgmVol: return chainLabel(kChainPgm0 + t.a) + " VOL";
+            case kTgMasterVol: return "MASTER VOL";
+            case kTgPadVol: return chainLabel(t.a) + " VOL";
+            case kTgPadPan: return chainLabel(t.a) + " PAN";
+            case kTgPadSend: return chainLabel(t.a) + " SEND " + static_cast<char>('A' + t.b);
+            case kTgPadEq: return chainLabel(t.a) + " " + eq[t.b];
+            default: return std::string();
+        }
+    }
+    // Campo con foco de MIXER o FX -> destino asignable (false si no es numerico).
+    bool tgFromFocus(StripTgt& out) {
+        out = StripTgt();
+        if (ctl.mode != Mode::Mixer && ctl.mode != Mode::Fx) return false;
+        const auto f = buildFields(ctl.mode);
+        const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
+        if (i < 0 || i >= static_cast<int>(f.size())) return false;
+        const std::string& id = f[static_cast<size_t>(i)].id;
+        if (ctl.mode == Mode::Mixer) {
+            const int s = ctl.selectedSlot;
+            if (id == "vol") out = {kTgPadVol, s, 0, 0};
+            else if (id == "pan") out = {kTgPadPan, s, 0, 0};
+            else if (id == "snda" || id == "sndb" || id == "sndc" || id == "sndd") out = {kTgPadSend, s, id[3] - 'a', 0};
+            else if (id == "eqlo") out = {kTgPadEq, s, 0, 0};
+            else if (id == "eqmid") out = {kTgPadEq, s, 1, 0};
+            else if (id == "eqfrq") out = {kTgPadEq, s, 2, 0};
+            else if (id == "eqhi") out = {kTgPadEq, s, 3, 0};
+        } else {
+            const int chain = fxChainLocked(), sl = fxSlotLocked();
+            const FxParams& fp = ctl.mx.fxc[chain][sl];
+            if (id.size() == 2 && id[0] == 'p' && id[1] >= '1' && id[1] <= '4') {
+                const int k = id[1] - '1';
+                if (fp.type != FxType::Off && fxParamName(fp.type, k)[0] != 0) out = {kTgFxParam, chain, sl, k};
+            } else if (id == "mix") {
+                if (fp.type != FxType::Off) out = {kTgFxParam, chain, sl, kFxParams};
+            } else if (id == "ret") {
+                if (chain < kChainPgm0) out = {kTgPadVol, chain, 0, 0};
+                else if (chain < kChainAux0) out = {kTgPgmVol, chain - kChainPgm0, 0, 0};
+                else if (chain < kChainMaster) out = {kTgAuxRet, chain - kChainAux0, 0, 0};
+                else out = {kTgMasterVol, 0, 0, 0};
+            }
+        }
+        return out.kind != 0;
+    }
+    // SHIFT + tocar el strip en MIXER / FX: asigna el campo con foco y pasa el strip a FX.
+    void stripLearnLocked() {
+        StripTgt t;
+        if (!tgFromFocus(t)) {
+            say("STRIP: NO ASIGNABLE");
+            return;
+        }
+        finishRampLocked();
+        ctl.fxTouching = false;
+        ctl.stripTarget = t;
+        ctl.strip = StripMode::Fx;
+        ctl.lastCutMsg.clear();
+        say("STRIP: " + tgText(t));
+    }
+    // ---- Rampas de vuelta (SPRING 150 ms, THROW 100 ms): las avanza el tick de control (UI o trabajador), nunca el audio ----
+    void startRampLocked(std::vector<RampItem> items, std::int64_t ms) {
+        finishRampLocked();
+        if (items.empty()) return;
+        ctl.ramp = std::move(items);
+        ctl.rampT0 = clock();
+        ctl.rampDur = ms * kMs;
+        rampOn = true;
+    }
+    void finishRampLocked() {
+        for (const RampItem& r : ctl.ramp) tgSet(r.t, r.to);
+        ctl.ramp.clear();
+        rampOn = false;
+    }
+    void rampTickLocked(std::int64_t now) {
+        if (ctl.ramp.empty()) {
+            rampOn = false;
+            return;
+        }
+        const double f = ctl.rampDur > 0 ? static_cast<double>(now - ctl.rampT0) / static_cast<double>(ctl.rampDur) : 1.0;
+        if (f >= 1.0) {
+            finishRampLocked();
+            return;
+        }
+        for (const RampItem& r : ctl.ramp) tgSet(r.t, r.from + (r.to - r.from) * static_cast<float>(std::max(f, 0.0)));
+    }
+    // Se suelta el dedo del strip (o se cambia de modo / se desconecta): vuelven SPRING y THROW, y BEAT FX deja de "tocar".
+    void stripReleaseLocked() {
+        if (ctl.mode == Mode::BeatFx) engine.setBeatFxCtl(ctl.bfCtlX, false);
+        if (ctl.fxTouching) {
+            ctl.fxTouching = false;
+            if (ctl.stripSpring && tgValid(ctl.stripTarget)) {
+                RampItem r;
+                r.t = ctl.stripTarget;
+                r.from = tgGet(r.t);
+                r.to = ctl.fxBefore;
+                startRampLocked({r}, kSpringMs);
+            }
+        }
+        if (!ctl.throwSaved.empty()) {
+            std::vector<RampItem> items;
+            for (const ThrowSaved& ts : ctl.throwSaved) {
+                RampItem r;
+                r.t = StripTgt{kTgPadSend, ts.slot, ts.aux, 0};
+                r.from = tgGet(r.t);
+                r.to = ts.prior;
+                items.push_back(r);
+            }
+            ctl.throwSaved.clear();
+            startRampLocked(std::move(items), kThrowMs);
+        }
+    }
+    void stripFxApplyLocked(double x) {
+        if (!tgValid(ctl.stripTarget)) return;
+        if (!ctl.fxTouching) {
+            finishRampLocked();
+            ctl.fxTouching = true;
+            ctl.fxBefore = tgGet(ctl.stripTarget);
+        }
+        tgSet(ctl.stripTarget, tgFromNorm(ctl.stripTarget, x));
+        showStripPos(static_cast<int>(std::lround(tgToNorm(ctl.stripTarget) * 8.0)), 1);
+    }
+    void stripThrowApplyLocked(double x) {
+        const int aux = std::min(std::max(ctl.throwAux, 0), kAux - 1);
+        std::vector<int> slots;
+        if (shift.load()) {
+            for (int i = 0; i < kPadsPerBank; ++i) slots.push_back(bank.load() * kPadsPerBank + i);
+        } else {
+            slots.push_back(ctl.selectedSlot);
+        }
+        for (int s : slots) {
+            bool known = false;
+            for (const ThrowSaved& ts : ctl.throwSaved)
+                if (ts.slot == s && ts.aux == aux) known = true;
+            if (known) continue;
+            if (ctl.throwSaved.empty()) finishRampLocked();
+            ThrowSaved ts;
+            ts.slot = s;
+            ts.aux = aux;
+            ts.prior = padParams[static_cast<size_t>(s)].send[aux];
+            ctl.throwSaved.push_back(ts);
+        }
+        for (int s : slots) mixSendLocked(s, aux, static_cast<float>(x));
+        showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
+    }
+
     // Pagina MIXER: canal (el pad seleccionado) con vol, pan, 4 envios, EQ de 3 bandas, mute y solo.
     void mixerFields(std::vector<Field>& f) {
         const int s = ctl.selectedSlot;
@@ -1510,6 +1934,21 @@ struct Groovebox::Impl {
             x.setDefault = [this, s] { setSoloLocked(s, false); };
             x.enter = [this, s] { setSoloLocked(s, !ctl.solo[static_cast<size_t>(s)]); };
             x.norm = [this, s](double v) { setSoloLocked(s, v >= 0.5); };
+            f.push_back(std::move(x));
+        }
+        {  // SPRING del strip FX: al soltar, el destino vuelve a su valor de antes (M7 §4b)
+            Field x = mk("spring", "Spring", ctl.stripSpring ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { ctl.stripSpring = d > 0; };
+            x.setDefault = [this] { ctl.stripSpring = false; };
+            x.enter = [this] { ctl.stripSpring = !ctl.stripSpring; };
+            x.norm = [this](double v) { ctl.stripSpring = v >= 0.5; };
+            f.push_back(std::move(x));
+        }
+        {  // AUX destino del THROW (A..D)
+            Field x = mk("throw", "Throw", std::string(1, static_cast<char>('A' + std::min(std::max(ctl.throwAux, 0), kAux - 1))));
+            x.adjust = [this](int d, Gran g) { ctl.throwAux = std::min(std::max(ctl.throwAux + enumStep(d, g), 0), kAux - 1); };
+            x.setDefault = [this] { ctl.throwAux = 1; };
+            x.norm = [this](double v) { ctl.throwAux = std::min(kAux - 1, static_cast<int>(v * kAux)); };
             f.push_back(std::move(x));
         }
     }
@@ -4006,6 +4445,7 @@ struct Groovebox::Impl {
         else if (m == Mode::Machine) machineFields(f);
         else if (m == Mode::Mixer) mixerFields(f);
         else if (m == Mode::Fx) fxFields(f);
+        else if (m == Mode::BeatFx) beatFxFields(f);
         else if (m == Mode::SampleEdit) sampleFields(f);
         else if (m == Mode::RecIn) recFields(f);
         else if (m == Mode::SeqEdit) seqFields(f);
@@ -4156,7 +4596,44 @@ struct Groovebox::Impl {
     }
     void stripApply(int pos14) {
         const double x = std::min(std::max(static_cast<double>(pos14) / static_cast<double>(kStripMax), 0.0), 1.0);
-        if (ctl.tuneHeld || ctl.strip == StripMode::Tune) {
+        if (ctl.stripLearnTouch) return;  // el toque con SHIFT asigna el destino: no mueve nada
+        if (ctl.mode == Mode::BeatFx) {   // BEAT FX: el strip va siempre al ctl del efecto
+            bfCtlLocked(static_cast<float>(x), true);
+            showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
+            return;
+        }
+        // AUTO: contextual por pagina (el resto de modos del strip mandan en todas las paginas)
+        StripMode sm = ctl.strip;
+        if (sm == StripMode::Auto && !ctl.tuneHeld) {
+            if (ctl.mode == Mode::Mixer) {  // vol del canal seleccionado, RELATIVO: sin salto al tocar (todo el strip = 36 dB)
+                const int sl = ctl.selectedSlot;
+                if (!ctl.autoRefValid || ctl.autoRefKey != sl) {
+                    ctl.autoRefValid = true;
+                    ctl.autoRefKey = sl;
+                    ctl.autoRefX = x;
+                    ctl.autoRefVal = padParams[static_cast<size_t>(sl)].gainDb;
+                }
+                mixVolLocked(sl, ctl.autoRefVal + static_cast<float>((x - ctl.autoRefX) * 36.0));
+                showStripPos(static_cast<int>(std::lround((padParams[static_cast<size_t>(sl)].gainDb + 60.0f) / 66.0f * 8.0f)), 1);
+                return;
+            }
+            if (ctl.mode == Mode::Fx) {  // mix del slot activo, relativo (todo el strip = 0..100 %)
+                const int chain = fxChainLocked(), slt = fxSlotLocked();
+                if (ctl.mx.fxc[chain][slt].type == FxType::Off) return;
+                const int key = chain * 8 + slt;
+                if (!ctl.autoRefValid || ctl.autoRefKey != key) {
+                    ctl.autoRefValid = true;
+                    ctl.autoRefKey = key;
+                    ctl.autoRefX = x;
+                    ctl.autoRefVal = ctl.mx.fxc[chain][slt].mix;
+                }
+                setFxParamLocked(chain, slt, kFxParams, ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX));
+                showStripPos(static_cast<int>(std::lround(ctl.mx.fxc[chain][slt].mix * 8.0f)), 1);
+                return;
+            }
+            sm = ctl.mode == Mode::SampleEdit ? StripMode::Focus : StripMode::Tune;
+        }
+        if (ctl.tuneHeld || sm == StripMode::Tune) {
             const float semis = stripToSemis(pos14);
             setTune(ctl.selectedSlot, semis);
             const int st = static_cast<int>(std::lround(semis));
@@ -4166,11 +4643,11 @@ struct Groovebox::Impl {
                 std::snprintf(b, sizeof b, "TUNE %+d st", st);
                 say(b);
             }
-        } else if (ctl.strip == StripMode::Vol) {
+        } else if (sm == StripMode::Vol) {
             const int db = static_cast<int>(std::lround(-40.0 + x * 46.0));
             if (db != ctl.volDb) setVolDb(db);
             showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
-        } else if (ctl.strip == StripMode::Filter) {
+        } else if (sm == StripMode::Filter) {
             // Corte del pad seleccionado (40 Hz .. 18 kHz, log); si el filtro estaba en OFF pasa a LP.
             const double hz = stripToCutoffHz(x);
             const int sl = ctl.selectedSlot;
@@ -4187,7 +4664,7 @@ struct Groovebox::Impl {
                 say(m);
             }
             showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
-        } else if (ctl.strip == StripMode::Pitch) {
+        } else if (sm == StripMode::Pitch) {
             // Relativo al primer contacto: +-2 semitonos (fino con SHIFT: +-0,5). Al soltar vuelve a 0.
             if (!ctl.stripTouch) {
                 ctl.stripTouch = true;
@@ -4212,6 +4689,10 @@ struct Groovebox::Impl {
                 ctl.bendSlot = sl;
             }
             showStripPos(static_cast<int>(std::lround(4.0 + bend / range * 4.0)), 2);
+        } else if (sm == StripMode::Fx) {
+            stripFxApplyLocked(x);
+        } else if (sm == StripMode::Throw) {
+            stripThrowApplyLocked(x);
         } else {
             std::vector<Field> f;
             const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
@@ -4235,7 +4716,15 @@ struct Groovebox::Impl {
         if (ctl.modeHeld) {  // el mapa de modos: los pads no suenan ni se graban
             ctl.modeUsed = true;
             Mode m;
+            if (shift.load() && p == 0) {  // SHIFT + MODE + pad 1: proyecto nuevo (con confirmacion si hay cambios)
+                askNewLocked();
+                return false;
+            }
             if (lcdc::modeFromPad(p, m)) setModeLocked(m);
+            return false;
+        }
+        if (ctl.mode == Mode::BeatFx) {  // BEAT FX: los pads disparan efectos, no samples
+            bfPadDownLocked(p);
             return false;
         }
         if (ctl.copyHeld) {
@@ -4300,7 +4789,10 @@ struct Groovebox::Impl {
                 if (e.pressed) return padPress(e, it);
                 {
                     const int slot = padSlot[static_cast<size_t>(e.pad)].exchange(-1);
-                    if (slot < 0) return false;
+                    if (slot < 0) {
+                        if (ctl.mode == Mode::BeatFx) bfPadUpLocked(e.pad);
+                        return false;
+                    }
                     engine.padUp(slot, clock());
                     it.slot = slot;
                 }
@@ -4375,7 +4867,20 @@ struct Groovebox::Impl {
         if (b == Button::TOUCH_STRIP_TOUCH) {  // nota 78: el dedo toca / suelta el strip
             ctl.stripTouch = e.pressed;
             ctl.pitchRefValid = false;
-            if (!e.pressed) releaseBend();  // PITCH: al soltar vuelve a 0
+            ctl.autoRefValid = false;  // AUTO relativo: cada toque toma su propia referencia
+            if (e.pressed) {
+                // SHIFT + tocar asigna el destino (en THROW, SHIFT mantenido = todo el banco: no se asigna desde ahi)
+                if (sh && !ctl.modeHeld && ctl.strip != StripMode::Throw && (ctl.mode == Mode::Mixer || ctl.mode == Mode::Fx)) {
+                    stripLearnLocked();  // SHIFT + tocar: asigna el campo con foco; sus posiciones se ignoran
+                    ctl.stripLearnTouch = true;
+                } else if (ctl.mode != Mode::BeatFx && ctl.strip == StripMode::Fx && !tgValid(ctl.stripTarget)) {
+                    say("STRIP: SHIFT+TOUCH = ASIGNAR");
+                }
+            } else {
+                ctl.stripLearnTouch = false;
+                releaseBend();  // PITCH: al soltar vuelve a 0
+                stripReleaseLocked();
+            }
             return false;
         }
         const EngineStatus st = engine.snapshotStatus();
@@ -4573,11 +5078,25 @@ struct Groovebox::Impl {
             case Button::SEEK_BACK: seek(-1, st); break;
             case Button::SEEK_FWD: seek(1, st); break;
             case Button::TOUCH_STRIP_BTN: {
-                static const char* const kNames[5] = {"TUNE", "VOL", "FOCUS", "FILTER", "PITCH"};
+                // AUTO -> TUNE -> VOL -> FILTER -> PITCH -> FX -> THROW -> AUTO (FOCUS ya no esta en el ciclo)
+                static const StripMode kOrder[7] = {StripMode::Auto,  StripMode::Tune, StripMode::Vol,  StripMode::Filter,
+                                                    StripMode::Pitch, StripMode::Fx,   StripMode::Throw};
+                static const char* const kNames[7] = {"AUTO", "TUNE", "VOL", "FILTER", "PITCH", "FX", "THROW"};
                 releaseBend();
-                ctl.strip = static_cast<StripMode>((static_cast<int>(ctl.strip) + 1) % 5);
+                stripReleaseLocked();
+                ctl.stripLearnTouch = false;
+                ctl.autoRefValid = false;
+                int ci = -1;
+                for (int k = 0; k < 7; ++k)
+                    if (kOrder[k] == ctl.strip) ci = k;
+                ctl.strip = kOrder[(ci + 1) % 7];  // FOCUS (fuera del ciclo) pasa a AUTO
                 ctl.lastCutMsg.clear();
-                say(std::string("STRIP: ") + kNames[static_cast<int>(ctl.strip)]);
+                if (ctl.strip == StripMode::Fx)
+                    say(tgValid(ctl.stripTarget) ? "STRIP: FX " + tgText(ctl.stripTarget) : std::string("STRIP: SHIFT+TOUCH = ASIGNAR"));
+                else if (ctl.strip == StripMode::Throw)
+                    say(std::string("STRIP: THROW ") + static_cast<char>('A' + std::min(std::max(ctl.throwAux, 0), kAux - 1)));
+                else
+                    say(std::string("STRIP: ") + kNames[(ci + 1) % 7]);
                 break;
             }
             case Button::BANK_AE:
@@ -4668,6 +5187,9 @@ struct Groovebox::Impl {
             engine.setErase(false);
             releaseBend();
             ctl.stripTouch = false;
+            ctl.stripLearnTouch = false;
+            stripReleaseLocked();
+            bfLeaveLocked();
             if (ctl.repeatHeld) {
                 ctl.repeatHeld = false;
                 applyRepeat();
@@ -4788,6 +5310,7 @@ struct Groovebox::Impl {
 
     void snapshotPage(PageSnap& ps) {
         std::lock_guard<std::mutex> lk(ctlMu);
+        rampTickLocked(clock());
         ps.view = view();
         ps.selectedSlot = ctl.selectedSlot;
         ps.levelsSlot = ctl.levelsSlot;
@@ -4805,6 +5328,23 @@ struct Groovebox::Impl {
         ps.anySolo = anySoloLocked();
         if (ctl.mode == Mode::Mixer) fillMixerLcdLocked(ps);
         if (ctl.mode == Mode::Fx) fillFxLcdLocked(ps);
+        if (ctl.strip == StripMode::Fx && tgValid(ctl.stripTarget)) {
+            ps.stripFxValid = true;
+            ps.stripFxNorm = tgToNorm(ctl.stripTarget);
+        } else if (ctl.strip == StripMode::Auto && ctl.mode == Mode::Mixer) {  // AUTO: LEDs = nivel actual del canal
+            ps.stripFxValid = true;
+            ps.stripFxNorm = std::min(std::max((padParams[static_cast<size_t>(ctl.selectedSlot)].gainDb + 60.0) / 66.0, 0.0), 1.0);
+        } else if (ctl.strip == StripMode::Auto && ctl.mode == Mode::Fx &&
+                   ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type != FxType::Off) {
+            ps.stripFxValid = true;
+            ps.stripFxNorm = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].mix;
+        }
+        if (ctl.mode == Mode::BeatFx) {
+            const BeatFxId a = engine.beatFxActive();
+            ps.bfActive = a == BeatFxId::Off ? -1 : static_cast<int>(a);
+            ps.bfPending = engine.beatFxPending() ? ctl.bfReq : -1;
+            ps.blink = (clock() / (125 * kMs)) % 2 == 0;
+        }
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
         ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
         if (ctl.confirm.kind != 0) {
@@ -4834,6 +5374,14 @@ struct Groovebox::Impl {
             return m == ps.view.mode ? mkRgb(127, 127, 127) : mkRgb(0, 28, 70);
         }
         const PadVis& v = rt.vis[static_cast<size_t>(p)];
+        if (ps.view.mode == Mode::BeatFx) {  // un color por familia; activo al maximo, pendiente parpadeando, el resto tenue
+            static const Rgb fam[8] = {mkRgb(127, 127, 127), mkRgb(127, 20, 0), mkRgb(0, 90, 127), mkRgb(127, 100, 0),
+                                       mkRgb(100, 0, 127), mkRgb(0, 127, 40), mkRgb(0, 110, 110), mkRgb(127, 0, 60)};
+            const Rgb base = fam[std::min(std::max(beatFxFamily(p), 0), 7)];
+            if (p == ps.bfActive) return base;
+            if (p == ps.bfPending) return ps.blink ? base : scaled(base, 0.12f);
+            return scaled(base, p == 0 ? 0.10f : 0.20f);
+        }
         if (ps.view.mode == Mode::StepSeq) {  // pasos del pad en edicion (su familia de color; acento mas brillante) y cabezal
             if (p == ps.sm.sqHead) return mkRgb(127, 127, 127);
             const std::uint8_t k = ps.sm.stSteps[static_cast<size_t>(p)];
@@ -4946,7 +5494,8 @@ struct Groovebox::Impl {
         // LEDs de botones.
         {
             static const Button bankBtn[4] = {Button::BANK_AE, Button::BANK_BF, Button::BANK_CG, Button::BANK_DH};
-            for (int i = 0; i < 4; ++i) setLed(bankBtn[i], i == curBank % 4 ? 2 : 1);
+            // Solo el boton del banco actual se enciende: A-D con el primer color, E-H con el segundo del bicolor.
+            for (int i = 0; i < 4; ++i) setLed(bankBtn[i], i == curBank % 4 ? (curBank < 4 ? kBankLedLow : kBankLedHigh) : 0);
             setLed(Button::SHIFT, shift.load() ? 2 : 0);
             setLed(Button::FULL_LEVEL, fullLevel.load() ? 2 : 0);
             setLed(Button::PLAY, est.transport == Transport::Stopped ? 0 : 2);
@@ -5009,7 +5558,10 @@ struct Groovebox::Impl {
         // LEDs del strip 57..65: afinacion o posicion reciente (en PITCH, con el centro marcado), o avance del loop.
         {
             std::array<std::uint8_t, kStripLedCount> v{};
-            if (now >= tuneShowUntil.load() && now < posShowUntil.load()) {
+            if (ps.stripFxValid && now >= tuneShowUntil.load()) {  // modo FX: el valor del destino
+                const int led = std::min(kStripLedCount - 1, static_cast<int>(std::lround(ps.stripFxNorm * (kStripLedCount - 1))));
+                v[static_cast<size_t>(led)] = 127;
+            } else if (now >= tuneShowUntil.load() && now < posShowUntil.load()) {
                 const int led = posLed.load();
                 if (posView.load() == 2) v[4] = 40;  // centro del pitch
                 for (int i = 0; i < kStripLedCount; ++i)
@@ -5127,6 +5679,12 @@ struct Groovebox::Impl {
             m.sgLines = ps.sm.sgLines;
             m.sgSel = ps.sm.sgSel;
             m.sgPlay = ps.sm.sgPlay;
+        } else if (m.mode == Mode::BeatFx) {
+            m.titleLeft = "BEAT FX";
+            m.titleRight = ps.bfActive >= 0 ? std::string(beatFxName(beatFxForPad(ps.bfActive))) : std::string("-");
+            m.bfActive = ps.bfActive;
+            m.bfPending = ps.bfPending;
+            m.bfBlink = ps.blink;
         } else if (m.mode == Mode::Mixer || m.mode == Mode::Fx) {
             m.titleLeft = ps.sm.titleLeft;
             m.titleRight = ps.sm.titleRight;
@@ -5266,6 +5824,20 @@ struct Groovebox::Impl {
             if (ctl.levels16 && ctl.lv16 == Levels16Type::Tune)
                 for (int k = 0; k < 16; ++k) s.levels16Labels.push_back(noteNameLocked(k));
             s.lcdPalette = ctl.palette;
+            s.stripTarget = tgText(ctl.stripTarget);
+            s.stripSpring = ctl.stripSpring;
+            s.throwAux = ctl.throwAux;
+            {
+                BeatFxStatus& b = s.beatFx;
+                const BeatFxId a = engine.beatFxActive();
+                b.active = a == BeatFxId::Off ? -1 : static_cast<int>(a);
+                b.pending = engine.beatFxPending() ? ctl.bfReq : -1;
+                b.held = ctl.bfHeld;
+                b.quant = ctl.bfQuant;
+                b.latch = ctl.bfLatch;
+                b.wet = ctl.bfWet;
+                b.ctlLabel = beatFxCtlLabel(b.active >= 0 ? b.active : (ctl.bfReq >= 0 ? ctl.bfReq : 0));
+            }
             {
                 const MachineParams& m = ctl.mach;
                 s.machine.preset = machinePreset(m.preset).id;
@@ -5417,6 +5989,10 @@ struct Groovebox::Impl {
                     have = true;
                 }
             }
+            if (rampOn.load()) {  // vuelta de SPRING / THROW (el tick de control; sin controlador no hay hilo de UI)
+                std::lock_guard<std::mutex> lk(ctlMu);
+                rampTickLocked(clock());
+            }
             if (have) {
                 runJob(job);
                 setBusy(false);
@@ -5453,6 +6029,7 @@ struct Groovebox::Impl {
             case JobKind::SeApply: jobSeApply(j); break;
             case JobKind::SeCrop: jobSeCrop(j); break;
             case JobKind::Export: jobExport(j); break;
+            case JobKind::New: doNewProject(); break;
             case JobKind::Autosave: {
                 bool need;
                 {
@@ -5819,6 +6396,10 @@ struct Groovebox::Impl {
             exportLocked(c.kind == 9 ? "seq" : "song", c.arg);
             return;
         }
+        if (c.kind == 11) {
+            postNewLocked();
+            return;
+        }
         Job j;
         j.id = c.id;
         j.kind = c.kind == 1 ? JobKind::Save : JobKind::LoadProject;
@@ -6075,6 +6656,12 @@ struct Groovebox::Impl {
             }
         for (float v : ctl.mx.auxRet) f.d(v);
         for (float v : ctl.mx.pgmVol) f.d(v);
+        f.u(static_cast<std::uint64_t>(ctl.bfQuant) + (ctl.bfLatch ? 8 : 0));
+        f.d(ctl.bfWet);
+        f.u(ctl.stripSpring ? 1 : 0);
+        f.u(static_cast<std::uint64_t>(ctl.throwAux));
+        f.u(static_cast<std::uint64_t>(ctl.stripTarget.kind) * 1000003ull + static_cast<std::uint64_t>(ctl.stripTarget.a) * 1009ull +
+            static_cast<std::uint64_t>(ctl.stripTarget.b) * 31ull + static_cast<std::uint64_t>(ctl.stripTarget.c));
         return f.h;
     }
     bool dirtyLocked() { return computeSigLocked() != savedSig; }
@@ -6116,6 +6703,12 @@ struct Groovebox::Impl {
         }
         for (int k = 0; k < 4; ++k) d.master[k] = ctl.mx.fxc[kChainMaster][k];
         d.machine = ctl.mach;
+        d.beatQuant = ctl.bfQuant;
+        d.beatLatch = ctl.bfLatch;
+        d.beatWet = ctl.bfWet;
+        d.stripSpring = ctl.stripSpring;
+        d.throwAux = ctl.throwAux;
+        d.stripTarget = {ctl.stripTarget.kind, ctl.stripTarget.a, ctl.stripTarget.b, ctl.stripTarget.c};
         {
             std::lock_guard<std::mutex> lk(smpMu);
             for (int i = 0; i < kSlots; ++i) {
@@ -6203,7 +6796,7 @@ struct Groovebox::Impl {
     }
 
     int loadFxDropped = 0;  // efectos descartados por la reserva en la ultima carga (ctlMu)
-    void applyProjectLocked(const ProjectData& d) {
+    void applyProjectLocked(const ProjectData& d, bool fresh = false) {
         loadFxDropped = 0;
         engine.stop();  // el transporte para antes de aplicar (las ordenes siguientes van detras en la cola)
         ctl.userStopped = true;
@@ -6311,7 +6904,136 @@ struct Groovebox::Impl {
             applyMixAllLocked();
             loadFxDropped = dropped;  // doLoadProject lo avisa (su "LOADED" pisaria un say() de aqui)
         }
+        {  // M7: BEAT FX parado con los ajustes del proyecto, strip FX y THROW
+            ctl.ramp.clear();
+            rampOn = false;
+            ctl.fxTouching = false;
+            ctl.throwSaved.clear();
+            bfResetLocked();
+            ctl.bfQuant = std::min(std::max(d.beatQuant, 0), 4);
+            ctl.bfLatch = d.beatLatch;
+            bfSetWetLocked(d.beatWet);
+            ctl.stripSpring = d.stripSpring;
+            ctl.throwAux = std::min(std::max(d.throwAux, 0), kAux - 1);
+            const StripTgt t{d.stripTarget.kind, d.stripTarget.a, d.stripTarget.b, d.stripTarget.c};
+            ctl.stripTarget = tgValid(t) ? t : StripTgt();
+        }
+        if (fresh) {  // proyecto nuevo: tambien la seleccion y las paginas vuelven a su estado inicial
+            ctl.selectedSlot = 0;
+            setBankLocked(0);
+            ctl.levels16 = false;
+            ctl.levelsSlot = 0;
+            ctl.fxLoc = 2;
+            ctl.fxPgm = 0;
+            ctl.fxAux = 0;
+            ctl.fxSlot = 0;
+            ctl.stepSlot = -1;
+            ctl.viewPage = 0;
+            ctl.recent.fill(-1);
+            recUndo = RecUndo();
+            std::lock_guard<std::mutex> sl(smpMu);
+            for (BakeUndo& u : cropUndo) u = BakeUndo();
+        }
         ctl.confirm = ConfirmState();
+    }
+
+    // Pone `d` como el proyecto actual (Engine + Groovebox) y espera a que el audio publique la secuencia. Lo comun a cargar
+    // un proyecto y a crear uno nuevo. fresh = proyecto nuevo: ademas deja el undo del Engine vacio y la seleccion inicial.
+    // false (con el aviso ya dado) si el Engine no acepta el banco.
+    bool installProject(const ProjectData& d, bool fresh) {
+        SequenceBank sbank;
+        for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
+            sbank.events[i] = d.seqs[i].events;
+            sbank.bars[i] = d.seqs[i].bars;
+        }
+        sbank.current = d.currentSeq;
+        for (const auto& st : d.song) {
+            SongStep ss;
+            ss.seq = static_cast<std::uint8_t>(st.first);
+            ss.reps = static_cast<std::uint8_t>(st.second);
+            sbank.song.push_back(ss);
+        }
+        sbank.songMode = d.songMode;
+        sbank.songLoop = d.songLoop;
+        auto push = [&](const SequenceBank& b) {
+            bool ok = false;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (!(ok = engine.loadBank(b)) && std::chrono::steady_clock::now() < limit)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return ok;
+        };
+        // Cargar sobre la secuencia ya activa deja un nivel de undo; un banco con otra secuencia activa lo vacia. Para el
+        // proyecto nuevo (undo vacio) se pasa primero por la secuencia 2 si la activa es la 1.
+        if (fresh && sbank.current == 0 && engine.snapshotStatus().curSeq == 0) {
+            SequenceBank first = sbank;
+            first.current = 1;
+            if (!push(first)) {
+                fail("NO SE PUDO CARGAR LA SECUENCIA");
+                return false;
+            }
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (engine.snapshotStatus().curSeq != 1 && std::chrono::steady_clock::now() < limit)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        const std::uint32_t revBefore = engine.snapshotStatus().seqRevision;
+        if (!push(sbank)) {
+            fail("NO SE PUDO CARGAR LA SECUENCIA");
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);  // atomico respecto al MK2 y a la UI
+            applyProjectLocked(d, fresh);
+        }
+        engine.sampler().collectGarbage();
+        // Esperar a que el audio publique la secuencia nueva para fijar la referencia de "dirty".
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (engine.snapshotStatus().seqRevision == revBefore && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return true;
+    }
+
+    // Proyecto nuevo en blanco (trabajador; M7 §6): todo por defecto, nombre libre PROJ_00N, sin cambios pendientes y con
+    // autoguardado inmediato (autoSig se desmarca para forzarlo).
+    void doNewProject() {
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            dir = projDir;
+        }
+        const std::string name = dir.empty() ? std::string() : nextAutoProjectName(dir);
+        const ProjectData d{};
+        if (!installProject(d, true)) return;
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            curProject = name;
+            const std::uint64_t sig = computeSigLocked();
+            savedSig = sig;
+            autoSig = ~sig;
+            br.error.clear();
+            say("NEW PROJECT");
+            autoName = name;
+        }
+        Job a;
+        a.kind = JobKind::Autosave;
+        post(std::move(a));
+        postAutoName();
+    }
+    void postNewLocked() {
+        startWorker();  // el proyecto nuevo no depende de que haya biblioteca
+        Job j;
+        j.kind = JobKind::New;
+        post(std::move(j));
+    }
+    // SHIFT + MODE + pad 1 (o la tablet): con cambios sin guardar pide confirmacion con el jog; sin cambios lo hace ya.
+    void askNewLocked() {
+        if (!dirtyLocked()) {
+            postNewLocked();
+            return;
+        }
+        ctl.confirm = ConfirmState();
+        ctl.confirm.kind = 11;
+        ctl.confirm.text = "NEW: DISCARD CHANGES? JOG=OK";
+        ctl.confirm.until = clock() + kConfirmNs;
     }
 
     bool doLoadProject(const std::string& id) {
@@ -6330,40 +7052,7 @@ struct Groovebox::Impl {
             fail(err);
             return false;
         }
-        const std::uint32_t revBefore = engine.snapshotStatus().seqRevision;
-        {
-            SequenceBank sbank;
-            for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
-                sbank.events[i] = d.seqs[i].events;
-                sbank.bars[i] = d.seqs[i].bars;
-            }
-            sbank.current = d.currentSeq;
-            for (const auto& st : d.song) {
-                SongStep ss;
-                ss.seq = static_cast<std::uint8_t>(st.first);
-                ss.reps = static_cast<std::uint8_t>(st.second);
-                sbank.song.push_back(ss);
-            }
-            sbank.songMode = d.songMode;
-            sbank.songLoop = d.songLoop;
-            bool ok = false;
-            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-            while (!(ok = engine.loadBank(sbank)) && std::chrono::steady_clock::now() < limit)
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            if (!ok) {
-                fail("NO SE PUDO CARGAR LA SECUENCIA");
-                return false;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(ctlMu);  // atomico respecto al MK2 y a la UI
-            applyProjectLocked(d);
-        }
-        engine.sampler().collectGarbage();
-        // Esperar a que el audio publique la secuencia nueva para fijar la referencia de "dirty".
-        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-        while (engine.snapshotStatus().seqRevision == revBefore && std::chrono::steady_clock::now() < limit)
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!installProject(d, false)) return false;
         const bool isAuto = id == kAutosaveId;
         std::lock_guard<std::mutex> lk(ctlMu);
         curProject = isAuto ? d.name : id;
@@ -6562,6 +7251,7 @@ struct Groovebox::Impl {
     std::atomic<int> seWork{0};                    // apply / crop en curso
     int seOpSeq = 0;                               // ctlMu
     std::atomic<bool> baking{false};
+    std::atomic<bool> rampOn{false};  // hay una vuelta de SPRING / THROW en curso (la avanza el trabajador o la UI)
     std::atomic<bool> bakeCut{false};  // el ultimo BAKE se corto por el limite de 5 min
     UiRt rt;
     std::thread uiThread;
@@ -6647,6 +7337,43 @@ void Groovebox::pressEnter() {
 void Groovebox::toggleSlotMute(int slot) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->toggleMute(slot);
+}
+void Groovebox::beatFxPad(int pad, bool down) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (down) p_->bfPadDownLocked(pad);
+    else p_->bfPadUpLocked(pad);
+}
+void Groovebox::beatFxSetQuant(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetQuantLocked(index);
+}
+void Groovebox::beatFxSetLatch(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetLatchLocked(on);
+}
+void Groovebox::beatFxSetWet(float wet) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetWetLocked(wet);
+}
+void Groovebox::beatFxSetCtl(float x, bool touching) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfCtlLocked(x, touching);
+}
+void Groovebox::setStripSpring(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.stripSpring = on;
+}
+void Groovebox::setThrowAux(int aux) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->ctl.throwAux = std::min(std::max(aux, 0), kAux - 1);
+}
+void Groovebox::newProject() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->postNewLocked();
+}
+void Groovebox::askNewProject() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->askNewLocked();
 }
 void Groovebox::mixSetVol(int slot, float db) {
     if (slot < 0 || slot >= kSlots) return;
@@ -7033,6 +7760,7 @@ std::string Groovebox::browseFooter() const {
     p_->buildBrowseLcd(bl);
     return bl.footer;
 }
+bool Groovebox::isFirstRun() const { return listProjects().empty(); }
 bool Groovebox::isBusy() const { return p_->isBusy(); }
 bool Groovebox::waitIdle(int timeoutMs) { return p_->waitIdle(timeoutMs); }
 void Groovebox::flushAutosave() { p_->flushAutosaveHost(); }

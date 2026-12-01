@@ -390,6 +390,10 @@ std::string projectToJson(const ProjectData& d) {
         w.endObject();
     }
     w.endArray();
+    w.key("beatfx").beginObject().kvInt("quant", d.beatQuant).kvBool("latch", d.beatLatch).kvF("wet", d.beatWet).endObject();
+    w.key("strip").beginObject().kvBool("spring", d.stripSpring).kvInt("throwAux", d.throwAux);
+    w.key("target").beginObject().kvInt("kind", d.stripTarget.kind).kvInt("a", d.stripTarget.a).kvInt("b", d.stripTarget.b);
+    w.kvInt("c", d.stripTarget.c).endObject().endObject();
     w.key("song").beginObject().kvBool("mode", d.songMode).kvBool("loop", d.songLoop);
     w.key("steps").beginArray();
     for (const auto& st : d.song) {
@@ -632,6 +636,33 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
                             d.song.emplace_back(sq, rp);
                         }
                     }
+                }
+            }
+        }
+    }
+    if (const Value* bf = root.get("beatfx")) {  // v6; ausente (v5 o anterior) = defaults
+        if (!bf->isObject()) {
+            r.fail("beatfx no es un objeto");
+        } else {
+            d.beatQuant = static_cast<int>(std::lround(r.num(*bf, "quant", 1, 0, 4)));
+            d.beatLatch = r.boolean(*bf, "latch", false);
+            d.beatWet = static_cast<float>(r.num(*bf, "wet", 1.0, 0.0, 1.0));
+        }
+    }
+    if (const Value* sp = root.get("strip")) {
+        if (!sp->isObject()) {
+            r.fail("strip no es un objeto");
+        } else {
+            d.stripSpring = r.boolean(*sp, "spring", false);
+            d.throwAux = static_cast<int>(std::lround(r.num(*sp, "throwAux", 1, 0, kAux - 1)));
+            if (const Value* tg = sp->get("target")) {
+                if (!tg->isObject()) {
+                    r.fail("strip.target no es un objeto");
+                } else {
+                    d.stripTarget.kind = static_cast<int>(std::lround(r.num(*tg, "kind", 0, 0, 100)));
+                    d.stripTarget.a = static_cast<int>(std::lround(r.num(*tg, "a", 0, 0, 100000)));
+                    d.stripTarget.b = static_cast<int>(std::lround(r.num(*tg, "b", 0, 0, 100000)));
+                    d.stripTarget.c = static_cast<int>(std::lround(r.num(*tg, "c", 0, 0, 100000)));
                 }
             }
         }

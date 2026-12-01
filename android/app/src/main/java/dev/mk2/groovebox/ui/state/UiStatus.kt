@@ -43,8 +43,10 @@ data class UiStatus(
     val mutedSlots: Set<Int> = emptySet(),
     /** true si el JSON traía `mutedSlots` (para distinguir "ninguno" de "no informado"). */
     val mutedSlotsKnown: Boolean = false,
-    /** "tune", "vol", "focus" o "" si no se informa. */
+    /** "auto", "tune", "vol", "focus", "filter", "pitch", "fx", "throw" o "" si no se informa. */
     val stripMode: String = "",
+    /** Destino asignado al strip en modo FX ("AUX B TIME"), "" = ninguno. */
+    val stripTarget: String = "",
     val levels16: Boolean = false,
     /** "vel", "tune", "filter" o "decay" (tipo de 16 LEVELS). */
     val levels16Type: String = "vel",
@@ -808,6 +810,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             mutedSlots = o.optJSONArray("mutedSlots")?.let { a -> (0 until a.length()).map { a.optInt(it, -1) }.filter { it >= 0 }.toSet() } ?: emptySet(),
             mutedSlotsKnown = o.has("mutedSlots"),
             stripMode = o.optString("stripMode"),
+            stripTarget = o.optString("stripTarget"),
             levels16 = o.optBoolean("levels16"),
             levels16Type = o.optString("levels16Type", "vel").lowercase().ifEmpty { "vel" },
             scale = o.optString("scale", "chromatic").lowercase().ifEmpty { "chromatic" },

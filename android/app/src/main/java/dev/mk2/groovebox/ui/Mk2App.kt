@@ -202,7 +202,13 @@ private fun ProjectTag(ui: Mk2Ui) {
 private fun RowScope.AudioStatus(ui: Mk2Ui) {
     val a = ui.audio
     val text = String.format(Locale.US, "%d kHz · %d ms · CPU %d%%", a.sampleRate / 1000, Math.round(a.latencyMs), a.cpu)
-    val strip = when (ui.core.stripMode) { "tune" -> "TUNE"; "vol" -> "VOL"; "focus" -> "FOCO"; "filter" -> "FILTER"; "pitch" -> "PITCH"; else -> "" }
+    val strip = when (ui.core.stripMode) {
+        "tune" -> "TUNE"; "vol" -> "VOL"; "focus" -> "FOCO"; "filter" -> "FILTER"; "pitch" -> "PITCH"; "throw" -> "THROW"
+        "fx" -> ui.core.stripTarget.let { if (it.isEmpty()) "FX" else "FX · $it" }
+        // AUTO: lo que controla en la página actual
+        "auto" -> "AUTO · " + when (ui.core.page?.mode) { "mixer" -> "VOL"; "fx" -> "MIX"; "beatfx" -> "CTL"; "sample" -> "CURSOR"; else -> "TUNE" }
+        else -> ""
+    }
     Column(horizontalAlignment = Alignment.End) {
         Text(text, color = Mk2Colors.TextDim, style = chassisStyle(11.sp, spacing = 2.sp))
         val mach = ui.core.machine?.takeIf { it.showInHeader }?.headerText().orEmpty()

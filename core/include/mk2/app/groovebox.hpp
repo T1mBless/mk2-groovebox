@@ -42,15 +42,26 @@ std::int64_t nowNs();
 const char* controlsHelp();
 
 // --- Modelo de paginas (como una MPC): cada modo es una pagina con campos y un foco ---
-enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings, Machine, Fx };
-constexpr int kModeCount = 15;
+enum class Mode { Main, SampleEdit, RecIn, Browse, Program, SeqEdit, StepSeq, Song, Mixer, PadMute, TrackMute, NextSeq, Settings, Machine, Fx, BeatFx };
+constexpr int kModeCount = 16;
 const char* modeId(Mode m);     // "main", "sample", "recin", "browse", "program", "seq", "step", "song", ...
 const char* modeTitle(Mode m);  // "MAIN", "SAMPLE", ...
 bool modeFromId(const std::string& id, Mode& out);
 
-// El boton del strip recorre TUNE -> VOL -> FOCO -> FILTER -> PITCH.
-enum class StripMode { Tune, Vol, Focus, Filter, Pitch };
-const char* stripModeId(StripMode m);  // "tune", "vol", "focus", "filter", "pitch"
+// El boton del strip recorre AUTO -> TUNE -> VOL -> FILTER -> PITCH -> FX -> THROW -> AUTO (M7 §4b). FOCO (el campo con foco)
+// sigue existiendo como valor, pero ya no esta en el ciclo: AUTO lo hace en SAMPLE y el resto de paginas tienen su uso.
+// AUTO (por defecto) es contextual: MIXER = vol del canal seleccionado en relativo, FX = mix del slot activo en relativo,
+// BEAT FX = ctl del efecto, SAMPLE = cursor, el resto = como TUNE.
+enum class StripMode { Tune, Vol, Focus, Filter, Pitch, Fx, Throw, Auto };
+const char* stripModeId(StripMode m);  // "tune", "vol", "focus", "filter", "pitch", "fx", "throw", "auto"
+
+// BEAT FX (M7): familia de color del pad 0..15 (0 OFF, 1 REPEAT, 2 TIEMPO, 3 GATE, 4 CHOP, 5 FILTRO, 6 ECHO, 7 LO-FI) y
+// etiqueta de lo que controla el strip con ese efecto activo ("WET", "DURATION"...).
+int beatFxFamily(int pad);
+const char* beatFxCtlLabel(int pad);
+// Ticks (960 PPQ) de la rejilla de quant: 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR.
+int beatFxQuantTicks(int quantIndex);
+const char* beatFxQuantName(int quantIndex);  // "OFF", "1/16", "1/8", "1/4", "BAR"
 
 // Tipo de 16 LEVELS: que varia entre los 16 pads (sobre el ultimo slot seleccionado).
 enum class Levels16Type { Vel, Tune, Filter, Decay };
@@ -262,6 +273,17 @@ struct MixerStatus {
     std::vector<FxParams> selSlots;    // TODOS los slots de la cadena (tambien los vacios)
 };
 
+// Estado del modo BEAT FX (statusJson "beatfx"). Los indices son de pad 0..15 (-1 = ninguno).
+struct BeatFxStatus {
+    int active = -1;           // lo que suena de verdad (Engine), -1 = nada
+    int pending = -1;          // arranque esperando su rejilla
+    std::vector<int> held;     // pads mantenidos (la pila, el ultimo manda)
+    int quant = 1;             // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
+    bool latch = false;
+    float wet = 1.0f;          // 0..1
+    std::string ctlLabel = "WET";
+};
+
 struct GrooveboxStatus {
     // Secuenciador (en vivo)
     Transport transport = Transport::Stopped;
@@ -307,7 +329,7 @@ struct GrooveboxStatus {
     bool baking = false;                  // BAKE / calidad rapida en curso (el trabajador renderiza; message = "BAKING...")
     bool bakeTruncated = false;           // el ultimo BAKE se corto a 5 min ("BAKE: CORTADO A 5 MIN")
     bool unbakeAvailable = false;        // el slot seleccionado tiene respaldo para UNBAKE
-    StripMode stripMode = StripMode::Tune;
+    StripMode stripMode = StripMode::Auto;
     bool levels16 = false;
     Levels16Type levels16Type = Levels16Type::Vel;
     int scale = 0;                        // 0..kScaleCount-1 (scaleId), 0 = cromatica
@@ -315,6 +337,11 @@ struct GrooveboxStatus {
     int oct = 0;                          // -2..+2
     // Etiquetas de los 16 pads ("D3", "E3"...) solo con levels16 y tipo TUNE; si no, vacio.
     std::vector<std::string> levels16Labels;
+    // Touch strip FX / THROW (M7 §4b)
+    std::string stripTarget;              // "AUX B TIME", "" = sin destino asignado
+    bool stripSpring = false;
+    int throwAux = 1;                     // 0..3 (A..D)
+    BeatFxStatus beatFx;
     int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
     std::array<bool, kSlots> slotMutes{}; // mutes de los 128 slots (todos los bancos)
@@ -445,6 +472,30 @@ public:
     void fieldDefault(int index);                            // valor por defecto (tambien enfoca)
     void pressEnter();                                       // "enter" del campo con foco
     void toggleSlotMute(int slot);                           // slot absoluto
+
+    // --- BEAT FX (M7 §4; la tablet y el MK2 comparten la misma logica; cualquier hilo salvo el de audio) ---
+    // beatFxPad: pulsar / soltar el pad 0..15 como en el modo BEAT FX del MK2 (pila de mantenidos o latch).
+    void beatFxPad(int pad, bool down);
+    void beatFxSetQuant(int index);                          // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
+    void beatFxSetLatch(bool on);                            // cambiar de modo suelta el efecto
+    void beatFxSetWet(float wet);                            // 0..1
+    // Strip de la tablet: siempre a ctl del Engine y, con un efecto cuyo strip es el wet, tambien al wet.
+    void beatFxSetCtl(float x, bool touching);
+
+    // --- Touch strip asignable y THROW (M7 §4b) ---
+    void setStripSpring(bool on);
+    void setThrowAux(int aux);                               // 0..3
+
+    // --- Proyecto nuevo en blanco (M7 §6) ---
+    // Vacia todo (pads, secuencias, song, mixer, mutes, BEAT FX), pone un nombre libre PROJ_00N, sin cambios pendientes y
+    // con el undo vacio, y autoguarda enseguida. Asincrono (trabajador): esperar con waitIdle(). No pide confirmacion.
+    void newProject();
+    // Como SHIFT + MODE + pad 1 del MK2: con cambios sin guardar pide "NEW: DISCARD CHANGES? JOG=OK" (el jog confirma);
+    // sin cambios lo hace directamente.
+    void askNewProject();
+    // Primer arranque: no hay ningun proyecto ni autoguardado en disco (o no hay biblioteca). Solo entonces el anfitrion carga
+    // el kit de prueba (tras un restoreAutosave() que devolvio false). Lee el disco en el hilo que llama.
+    bool isFirstRun() const;
 
     // --- Mezclador y FX (M6.1-B; paginas MIXER y FX; cualquier hilo salvo el de audio) ---
     // Los cambios de pad van por el mismo camino que PROGRAM (proyecto, dirty y autosave se comportan igual).

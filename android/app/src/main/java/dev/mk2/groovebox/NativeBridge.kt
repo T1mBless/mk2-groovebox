@@ -158,6 +158,8 @@ object NativeBridge {
     external fun saveProject(name: String): String
     /** [id] = el de listProjects(). */
     external fun loadProject(id: String)
+    /** Proyecto nuevo en blanco (M7 §6). Sin confirmación (la pide la UI si hay cambios sin guardar); asíncrono. */
+    external fun newProject()
     /** Elementos "id\u001Fname". */
     external fun listProjects(): Array<String>
     /** Guarda el autosave ahora si hay cambios (espera al trabajador). */

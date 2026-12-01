@@ -16,6 +16,8 @@
 
 namespace mk2::app {
 
+// Version 6 (M7): bloque "beatfx" (quant 0..4, latch, wet 0..1) y bloque "strip" (spring, throwAux 0..3 y el destino del
+// touch strip asignable: kind/a/b/c, ver ProjectStripTarget). Una v5 (o anterior) carga los defaults.
 // Version 5 (M6.1): por pad `send[4]`, `eq[4]` (LOW dB, MID dB, MID Hz, HIGH dB) e `ins[2]` (inserts); `programs` (8: vol
 // e ins[2]); `aux` (4: ret y chain[3]); `master` (chain[4]); el vol master sigue en `volumeDb`. Los FX se guardan como
 // {type, p[4], mix}. Una v4 se migra: sendA/sendB -> envios A/B, unidad A -> AUX A slot 1, B -> AUX B slot 1, MASTER ->
@@ -24,7 +26,7 @@ namespace mk2::app {
 // Version 3: 16 secuencias (nombre, longitud y eventos), secuencia activa y song (pasos, songMode, songLoop).
 // Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. Las versiones 1 y 2 se siguen leyendo y su
 // secuencia unica (`loopBars` + `sequence`) pasa a la secuencia 1.
-constexpr int kProjectVersion = 5;
+constexpr int kProjectVersion = 6;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {
@@ -59,6 +61,11 @@ inline std::array<ProjectAux, kAux> defaultProjectAux() {
     return a;
 }
 
+// Destino del touch strip en modo FX (kind 0 = ninguno). Los significados de a/b/c los fija Groovebox (ver StripTgt).
+struct ProjectStripTarget {
+    int kind = 0, a = 0, b = 0, c = 0;
+};
+
 struct ProjectData {
     int version = kProjectVersion;
     std::string name;
@@ -81,6 +88,13 @@ struct ProjectData {
     int currentSeq = 0;
     std::vector<std::pair<int, int>> song;  // {seq, reps}
     bool songMode = false, songLoop = false;
+    // v6
+    int beatQuant = 1;        // BEAT FX: 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
+    bool beatLatch = false;
+    float beatWet = 1.0f;     // 0..1
+    bool stripSpring = false;
+    int throwAux = 1;         // 0..3 (A..D), por defecto B
+    ProjectStripTarget stripTarget;
 };
 
 struct ProjectListing {

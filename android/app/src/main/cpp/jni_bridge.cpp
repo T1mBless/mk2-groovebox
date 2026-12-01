@@ -2,7 +2,7 @@
 //
 // Replica el orden de arranque y apagado de mk2play (core/demo/mk2play.cpp):
 //   init:     prepareAudio(48000) -> start -> (si la frecuencia real difiere) stop -> prepareAudio(real)
-//             -> start -> setOutputLatencyMs -> loadTestKit(0)
+//             -> start -> setOutputLatencyMs -> biblioteca + restoreAutosave (kit de prueba solo en el primer arranque)
 //   shutdown: silence -> ~100 ms -> audio.stop -> detachController -> cerrar AMidi -> destruir
 //
 // Hilos: todas las funciones JNI las llama Kotlin desde hilos de aplicación (nunca desde el hilo de
@@ -183,10 +183,15 @@ bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
     gb->setAudioInput(std::make_shared<mk2::audio::AAudioInput>());
     gb->setInputDevices(g.inputDevices);
     gb->setRecPermission(g.permission);
-    gb->loadTestKit(0);
-    // Biblioteca y proyectos DESPUES del kit de prueba; si hay autosave, sustituye al kit.
+    // Biblioteca y proyectos; si hay autosave se restaura. El kit de prueba solo entra en el primer arranque (sin ningun
+    // proyecto ni autoguardado): despues de "nuevo proyecto" o de guardar algo, la app abre lo ultimo y no lo vuelve a poner.
     gb->setMediaLibrary(makeJniMediaLibrary(projectsDir));
-    if (gb->restoreAutosave()) logI("autosave restaurado");
+    if (gb->restoreAutosave()) {
+        logI("autosave restaurado");
+    } else if (gb->isFirstRun()) {
+        gb->loadTestKit(0);
+        logI("primer arranque: kit de prueba");
+    }
 
     char line[256];
     std::snprintf(line, sizeof line,
@@ -943,6 +948,35 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSelect(JNIEnv*, job
     if (g.gb) g.gb->fxSelect(chain, slot);
 }
 
+// BEAT FX (M7 §4): la tablet manda pulsar / soltar el pad 0..15 como un pad del MK2 en modo BEAT FX.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxPad(JNIEnv*, jobject, jint pad, jboolean down) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxPad(pad, down == JNI_TRUE);
+}
+// 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetQuant(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetQuant(index);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetLatch(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetLatch(on == JNI_TRUE);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetWet(JNIEnv*, jobject, jfloat wet) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetWet(wet);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetCtl(JNIEnv*, jobject, jfloat x, jboolean touching) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetCtl(x, touching == JNI_TRUE);
+}
+
+// Proyecto nuevo en blanco (M7 §6). Sin confirmacion: la pide la tablet si project.dirty. Asincrono (trabajador).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_newProject(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->newProject();
+}
+
 // 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu (0..1), fxUsed. Sin motor: 0.
 JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_mixerMeters(JNIEnv* env, jobject, jint bank) {
     float m[30] = {};
@@ -1049,6 +1083,29 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     for (size_t i = 0; i < s.levels16Labels.size(); ++i) j += (i ? "," : "") + jsonStr(s.levels16Labels[i]);
     j += "]";
     j += ",\"lcdPalette\":" + std::to_string(s.lcdPalette);
+    // Touch strip FX / THROW (M7 §4b): destino asignado ("" = ninguno), SPRING y AUX del THROW (0..3)
+    j += ",\"stripTarget\":" + jsonStr(s.stripTarget);
+    j += std::string(",\"spring\":") + jsonBool(s.stripSpring);
+    j += ",\"throwAux\":" + std::to_string(s.throwAux);
+    {
+        // BEAT FX (M7 §4): indices de pad 0..15 (-1 = ninguno), wet 0..1
+        const mk2::app::BeatFxStatus& b = s.beatFx;
+        j += ",\"beatfx\":{\"active\":" + std::to_string(b.active);
+        j += ",\"pending\":" + std::to_string(b.pending);
+        j += ",\"held\":[";
+        for (size_t i = 0; i < b.held.size(); ++i) j += (i ? "," : "") + std::to_string(b.held[i]);
+        j += "]";
+        j += ",\"quant\":" + std::to_string(b.quant);
+        j += std::string(",\"latch\":") + jsonBool(b.latch);
+        j += ",\"wet\":" + jsonNum(b.wet);
+        j += ",\"pads\":[";
+        for (int i = 0; i < mk2::kBeatFxCount; ++i) {
+            const mk2::BeatFxId id = mk2::beatFxForPad(i);
+            j += std::string(i ? "," : "") + "{\"id\":" + jsonStr(mk2::beatFxId(id)) +
+                 ",\"name\":" + jsonStr(mk2::beatFxName(id)) + ",\"fam\":" + std::to_string(mk2::app::beatFxFamily(i)) + "}";
+        }
+        j += "],\"ctlLabel\":" + jsonStr(b.ctlLabel) + "}";
+    }
     {
         // Maquina de muestreo GLOBAL (pagina "machine"; los campos editables van por page.fields).
         const mk2::app::MachineStatus& m = s.machine;

@@ -236,6 +236,10 @@ std::string focusId(Rig& r) {
     if (pg.focus < 0 || pg.focus >= static_cast<int>(pg.fields.size())) return {};
     return pg.fields[static_cast<size_t>(pg.focus)].id;
 }
+// Pulsa el boton del strip hasta llegar al modo pedido (AUTO -> TUNE -> VOL -> FILTER -> PITCH -> FX -> THROW).
+void toStrip(Rig& r, StripMode m) {
+    for (int i = 0; i < 8 && r.gb.status().stripMode != m; ++i) r.press(Button::TOUCH_STRIP_BTN);
+}
 std::string fieldValue(Rig& r, const char* id) {
     for (const auto& f : r.gb.page().fields)
         if (f.id == id) return f.value;
@@ -910,14 +914,14 @@ TEST(mode_plus_pad_switches_page_without_sound) {
     CHECK(!r.gb.page().modeMenu);
     CHECK_EQ(countNoteOn(r), 0);  // los pads no suenan con MODE mantenido
     CHECK_EQ(r.gb.triggerCount(4), 0u);
-    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, -1, 12};
+    const int expect[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 12};
     for (int p = 0; p < 16; ++p) {
         r.press(Button::MAIN);
         r.down(Button::MODE);
         r.padHit(p, 100);
         r.up(Button::MODE);
         if (expect[p] >= 0) CHECK(r.gb.page().mode == static_cast<Mode>(expect[p]));
-        else CHECK(r.gb.page().mode == Mode::Main);  // el pad 15 sin uso (el 14 es FX)
+        else CHECK(r.gb.page().mode == Mode::Main);  // sin pads libres: M7 uso el 15 para BEAT FX
     }
     r.render(2);
     CHECK_EQ(countNoteOn(r), 0);
@@ -1279,11 +1283,19 @@ TEST(locate_and_seek_move_playhead) {
     CHECK(r.gb.engine().snapshotStatus().tick < 20u);
 }
 
-TEST(strip_button_cycles_modes_tune_vol_focus_filter_pitch) {
+TEST(strip_button_cycles_modes_auto_tune_vol_filter_pitch_fx_throw) {
     Rig r;
     r.gb.loadTestKit(0);
     CHECK(r.attach());
+    CHECK(r.gb.status().stripMode == StripMode::Auto);  // por defecto: AUTO (en MAIN se comporta como TUNE)
+    r.strip(16383);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    r.gb.setMode(Mode::Main);
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
     CHECK(r.gb.status().stripMode == StripMode::Tune);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: TUNE"));
     r.press(Button::TOUCH_STRIP_BTN);
     r.gb.pumpUi();
     CHECK(r.gb.status().stripMode == StripMode::Vol);
@@ -1292,15 +1304,7 @@ TEST(strip_button_cycles_modes_tune_vol_focus_filter_pitch) {
     CHECK_EQ(r.gb.status().volumeDb, 6);
     r.strip(0);
     CHECK_EQ(r.gb.status().volumeDb, -40);
-    r.press(Button::TOUCH_STRIP_BTN);
-    r.gb.pumpUi();
-    CHECK(r.gb.status().stripMode == StripMode::Focus);
-    CHECK_EQ(r.gb.status().message, std::string("STRIP: FOCUS"));
-    r.strip(8192);  // foco en Tempo: mitad del rango 50..200
-    r.render(1);
-    CHECK(std::abs(r.gb.status().bpm - 125.0) < 0.11);
-    CHECK_EQ(r.gb.status().volumeDb, -40);  // el volumen ya no se toca
-    r.press(Button::TOUCH_STRIP_BTN);
+    r.press(Button::TOUCH_STRIP_BTN);  // FOCUS ya no esta en el ciclo: VOL -> FILTER
     r.gb.pumpUi();
     CHECK(r.gb.status().stripMode == StripMode::Filter);
     CHECK_EQ(r.gb.status().message, std::string("STRIP: FILTER"));
@@ -1310,11 +1314,16 @@ TEST(strip_button_cycles_modes_tune_vol_focus_filter_pitch) {
     CHECK_EQ(r.gb.status().message, std::string("STRIP: PITCH"));
     r.press(Button::TOUCH_STRIP_BTN);
     r.gb.pumpUi();
-    CHECK(r.gb.status().stripMode == StripMode::Tune);
-    CHECK_EQ(r.gb.status().message, std::string("STRIP: TUNE"));
-    r.strip(16383);
-    r.gb.setMode(Mode::Program);
-    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+    CHECK(r.gb.status().stripMode == StripMode::Fx);  // M7 §4b: sin destino asignado
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: SHIFT+TOUCH = ASIGNAR"));
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Throw);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: THROW B"));
+    r.press(Button::TOUCH_STRIP_BTN);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Auto);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: AUTO"));
     // QUANTIZE mantenido + strip sigue eligiendo el grid en cualquier modo del strip
     r.gb.setMode(Mode::Main);
     r.down(Button::QUANTIZE);
@@ -2028,7 +2037,7 @@ TEST(strip_filter_mode_sets_cutoff_of_selected_pad_and_turns_filter_on) {
     CHECK(r.attach());
     r.padHit(2, 100);  // selecciona A03
     r.render(2);
-    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> VOL -> FOCUS -> FILTER
+    toStrip(r, StripMode::Filter);
     CHECK(r.gb.status().stripMode == StripMode::Filter);
     r.gb.setMode(Mode::Program);
     CHECK_EQ(fieldValue(r, "ftype"), std::string("OFF"));
@@ -2080,7 +2089,7 @@ TEST(strip_filter_mode_changes_the_sound_of_a_voice_already_playing) {
     r.gb.engine().sampler().setSample(5, noise);
     CHECK(r.attach());
     r.gb.selectSlot(5);
-    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);
+    toStrip(r, StripMode::Filter);
     r.gb.hostPadDown(5, 127);
     r.render(40);
     auto energy = [](const std::vector<float>& v) {
@@ -2104,7 +2113,7 @@ TEST(strip_pitch_mode_bends_relative_to_first_touch_and_returns_to_zero_on_relea
     r.gb.engine().sampler().setSample(5, sine1k(static_cast<size_t>(kRate) * 6));
     CHECK(r.attach());
     r.gb.selectSlot(5);
-    for (int i = 0; i < 4; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> .. -> PITCH
+    toStrip(r, StripMode::Pitch);
     CHECK(r.gb.status().stripMode == StripMode::Pitch);
     r.gb.hostPadDown(5, 127);
     r.render(60);
@@ -2147,7 +2156,7 @@ TEST(strip_pitch_mode_bends_relative_to_first_touch_and_returns_to_zero_on_relea
     r.strip(16000);
     r.render(60);
     CHECK(crossingsOf(r.capture(38)) > base + 12);
-    r.press(Button::TOUCH_STRIP_BTN);  // PITCH -> TUNE
+    toStrip(r, StripMode::Tune);
     r.render(60);
     CHECK(std::abs(crossingsOf(r.capture(38)) - base) < 8);
     r.up(Button::TOUCH_STRIP_TOUCH);
@@ -2157,7 +2166,7 @@ TEST(strip_leds_show_position_and_pitch_center) {
     Rig r;
     r.gb.loadTestKit(0);
     CHECK(r.attach());
-    for (int i = 0; i < 3; ++i) r.press(Button::TOUCH_STRIP_BTN);  // FILTER
+    toStrip(r, StripMode::Filter);
     r.strip(16383);
     r.gb.pumpUi();
     CHECK_EQ(r.lastLed(kStripLedFirstCc + 8), 127);  // extremo derecho
@@ -3661,7 +3670,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
         std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    CHECK(text.find("\"version\": 5") != std::string::npos);
+    CHECK(text.find("\"version\": 6") != std::string::npos);
     CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
     // Cambiarlo todo y recargar
     r.gb.setModeById("machine");
@@ -4585,8 +4594,8 @@ TEST(sample_page_mk2_buttons_zoom_strip_cursor_and_leaving_the_page_stops_the_au
     CHECK_EQ(fieldValue(r, "zoom"), std::string("32x"));
     r.gb.fieldDefault(fieldIdx(r, "zoom"));
     CHECK_EQ(fieldValue(r, "zoom"), std::string("1x"));
-    // strip en FOCO recorre el cursor
-    for (int i = 0; i < 2; ++i) r.press(Button::TOUCH_STRIP_BTN);  // TUNE -> VOL -> FOCO
+    // strip en AUTO (por defecto) recorre el cursor en SAMPLE
+    CHECK(r.gb.status().stripMode == StripMode::Auto);
     r.strip(8192);
     CHECK(std::abs(static_cast<double>(r.gb.status().sampleEdit.cursor) - 50000.0) < 200.0);
     r.strip(0);
@@ -5421,7 +5430,7 @@ TEST(project_v3_roundtrips_16_sequences_song_and_names_and_v2_loads_into_sequenc
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v3" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 5") != std::string::npos);
+        CHECK(text.find("\"version\": 6") != std::string::npos);
         CHECK(text.find("\"sequences\"") != std::string::npos);
         // un cambio en las secuencias lo marca como modificado
         r.gb.seqSetName(2, "otra");
@@ -5730,7 +5739,7 @@ TEST(mode_plus_pad_14_opens_fx_and_mixer_page_has_its_fields) {
     CHECK_EQ(std::string(app::modeId(Mode::Fx)), std::string("fx"));
     CHECK_EQ(app::lcdc::padOfMode(Mode::Fx), 13);
     CHECK_EQ(std::string(app::lcdc::modeAbbrev(13)), std::string("FX"));
-    CHECK(static_cast<int>(Mode::Fx) == app::kModeCount - 1 && static_cast<int>(Mode::Machine) == app::kModeCount - 2);
+    CHECK(static_cast<int>(Mode::BeatFx) == app::kModeCount - 1 && static_cast<int>(Mode::Fx) == app::kModeCount - 2);
     const char* fids[] = {"loc", "idx", "slot", "type", "p1", "p2", "p3", "p4", "mix", "ret"};
     const auto fp = r.gb.page();
     CHECK_EQ(fp.fields.size(), static_cast<size_t>(10));
@@ -5750,11 +5759,11 @@ TEST(mode_plus_pad_14_opens_fx_and_mixer_page_has_its_fields) {
     r.padHit(8, 100);  // pad 9
     r.up(Button::MODE);
     CHECK(r.gb.page().mode == Mode::Mixer);
-    const char* mids[] = {"ch", "vol", "pan", "snda", "sndb", "sndc", "sndd", "eqlo", "eqmid", "eqfrq", "eqhi", "mute", "solo"};
+    const char* mids[] = {"ch", "vol", "pan", "snda", "sndb", "sndc", "sndd", "eqlo", "eqmid", "eqfrq", "eqhi", "mute", "solo", "spring", "throw"};
     const auto mp = r.gb.page();
-    CHECK_EQ(mp.fields.size(), static_cast<size_t>(13));
-    for (size_t i = 0; i < mp.fields.size() && i < 13; ++i) CHECK_EQ(mp.fields[i].id, std::string(mids[i]));
-    CHECK_EQ(mp.focus, 1);
+    CHECK_EQ(mp.fields.size(), static_cast<size_t>(15));
+    for (size_t i = 0; i < mp.fields.size() && i < 15; ++i) CHECK_EQ(mp.fields[i].id, std::string(mids[i]));
+    CHECK_EQ(mp.focus, 2);  // foco por defecto en pan: el strip AUTO ya mueve el vol
     r.render(2);
     r.padHit(2, 100);  // los pads suenan y seleccionan el canal
     r.render(2);
@@ -5768,7 +5777,9 @@ TEST(mixer_fields_edit_vol_pan_sends_and_eq_and_the_engine_receives_them) {
     CHECK(r.attach());
     r.gb.setMode(Mode::Mixer);
     r.gb.selectSlot(5);
-    r.jog(-3);  // foco en vol (por defecto): -3 dB
+    CHECK_EQ(focusId(r), std::string("pan"));  // foco por defecto: pan (el strip AUTO ya mueve el vol)
+    r.gb.focusField(fieldIdx(r, "vol"));
+    r.jog(-3);  // foco en vol: -3 dB
     CHECK_EQ(fieldValue(r, "vol"), std::string("-3.0dB"));
     CHECK(std::fabs(chOf(r, 5).vol + 3.0f) < 1e-4f);
     r.press(Button::NUDGE_RIGHT);  // pan
@@ -6524,7 +6535,7 @@ TEST(project_v5_roundtrips_the_whole_mixer_and_v3_loads_defaults) {
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v5" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 5") != std::string::npos);
+        CHECK(text.find("\"version\": 6") != std::string::npos);
         CHECK(text.find("\"send\"") != std::string::npos && text.find("\"eq\"") != std::string::npos);
         CHECK(text.find("\"programs\"") != std::string::npos && text.find("\"aux\"") != std::string::npos &&
               text.find("\"master\"") != std::string::npos && text.find("\"ins\"") != std::string::npos);
@@ -7002,6 +7013,922 @@ TEST(autosave_runs_when_the_transport_stops) {
     CHECK(waitFor(r, [&] { return fs::last_write_time(pj, ec) != t0; }, 8000));
     settle(r);
     CHECK(readText(pj).find("\"bpm\": 90") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// M7-B: BEAT FX, touch strip FX / THROW, proyecto nuevo en blanco, LEDs de banco
+// ---------------------------------------------------------------------------
+namespace {
+
+void bfPadDown(Rig& r, int pad) { r.t.inject({0x99, kPadNotes[static_cast<size_t>(pad)], 100}); }
+void bfPadUp(Rig& r, int pad) { r.t.inject({0x89, kPadNotes[static_cast<size_t>(pad)], 0}); }
+void enterBeatFx(Rig& r) {
+    r.down(Button::MODE);
+    r.padHit(14, 100);  // MODE + pad 15
+    r.up(Button::MODE);
+}
+int bfActiveIdx(Rig& r) { return static_cast<int>(r.gb.engine().beatFxActive()); }
+void touchStrip(Rig& r, bool down) {
+    if (down) r.down(Button::TOUCH_STRIP_TOUCH);
+    else r.up(Button::TOUCH_STRIP_TOUCH);
+}
+void stripBtn(Rig& r, int times) {
+    for (int i = 0; i < times; ++i) r.press(Button::TOUCH_STRIP_BTN);
+}
+void learn(Rig& r) {  // SHIFT + tocar el strip
+    r.down(Button::SHIFT);
+    touchStrip(r, true);
+    touchStrip(r, false);
+    r.up(Button::SHIFT);
+}
+
+}  // namespace
+
+TEST(m7_mode_plus_pad_15_opens_beat_fx_with_its_fields) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    enterBeatFx(r);
+    CHECK(r.gb.page().mode == Mode::BeatFx);
+    CHECK_EQ(r.gb.page().title, std::string("BEAT FX"));
+    CHECK_EQ(std::string(app::modeId(Mode::BeatFx)), std::string("beatfx"));
+    CHECK_EQ(app::kModeCount, 16);
+    CHECK_EQ(app::lcdc::padOfMode(Mode::BeatFx), 14);
+    CHECK_EQ(std::string(app::lcdc::modeAbbrev(14)), std::string("BEAT"));
+    Mode m;
+    CHECK(app::modeFromId("beatfx", m) && m == Mode::BeatFx);
+    CHECK(r.gb.setModeById("main") && r.gb.setModeById("beatfx") && r.gb.page().mode == Mode::BeatFx);
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/16"));
+    CHECK_EQ(fieldValue(r, "latch"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "wet"), std::string("100%"));
+    // el jog cambia el campo con foco (quant): 1/16 -> 1/8
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/8"));
+    r.gb.fieldDefault(fieldIdx(r, "quant"));
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/16"));
+    CHECK_EQ(r.gb.status().beatFx.quant, 1);
+}
+
+TEST(m7_beat_fx_pads_do_not_play_samples_and_start_the_right_effect) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.render(2);
+    for (int p = 1; p < 16; ++p) {
+        bfPadDown(r, p);
+        r.render(3);
+        CHECK(r.gb.engine().beatFxActive() == beatFxForPad(p));
+        CHECK_EQ(r.gb.status().beatFx.active, p);
+        CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(1));
+        bfPadUp(r, p);
+        r.render(6);
+        CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+        CHECK_EQ(r.gb.status().beatFx.active, -1);
+    }
+    CHECK_EQ(countNoteOn(r), 0);  // los pads no tocan samples
+    CHECK_EQ(r.gb.triggerCount(0), 0u);
+    CHECK_EQ(std::string(beatFxId(beatFxForPad(6))), std::string("rev"));  // pad 7 = REVERSE (indice 6)
+}
+
+TEST(m7_beat_fx_hold_stack_returns_to_the_previous_pad) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    bfPadDown(r, 3);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 3);
+    bfPadDown(r, 5);  // manda el ultimo
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 5);
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(2));
+    bfPadUp(r, 5);  // vuelve al anterior que sigue pulsado
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 3);
+    bfPadDown(r, 8);
+    bfPadUp(r, 3);  // soltar uno de debajo no cambia lo que suena
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 8);
+    bfPadUp(r, 8);  // soltar todos para
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    CHECK(r.gb.status().beatFx.held.empty());
+    // el pad 1 (OFF) suelta lo que suene aunque siga pulsado otro
+    bfPadDown(r, 9);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 9);
+    bfPadDown(r, 0);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    bfPadUp(r, 9);
+    bfPadUp(r, 0);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 0);
+}
+
+TEST(m7_beat_fx_latch_toggles_changes_and_releases) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.gb.fieldDefault(fieldIdx(r, "latch"));
+    r.gb.focusField(fieldIdx(r, "latch"));
+    r.press(Button::JOG_PRESS);  // enter: ON
+    CHECK_EQ(fieldValue(r, "latch"), std::string("ON"));
+    CHECK(r.gb.status().beatFx.latch);
+    r.padHit(4, 100);  // pulsar y soltar: queda enganchado
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 4);
+    r.padHit(7, 100);  // otro pad lo cambia
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 7);
+    r.padHit(7, 100);  // el mismo lo suelta
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    r.padHit(9, 100);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 9);
+    r.padHit(0, 100);  // el pad 1 lo suelta
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    // cambiar el modo (latch -> hold) con algo enganchado lo suelta
+    r.padHit(9, 100);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 9);
+    r.gb.beatFxSetLatch(false);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    CHECK(!r.gb.status().beatFx.latch);
+}
+
+TEST(m7_beat_fx_quant_waits_for_the_right_grid_and_pending_is_reported) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.gb.play();
+    r.render(4);  // el cabezal ya salio de 0
+    r.gb.beatFxSetQuant(1);  // 1/16 = 240 ticks = ~31 bloques a 90 BPM
+    bfPadDown(r, 2);
+    r.render(1);
+    CHECK(r.gb.engine().beatFxPending());
+    CHECK_EQ(r.gb.status().beatFx.pending, 2);
+    r.render(45);
+    CHECK(!r.gb.engine().beatFxPending());
+    CHECK_EQ(bfActiveIdx(r), 2);
+    CHECK_EQ(r.gb.status().beatFx.pending, -1);
+    bfPadUp(r, 2);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    r.gb.beatFxSetQuant(4);  // BAR: 3840 ticks = ~500 bloques
+    CHECK_EQ(r.gb.status().beatFx.quant, 4);
+    r.render(10);
+    bfPadDown(r, 2);
+    r.render(60);  // un 1/16 ya habria arrancado
+    CHECK(r.gb.engine().beatFxPending());
+    CHECK_EQ(bfActiveIdx(r), 0);
+    r.render(520);
+    CHECK(!r.gb.engine().beatFxPending());
+    CHECK_EQ(bfActiveIdx(r), 2);
+    bfPadUp(r, 2);
+    r.render(6);
+    // OFF: al instante aunque el transporte vaya
+    r.gb.beatFxSetQuant(0);
+    bfPadDown(r, 6);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 6);
+    bfPadUp(r, 6);
+    CHECK_EQ(std::string(app::beatFxQuantName(3)), std::string("1/4"));
+    CHECK_EQ(app::beatFxQuantTicks(1), 240);
+    CHECK_EQ(app::beatFxQuantTicks(2), 480);
+    CHECK_EQ(app::beatFxQuantTicks(3), 960);
+    CHECK_EQ(app::beatFxQuantTicks(4), 3840);
+    CHECK_EQ(app::beatFxQuantTicks(0), 0);
+}
+
+TEST(m7_beat_fx_leaving_the_mode_stops_held_but_keeps_latched) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    bfPadDown(r, 4);  // mantenido
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 4);
+    r.press(Button::MAIN);  // salir del modo con el pad aun pulsado
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    bfPadUp(r, 4);  // ya en MAIN: solo suelta el pad (no hay nada que parar ni samples)
+    r.render(2);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    // enganchado: sigue sonando al salir y se puede soltar al volver
+    enterBeatFx(r);
+    r.gb.beatFxSetLatch(true);
+    r.padHit(5, 100);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 5);
+    r.press(Button::MAIN);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 5);
+    enterBeatFx(r);
+    r.padHit(0, 100);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+}
+
+TEST(m7_beat_fx_host_calls_share_the_logic_and_the_strip_goes_to_ctl_and_wet) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.beatFxPad(2, true);  // la tablet: igual que el MK2
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 2);
+    r.gb.beatFxPad(2, false);
+    r.render(6);
+    CHECK_EQ(bfActiveIdx(r), 0);
+    r.gb.beatFxSetWet(0.4f);
+    CHECK(std::abs(r.gb.status().beatFx.wet - 0.4f) < 1e-6f);
+    CHECK_EQ(r.gb.status().beatFx.ctlLabel, std::string("WET"));
+    // strip del MK2 en BEAT FX con un efecto cuyo strip es el wet (REPEAT): tambien mueve el wet
+    enterBeatFx(r);
+    bfPadDown(r, 2);
+    r.render(3);
+    touchStrip(r, true);
+    r.strip(8192);
+    CHECK(std::abs(r.gb.status().beatFx.wet - 0.5f) < 0.01f);
+    touchStrip(r, false);
+    bfPadUp(r, 2);
+    r.render(6);
+    // con GATE (profundidad) el strip no toca el wet
+    r.gb.beatFxSetWet(0.7f);
+    bfPadDown(r, 10);
+    r.render(3);
+    CHECK_EQ(r.gb.status().beatFx.ctlLabel, std::string("DEPTH"));
+    touchStrip(r, true);
+    r.strip(2000);
+    CHECK(std::abs(r.gb.status().beatFx.wet - 0.7f) < 1e-6f);
+    touchStrip(r, false);
+    // aunque el strip este en AUTO, en BEAT FX va al ctl y no afina el pad
+    CHECK(r.gb.status().stripMode == StripMode::Auto);
+    bfPadUp(r, 10);
+    r.render(6);
+    CHECK_EQ(std::string(app::beatFxCtlLabel(7)), std::string("DURATION"));
+    CHECK_EQ(std::string(app::beatFxCtlLabel(9)), std::string("POSITION"));
+    CHECK_EQ(std::string(app::beatFxCtlLabel(13)), std::string("CUTOFF"));
+    CHECK_EQ(std::string(app::beatFxCtlLabel(14)), std::string("FEEDBACK"));
+    CHECK_EQ(std::string(app::beatFxCtlLabel(15)), std::string("AMOUNT"));
+    CHECK_EQ(app::beatFxFamily(0), 0);
+    CHECK_EQ(app::beatFxFamily(5), 1);
+    CHECK_EQ(app::beatFxFamily(6), 2);
+    CHECK_EQ(app::beatFxFamily(11), 3);
+    CHECK_EQ(app::beatFxFamily(12), 4);
+    CHECK_EQ(app::beatFxFamily(13), 5);
+    CHECK_EQ(app::beatFxFamily(14), 6);
+    CHECK_EQ(app::beatFxFamily(15), 7);
+}
+
+TEST(m7_beat_fx_pad_leds_use_family_colors_and_the_active_pad_is_brightest) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    bfPadDown(r, 6);
+    r.render(3);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    // ultimo mensaje de colores de pads: cabecera F0 47 47 4A 65, longitud (2 bytes), 16 x {pad, r, g, b}
+    const std::vector<std::uint8_t>* last = nullptr;
+    for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+        if (it->size() == 5 + 2 + 64 + 1 && (*it)[1] == 0x47 && (*it)[3] == 0x4A && (*it)[4] == 0x65) {
+            last = &*it;
+            break;
+        }
+    CHECK(last != nullptr);
+    if (last) {
+        auto mx = [&](int pad) {
+            const size_t o = 7 + static_cast<size_t>(pad) * 4;
+            return std::max({(*last)[o + 1], (*last)[o + 2], (*last)[o + 3]});
+        };
+        CHECK_EQ(static_cast<int>(mx(6)), 127);       // el activo (REVERSE, familia TIEMPO) al maximo
+        CHECK(mx(7) < 60 && mx(7) > 0);               // su vecino de la misma familia, tenue
+        CHECK(mx(0) < 40 && mx(0) > 0);               // el pad 1 en blanco tenue
+        CHECK(mx(1) < 60 && mx(1) > 0);               // REPEAT tenue
+        const size_t o6 = 7 + 6 * 4, o10 = 7 + 10 * 4;
+        CHECK(((*last)[o6 + 1] != (*last)[o10 + 1]) || ((*last)[o6 + 2] != (*last)[o10 + 2]) || ((*last)[o6 + 3] != (*last)[o10 + 3]));
+    }
+    bfPadUp(r, 6);
+}
+
+TEST(m7_beat_fx_lcd_worst_case_layout) {
+    // Todas las celdas caben (40 px) y la linea de estado, el titulo y el aviso no se pisan
+    for (int p = 0; p < 16; ++p) {
+        CHECK(Framebuffer::textWidth(app::lcdc::detail::beatFxLcdName(p), 1) <= 38);
+        CHECK(Framebuffer::textWidth(beatFxName(beatFxForPad(p)), 1) <= 74);  // el titulo no se recorta
+    }
+    CHECK(Framebuffer::textWidth("Q1/16", 1) + 6 + Framebuffer::textWidth("LATCH OFF", 1) + 6 + Framebuffer::textWidth("W100%", 1) <= 156);
+    for (int pal = 0; pal < 3; ++pal)
+        for (int cas = 0; cas < 4; ++cas) {
+            app::lcdc::Model m;
+            m.palette = pal;
+            m.mode = Mode::BeatFx;
+            m.fields = {{"quant", "Quant", "1/16", true}, {"latch", "Latch", "OFF", true}, {"wet", "Wet", "100%", true}};
+            m.focus = cas == 3 ? 2 : 0;
+            m.bfActive = cas == 0 ? -1 : (cas == 1 ? 3 : 15);
+            m.bfPending = cas >= 2 ? 6 : -1;
+            m.bfBlink = cas == 2;
+            m.titleRight = m.bfActive >= 0 ? beatFxName(beatFxForPad(m.bfActive)) : "-";
+            if (cas == 1) m.titleRight = "RPT 1/16";
+            Framebuffer fb;
+            app::lcdc::draw(fb, m);
+            const app::lcdc::Palette pl = app::lcdc::palette(pal);
+            auto at = [&](int x, int y) {
+                const std::uint8_t* d = fb.data() + (y * kLcdWidth + x) * 3;
+                return d[0] == pl.bg.r && d[1] == pl.bg.g && d[2] == pl.bg.b;
+            };
+            // sin aviso: la franja del mensaje (filas 71..79) y el hueco entre la rejilla y la linea de estado quedan libres
+            for (int y = 71; y < kLcdHeight; ++y)
+                for (int x = 0; x < kLcdWidth; ++x) CHECK(at(x, y));
+            for (int x = 0; x < kLcdWidth; ++x) CHECK(at(x, 61));
+            // la ultima columna (x = 159) solo la toca el borde de la ultima celda (hasta x = 160 de la rejilla)
+            const auto msgs = fb.toLcdMessages();
+            CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+            std::size_t png = 0;
+            for (const auto& s : msgs) {
+                CHECK(s.size() <= kLcdMaxSysexSafe);
+                const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+            }
+            CHECK(png < 2400);
+            std::vector<std::array<std::uint8_t, 3>> colors;
+            for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+            }
+            CHECK_EQ(colors.size(), static_cast<size_t>(2));
+            // con aviso largo tambien (la franja del mensaje lo recorta con "...")
+            m.message = "NEW: DISCARD CHANGES? JOG=OK";
+            Framebuffer fb2;
+            app::lcdc::draw(fb2, m);
+            CHECK(fb2.toLcdMessages().size() == 6);
+        }
+}
+
+TEST(m7_strip_fx_learn_from_mixer_and_fx_and_control_from_any_page) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    // sin destino: el LCD lo dice y el strip no hace nada
+    stripBtn(r, 5);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Fx);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: SHIFT+TOUCH = ASIGNAR"));
+    CHECK(r.gb.status().stripTarget.empty());
+    touchStrip(r, true);
+    r.strip(16383);
+    touchStrip(r, false);
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol) < 1e-6f);
+    // learn en MIXER: foco en vol del pad A01
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(0);
+    r.gb.focusField(fieldIdx(r, "vol"));
+    learn(r);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A01 VOL"));
+    CHECK(r.gb.status().stripMode == StripMode::Fx);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: PAD A01 VOL"));
+    // control desde otra pagina (MAIN) por el mismo camino que el campo
+    r.gb.setMode(Mode::Main);
+    touchStrip(r, true);
+    r.strip(8192);
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - (-27.0f)) < 0.05f);
+    r.strip(16383);
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - 6.0f) < 0.05f);
+    touchStrip(r, false);  // SPRING OFF: se queda
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - 6.0f) < 0.05f);
+    r.gb.mixSetVol(0, 0.0f);
+    // learn en FX: AUX B, TIME del DELAY
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0 + 1, 0);
+    r.gb.focusField(fieldIdx(r, "p1"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("AUX B TIME"));
+    r.gb.focusField(fieldIdx(r, "mix"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("AUX B MIX"));
+    r.gb.focusField(fieldIdx(r, "ret"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("AUX B RET"));
+    touchStrip(r, true);
+    r.strip(0);
+    CHECK(std::abs(r.gb.status().mixer.aux[1].ret - (-60.0f)) < 0.05f);
+    touchStrip(r, false);
+    r.gb.fxSetReturn(1, 0.0f);
+    // un campo no numerico no se asigna y deja el destino anterior
+    r.gb.focusField(fieldIdx(r, "type"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("AUX B RET"));
+    // EQ y envio del MIXER
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(3);
+    r.gb.focusField(fieldIdx(r, "eqmid"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 EQ MID"));
+    r.gb.focusField(fieldIdx(r, "sndc"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 SEND C"));
+    touchStrip(r, true);
+    r.strip(16383);
+    touchStrip(r, false);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].send[2] - 1.0f) < 1e-6f);
+    // la posicion durante el toque con SHIFT no mueve nada
+    r.gb.mixSetSend(3, 2, 0.25f);
+    r.down(Button::SHIFT);
+    touchStrip(r, true);
+    r.strip(16383);
+    touchStrip(r, false);
+    r.up(Button::SHIFT);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].send[2] - 0.25f) < 1e-6f);
+}
+
+TEST(m7_strip_fx_spring_returns_to_the_previous_value_in_about_150_ms) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(0);
+    r.gb.mixSetVol(0, -3.0f);
+    CHECK_EQ(fieldValue(r, "spring"), std::string("OFF"));
+    r.gb.adjustField(fieldIdx(r, "spring"), 1, false);
+    CHECK_EQ(fieldValue(r, "spring"), std::string("ON"));
+    CHECK(r.gb.status().stripSpring);
+    r.gb.focusField(fieldIdx(r, "vol"));
+    learn(r);
+    touchStrip(r, true);
+    r.strip(16383);
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - 6.0f) < 0.05f);
+    touchStrip(r, false);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - 6.0f) < 0.2f);  // acaba de soltar
+    r.advanceMs(75);
+    r.gb.pumpUi();
+    const float mid = r.gb.status().mixer.ch[0].vol;
+    CHECK(mid < 5.0f && mid > -2.5f);  // a mitad de camino
+    r.advanceMs(120);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - (-3.0f)) < 1e-4f);
+    // sin SPRING (campo en OFF) se queda donde esta
+    r.gb.adjustField(fieldIdx(r, "spring"), -1, false);
+    touchStrip(r, true);
+    r.strip(0);
+    touchStrip(r, false);
+    r.advanceMs(300);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - (-60.0f)) < 0.05f);
+}
+
+TEST(m7_strip_throw_pad_bank_and_return) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Mixer);
+    CHECK_EQ(fieldValue(r, "throw"), std::string("B"));
+    CHECK_EQ(r.gb.status().throwAux, 1);
+    r.gb.selectSlot(2);
+    r.gb.mixSetSend(2, 1, 0.2f);
+    stripBtn(r, 6);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().stripMode == StripMode::Throw);
+    CHECK_EQ(r.gb.status().message, std::string("STRIP: THROW B"));
+    touchStrip(r, true);
+    r.strip(16383);
+    CHECK(std::abs(r.gb.status().mixer.ch[2].send[1] - 1.0f) < 1e-6f);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].send[1]) < 1e-6f);  // solo el pad seleccionado
+    touchStrip(r, false);
+    r.advanceMs(50);
+    r.gb.pumpUi();
+    const float mid = r.gb.status().mixer.ch[2].send[1];
+    CHECK(mid < 1.0f && mid > 0.2f);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().mixer.ch[2].send[1] - 0.2f) < 1e-6f);
+    // otro AUX
+    r.gb.adjustField(fieldIdx(r, "throw"), 1, false);
+    CHECK_EQ(fieldValue(r, "throw"), std::string("C"));
+    touchStrip(r, true);
+    r.strip(8192);
+    CHECK(std::abs(r.gb.status().mixer.ch[2].send[2] - 0.5f) < 0.01f);
+    touchStrip(r, false);
+    r.advanceMs(200);
+    r.gb.pumpUi();
+    CHECK(std::abs(r.gb.status().mixer.ch[2].send[2]) < 1e-6f);
+    // con SHIFT: todos los pads del banco
+    r.gb.adjustField(fieldIdx(r, "throw"), -1, false);
+    r.down(Button::SHIFT);
+    touchStrip(r, true);
+    r.strip(16383);
+    for (int i = 0; i < 16; ++i) CHECK(std::abs(r.gb.status().mixer.ch[static_cast<size_t>(i)].send[1] - 1.0f) < 1e-6f);
+    touchStrip(r, false);
+    r.up(Button::SHIFT);
+    r.advanceMs(200);
+    r.gb.pumpUi();
+    for (int i = 0; i < 16; ++i)
+        CHECK(std::abs(r.gb.status().mixer.ch[static_cast<size_t>(i)].send[1] - (i == 2 ? 0.2f : 0.0f)) < 1e-6f);
+}
+
+TEST(m7_strip_fx_without_pump_the_worker_ticks_the_spring) {
+    // Sin pumpUi (la tablet sola): el trabajador avanza la rampa de SPRING con el reloj de las opciones
+    Rig r;
+    Lib l("m7_spring_worker");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.mixSetVol(5, -6.0f);
+    r.gb.setStripSpring(true);
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(5);
+    r.gb.focusField(fieldIdx(r, "vol"));
+    learn(r);
+    touchStrip(r, true);
+    r.strip(16383);
+    CHECK(std::abs(r.gb.status().mixer.ch[5].vol - 6.0f) < 0.05f);
+    touchStrip(r, false);
+    r.advanceMs(400);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3000) &&
+           std::abs(r.gb.status().mixer.ch[5].vol - (-6.0f)) > 1e-4f)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(std::abs(r.gb.status().mixer.ch[5].vol - (-6.0f)) < 1e-4f);
+    settle(r);
+}
+
+TEST(m7_new_project_empties_everything) {
+    Rig r;
+    Lib l("m7_new_blank");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    settle(r);
+    // ensuciar de todo
+    r.gb.setBpm(133.0);
+    r.gb.toggleSlotMute(3);
+    r.gb.mixSetVol(2, -9.0f);
+    r.gb.mixSetSend(2, 0, 0.6f);
+    r.gb.fxSetReturn(0, -12.0f);
+    r.gb.fxSetTypeById(kChainAux0 + 2, 0, "drive");
+    r.gb.pgmSetVol(0, -4.0f);
+    r.gb.hostSetLengthBars(4);
+    r.gb.songInsert(0, 1, 2);
+    r.gb.beatFxSetQuant(3);
+    r.gb.beatFxSetLatch(true);
+    r.gb.beatFxSetWet(0.3f);
+    r.gb.setStripSpring(true);
+    r.gb.setThrowAux(3);
+    r.gb.selectSlot(7);
+    SeqEvent ev[2];
+    for (int i = 0; i < 2; ++i) {
+        ev[i].tick = static_cast<std::uint32_t>(480 * i);
+        ev[i].slot = static_cast<std::uint16_t>(i);
+        ev[i].vel = 100;
+        ev[i].durTicks = 100;
+    }
+    CHECK(r.gb.engine().loadSequence(ev, 2));
+    r.render(4);
+    CHECK_EQ(readSeq(r).size(), static_cast<size_t>(2));
+    CHECK(r.gb.status().project.dirty);
+    // un undo disponible antes
+    r.gb.hostClearSequence();
+    r.render(4);
+    CHECK(r.gb.status().undoDepth > 0);
+    // nuevo (sin confirmacion: la tablet la pide ella)
+    r.gb.newProject();
+    settle(r);
+    r.render(4);
+    const auto st = r.gb.status();
+    for (int i = 0; i < kSlots; ++i) CHECK(!r.gb.slotInfo(i).valid);
+    CHECK_EQ(readSeq(r).size(), static_cast<size_t>(0));
+    for (int i = 0; i < 16; ++i) {
+        CHECK(!st.seq.used[static_cast<size_t>(i)]);
+        CHECK_EQ(st.seq.lengths[static_cast<size_t>(i)], kDefaultLengthBars);
+    }
+    CHECK(st.seq.song.empty());
+    CHECK(!st.seq.songMode);
+    CHECK_EQ(st.lengthBars, kDefaultLengthBars);
+    CHECK(std::abs(st.bpm - kDefaultTempo) < 1e-9);
+    CHECK_EQ(st.undoDepth, 0);
+    CHECK_EQ(st.redoDepth, 0);
+    CHECK(!st.padMutes[3] && !r.gb.engine().slotMuted(3));
+    CHECK(std::abs(st.mixer.ch[2].vol) < 1e-6f && std::abs(st.mixer.ch[2].send[0]) < 1e-6f);
+    CHECK(std::abs(st.mixer.aux[0].ret) < 1e-6f);
+    CHECK(st.mixer.aux[0].chain[0] == FxType::Reverb && st.mixer.aux[1].chain[0] == FxType::Delay);
+    CHECK(st.mixer.aux[2].chain[0] == FxType::Off);
+    CHECK(std::abs(st.mixer.pgmVol) < 1e-6f);
+    CHECK_EQ(st.selectedSlot, 0);
+    CHECK_EQ(st.beatFx.quant, 1);
+    CHECK(!st.beatFx.latch && std::abs(st.beatFx.wet - 1.0f) < 1e-6f);
+    CHECK(!st.stripSpring && st.throwAux == 1 && st.stripTarget.empty());
+    CHECK(st.stripMode == StripMode::Auto);  // sin el campo en el proyecto: AUTO
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    CHECK(!st.project.dirty);
+    CHECK(st.project.name.rfind("PROJ_", 0) == 0);
+    // autoguardado inmediato
+    const fs::path pj = fs::path(l.projDir) / "_autosave" / "project.json";
+    CHECK(waitFor(r, [&] { return fs::is_regular_file(pj); }, 8000));
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    // tras cambiar algo vuelve a estar sucio
+    r.gb.setBpm(100.0);
+    CHECK(r.gb.status().project.dirty);
+}
+
+TEST(m7_new_project_asks_for_confirmation_with_unsaved_changes) {
+    Rig r;
+    Lib l("m7_new_confirm");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    settle(r);
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.status().project.dirty);
+    // SHIFT + MODE + pad 1
+    r.down(Button::SHIFT);
+    r.down(Button::MODE);
+    r.padHit(0, 100);
+    r.up(Button::MODE);
+    r.up(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NEW: DISCARD CHANGES? JOG=OK"));
+    CHECK(r.gb.page().mode == Mode::Main);  // no cambio de pagina
+    r.render(4);
+    CHECK(r.gb.slotInfo(0).valid);  // aun no se ha hecho
+    // girar el jog cancela
+    r.jog(1);
+    r.gb.pumpUi();
+    settle(r);
+    CHECK(r.gb.slotInfo(0).valid);
+    CHECK(r.gb.status().message != std::string("NEW: DISCARD CHANGES? JOG=OK"));
+    // y con la confirmacion (JOG = OK) se hace
+    r.gb.askNewProject();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NEW: DISCARD CHANGES? JOG=OK"));
+    r.press(Button::JOG_PRESS);
+    settle(r);
+    r.render(4);
+    CHECK(!r.gb.slotInfo(0).valid);
+    CHECK(!r.gb.status().project.dirty);
+    CHECK(std::abs(r.gb.status().bpm - kDefaultTempo) < 1e-9);
+    // sin cambios pendientes no pregunta
+    r.gb.loadTestKit(0);
+    r.gb.saveProject("limpio");
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    r.gb.askNewProject();
+    r.gb.pumpUi();
+    settle(r);
+    r.render(4);
+    CHECK(!r.gb.slotInfo(0).valid);
+}
+
+TEST(m7_blank_project_saves_loads_and_first_run_is_the_only_one_with_the_kit) {
+    const std::string dir = testTmp("m7_first_run");
+    auto mk = [&](Rig& r) {
+        auto lib = std::make_shared<FakeLib>(dir);
+        lib->addRoot("R");
+        r.gb.setMediaLibrary(lib);
+        settle(r);
+    };
+    {  // primer arranque: sin proyectos ni autoguardado -> kit de prueba
+        Rig r;
+        mk(r);
+        bool restored;
+        {
+            Pump pump(r);
+            restored = r.gb.restoreAutosave();
+        }
+        CHECK(!restored);
+        CHECK(r.gb.isFirstRun());
+        if (!restored && r.gb.isFirstRun()) r.gb.loadTestKit(0);
+        CHECK(r.gb.slotInfo(0).valid);
+        r.gb.newProject();
+        settle(r);
+        const fs::path pj = fs::path(dir) / "_autosave" / "project.json";
+        CHECK(waitFor(r, [&] { return fs::is_regular_file(pj); }, 8000));
+        settle(r);
+        // guardar y cargar el proyecto en blanco
+        const std::string name = r.gb.saveProject("");
+        CHECK(name.rfind("PROJ_", 0) == 0);
+        settle(r);
+        CHECK(!r.gb.status().project.dirty);
+        r.gb.loadTestKit(2);
+        CHECK(r.gb.slotInfo(32).valid);
+        CHECK(r.gb.loadProject(name));
+        settle(r);
+        r.render(4);
+        for (int i = 0; i < kSlots; ++i) CHECK(!r.gb.slotInfo(i).valid);
+        CHECK(!r.gb.status().project.dirty);
+        CHECK_EQ(r.gb.currentProjectName(), name);
+    }
+    {  // siguientes arranques: se restaura lo ultimo (en blanco) y NO se carga el kit
+        Rig r;
+        mk(r);
+        bool restored;
+        {
+            Pump pump(r);
+            restored = r.gb.restoreAutosave();
+        }
+        CHECK(restored);
+        CHECK(!r.gb.isFirstRun());
+        if (!restored && r.gb.isFirstRun()) r.gb.loadTestKit(0);
+        r.render(4);
+        for (int i = 0; i < kSlots; ++i) CHECK(!r.gb.slotInfo(i).valid);
+    }
+}
+
+TEST(m7_project_v6_round_trip_and_v5_loads_with_defaults) {
+    Rig r;
+    Lib l("m7_proj_v6");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    settle(r);
+    r.gb.beatFxSetQuant(3);
+    r.gb.beatFxSetLatch(true);
+    r.gb.beatFxSetWet(0.35f);
+    r.gb.setStripSpring(true);
+    r.gb.setThrowAux(2);
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(1);
+    r.gb.focusField(fieldIdx(r, "pan"));
+    learn(r);
+    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A02 PAN"));
+    CHECK_EQ(r.gb.saveProject("v6"), std::string("v6"));
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    const std::string text = readText(fs::path(l.projDir) / "v6" / "project.json");
+    CHECK(text.find("\"version\": 6") != std::string::npos);
+    CHECK(text.find("\"beatfx\"") != std::string::npos && text.find("\"strip\"") != std::string::npos);
+    // cambiar y recargar
+    r.gb.beatFxSetQuant(0);
+    r.gb.beatFxSetLatch(false);
+    r.gb.beatFxSetWet(1.0f);
+    r.gb.setStripSpring(false);
+    r.gb.setThrowAux(0);
+    r.gb.setMode(Mode::Fx);
+    r.gb.focusField(fieldIdx(r, "ret"));
+    learn(r);
+    CHECK(r.gb.status().project.dirty);
+    CHECK(r.gb.loadProject("v6"));
+    settle(r);
+    r.render(2);
+    const auto st = r.gb.status();
+    CHECK_EQ(st.beatFx.quant, 3);
+    CHECK(st.beatFx.latch);
+    CHECK(std::abs(st.beatFx.wet - 0.35f) < 1e-6f);
+    CHECK(st.stripSpring);
+    CHECK_EQ(st.throwAux, 2);
+    CHECK_EQ(st.stripTarget, std::string("PAD A02 PAN"));
+    CHECK(!st.project.dirty);
+    // una v5 (sin los bloques beatfx ni strip) carga con los valores por defecto
+    std::string old = text;
+    const size_t a = old.find("\"beatfx\"");
+    const size_t b = old.find("\"song\"");
+    CHECK(a != std::string::npos && b != std::string::npos && a < b);
+    if (a != std::string::npos && b != std::string::npos && a < b) old.erase(a, b - a);
+    const size_t v = old.find("\"version\": 6");
+    CHECK(v != std::string::npos);
+    if (v != std::string::npos) old.replace(v, 12, "\"version\": 5");
+    {
+        app::ProjectData chk;
+        std::string err;
+        CHECK(app::projectFromJson(old, chk, err));
+        CHECK_EQ(chk.version, 5);
+        CHECK_EQ(chk.beatQuant, 1);
+        CHECK(!chk.beatLatch && std::abs(chk.beatWet - 1.0f) < 1e-6f && !chk.stripSpring && chk.throwAux == 1 && chk.stripTarget.kind == 0);
+        app::ProjectData ok;
+        CHECK(app::projectFromJson(text, ok, err));
+        CHECK_EQ(ok.beatQuant, 3);
+        CHECK(ok.beatLatch && ok.stripSpring && ok.throwAux == 2 && ok.stripTarget.kind == 6);
+    }
+    fs::copy(fs::path(l.projDir) / "v6", fs::path(l.projDir) / "v5old", fs::copy_options::recursive);  // con los samples
+    {
+        std::ofstream f(fs::path(l.projDir) / "v5old" / "project.json", std::ios::binary | std::ios::trunc);
+        f << old;
+    }
+    CHECK(r.gb.loadProject("v5old"));
+    settle(r);
+    r.render(2);
+    const auto s5 = r.gb.status();
+    CHECK_EQ(s5.beatFx.quant, 1);
+    CHECK(!s5.beatFx.latch && std::abs(s5.beatFx.wet - 1.0f) < 1e-6f);
+    CHECK(!s5.stripSpring && s5.throwAux == 1 && s5.stripTarget.empty());
+}
+
+TEST(m7_strip_auto_mixer_relative_volume_and_jog_moves_pan_at_the_same_time) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    CHECK(r.gb.status().stripMode == StripMode::Auto);
+    r.gb.selectSlot(3);
+    r.gb.mixSetVol(3, -10.0f);
+    r.gb.setMode(Mode::Mixer);
+    CHECK_EQ(r.gb.page().focus, fieldIdx(r, "pan"));  // el foco por defecto de MIXER es pan
+    // tocar en el centro no salta: el vol sigue donde estaba
+    touchStrip(r, true);
+    r.strip(8192);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - (-10.0f)) < 0.05f);
+    r.strip(8192 + 4096);  // +1/4 del strip = +9 dB (todo el strip = 36 dB)
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - (-1.0f)) < 0.2f);
+    // el jog mueve el campo con foco (pan) mientras el strip sigue con el vol
+    CHECK_EQ(fieldValue(r, "pan"), std::string("C"));
+    r.jog(1);
+    CHECK(fieldValue(r, "pan") != std::string("C"));
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - (-1.0f)) < 0.2f);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(kStripLedFirstCc + 7), 127);  // LEDs del strip = nivel actual (-1 dB ~ 89 %)
+    touchStrip(r, false);
+    // otro toque, otro punto de partida: tampoco salta
+    touchStrip(r, true);
+    r.strip(0);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - (-1.0f)) < 0.2f);
+    r.strip(2000);  // +2000/16383 * 36 dB, acotado a +6 dB
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - 3.39f) < 0.2f);
+    // golpear otro pad selecciona ese canal y el strip sigue con el nuevo
+    r.padHit(5, 100);
+    r.render(2);
+    r.gb.mixSetVol(5, -20.0f);
+    r.strip(4000);
+    r.strip(4000 + 1638);  // +10 % del strip = +3.6 dB
+    CHECK(std::abs(r.gb.status().mixer.ch[5].vol - (-16.4f)) < 0.3f);
+    CHECK(std::abs(r.gb.status().mixer.ch[3].vol - 3.4f) < 0.3f);  // el anterior no se toca
+    touchStrip(r, false);
+}
+
+TEST(m7_strip_auto_fx_page_changes_the_mix_of_the_active_slot_and_main_behaves_as_tune) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0, 0);  // REVERB
+    r.gb.fxSetParam(kChainAux0, 0, 4, 0.5f);
+    touchStrip(r, true);
+    r.strip(4096);
+    CHECK(std::abs(r.gb.status().mixer.selSlots[0].mix - 0.5f) < 0.02f);  // sin salto
+    r.strip(4096 + 4096);  // +25 %
+    CHECK(std::abs(r.gb.status().mixer.selSlots[0].mix - 0.75f) < 0.02f);
+    touchStrip(r, false);
+    // slot vacio: no hace nada
+    r.gb.fxSelect(kChainAux0, 2);
+    touchStrip(r, true);
+    r.strip(0);
+    r.strip(16383);
+    touchStrip(r, false);
+    CHECK(r.gb.status().mixer.selSlots[2].type == FxType::Off);
+    // MAIN: como TUNE (afina el pad seleccionado)
+    r.gb.setMode(Mode::Main);
+    r.gb.selectSlot(0);
+    touchStrip(r, true);
+    r.strip(16383);
+    touchStrip(r, false);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "tune"), std::string("+12.0"));
+}
+
+TEST(m7_strip_fx_and_throw_override_auto_on_every_page) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setMode(Mode::Mixer);
+    r.gb.selectSlot(0);
+    r.gb.focusField(fieldIdx(r, "pan"));
+    learn(r);  // asigna pan y pasa a FX
+    CHECK(r.gb.status().stripMode == StripMode::Fx);
+    r.gb.mixSetVol(0, -10.0f);
+    touchStrip(r, true);
+    r.strip(16383);
+    touchStrip(r, false);
+    CHECK(std::abs(r.gb.status().mixer.ch[0].pan - 1.0f) < 1e-6f);   // mueve el pan (destino)
+    CHECK(std::abs(r.gb.status().mixer.ch[0].vol - (-10.0f)) < 0.05f);  // no el vol de AUTO
+}
+
+TEST(m7_bank_button_leds_only_light_the_current_bank_with_two_colors) {
+    Rig r;
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 2);
+    CHECK_EQ(led(Button::BANK_BF), 0);
+    CHECK_EQ(led(Button::BANK_CG), 0);
+    CHECK_EQ(led(Button::BANK_DH), 0);
+    r.press(Button::BANK_BF);  // banco B
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 0);
+    CHECK_EQ(led(Button::BANK_BF), 2);
+    CHECK_EQ(led(Button::BANK_CG), 0);
+    CHECK_EQ(led(Button::BANK_DH), 0);
+    r.down(Button::SHIFT);  // banco F: segundo color
+    r.press(Button::BANK_BF);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().bank, 5);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 0);
+    CHECK_EQ(led(Button::BANK_BF), 4);
+    CHECK_EQ(led(Button::BANK_CG), 0);
+    CHECK_EQ(led(Button::BANK_DH), 0);
 }
 
 // ---------------------------------------------------------------------------

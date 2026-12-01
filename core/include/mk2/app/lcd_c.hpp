@@ -100,6 +100,9 @@ struct Model {
     std::vector<std::string> fxChain;                      // FX: la cadena (2 a 4 cajitas); "-" = vacio
     int fxAct = 0;                                         // FX: slot activo (0-based)
     int fxUsed = 0, fxMax = 24;                            // FX: slots ocupados / reserva ("7/24")
+    // Pagina BEAT FX (M7): pad (0..15) del efecto que suena / espera (-1 = ninguno) y fase del parpadeo del pendiente
+    int bfActive = -1, bfPending = -1;
+    bool bfBlink = false;
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -124,7 +127,8 @@ struct Model {
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
                sgPlay == o.sgPlay && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
                mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
-               fxUsed == o.fxUsed && fxMax == o.fxMax;
+               fxUsed == o.fxUsed && fxMax == o.fxMax && bfActive == o.bfActive && bfPending == o.bfPending &&
+               bfBlink == o.bfBlink;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -132,12 +136,12 @@ struct Model {
 // Abreviaturas del mapa de modos por pad (indice 0..15); "" = sin uso.
 inline const char* modeAbbrev(int pad) {
     static const char* const a[16] = {"MAIN", "SMPL", "REC",  "BRWS", "PGM", "SEQ", "STEP", "SONG",
-                                      "MIX",  "PMUT", "TMUT", "NEXT", "MACH", "FX",  "",     "SET"};
+                                      "MIX",  "PMUT", "TMUT", "NEXT", "MACH", "FX",  "BEAT", "SET"};
     return pad >= 0 && pad < 16 ? a[pad] : "";
 }
 // Modo del pad (0..15) del mapa MODE; false si el pad no tiene modo.
 inline bool modeFromPad(int pad, Mode& out) {
-    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, -1, 12};
+    static const int map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 12};
     if (pad < 0 || pad > 15 || map[pad] < 0) return false;
     out = static_cast<Mode>(map[pad]);
     return true;
@@ -760,6 +764,33 @@ inline void drawFx(Ctx& c, const Model& m) {
     }
 }
 
+// Etiquetas de los 16 pads de BEAT FX en el LCD: cada celda mide 40 px, asi que como mucho 6 caracteres (35 px).
+inline const char* beatFxLcdName(int pad) {
+    static const char* const n[16] = {"OFF",    "R 1/4",  "R 1/8",  "R 1/16", "R 1/32", "R 16T", "REV",   "TAPE",
+                                      "HALF",   "SCRTCH", "GATE 8", "GATE16", "CHOP",   "DJ FLT", "ECHO", "LO-FI"};
+    return pad >= 0 && pad < 16 ? n[pad] : "";
+}
+
+// Pagina BEAT FX (M7 §4): titulo con el efecto activo (o "-"), rejilla 4x4 con el pad 1 abajo a la izquierda (el activo en
+// inverso y el pendiente alternando con el parpadeo) y una linea con quant, latch y wet (el campo con foco, en inverso).
+inline void drawBeatFx(Ctx& c, const Model& m) {
+    bar(c, "BEAT FX", m.titleRight.empty() ? std::string("-") : m.titleRight);
+    for (int r = 0; r < 4; ++r)
+        for (int col = 0; col < 4; ++col) {
+            const int pad = (3 - r) * 4 + col;
+            const int x = col * 40, y = 12 + r * 12;
+            const bool filled = pad == m.bfActive || (pad == m.bfPending && m.bfBlink);
+            c.fb.drawRect(x, y, 41, 13, c.ink);
+            if (filled) c.fb.fillRect(x, y, 41, 13, c.ink);
+            const std::string t = beatFxLcdName(pad);
+            c.fb.drawText(x + (41 - Framebuffer::textWidth(t, 1)) / 2, y + 3, t, filled ? c.bg : c.ink, 1);
+        }
+    int x = 2;
+    x += seg(c, x, 63, "Q" + val(m, "quant"), focused(m, "quant"));  // la caja inversa ocupa las filas 62..70
+    x += seg(c, x, 63, "LATCH " + val(m, "latch"), focused(m, "latch"));
+    seg(c, x, 63, "W" + val(m, "wet"), focused(m, "wet"));
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -786,6 +817,7 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (m.mode == Mode::Song && !m.fields.empty()) detail::drawSong(c, m);
     else if (m.mode == Mode::Mixer && !m.fields.empty()) detail::drawMixer(c, m);
     else if (m.mode == Mode::Fx && !m.fields.empty()) detail::drawFx(c, m);
+    else if (m.mode == Mode::BeatFx) detail::drawBeatFx(c, m);
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);

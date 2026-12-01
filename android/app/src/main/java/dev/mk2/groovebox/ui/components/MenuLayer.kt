@@ -71,7 +71,7 @@ fun MenuCloseRow(onClose: () -> Unit, modifier: Modifier = Modifier) {
 @Composable
 fun MenuLayer(ui: Mk2Ui) {
     val menu = ui.menu
-    val dialog = menu == UiMenu.SAVE || menu == UiMenu.LOAD || menu == UiMenu.SAMPLE_APPLY || menu == UiMenu.SAMPLE_CROP
+    val dialog = menu == UiMenu.SAVE || menu == UiMenu.LOAD || menu == UiMenu.NEW || menu == UiMenu.SAMPLE_APPLY || menu == UiMenu.SAMPLE_CROP
     if (menu != UiMenu.LEVELS16 && menu != UiMenu.PALETTE && !dialog) return
     BackHandler { ui.closeMenus() }
     val density = LocalDensity.current
@@ -118,6 +118,7 @@ fun MenuLayer(ui: Mk2Ui) {
                 if (dialog) {
                     when (menu) {
                         UiMenu.SAVE -> SaveDialog(ui)
+                        UiMenu.NEW -> NewDialog(ui)
                         UiMenu.SAMPLE_APPLY -> SampleApplyDialog(ui)
                         UiMenu.SAMPLE_CROP -> SampleCropDialog(ui)
                         else -> LoadDialog(ui)

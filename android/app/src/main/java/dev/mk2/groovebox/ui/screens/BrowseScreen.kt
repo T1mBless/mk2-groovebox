@@ -561,7 +561,7 @@ private fun BrowseFKeys(ui: Mk2Ui, loadToSlot: (Int) -> Unit) {
             FKey("PREVIEW", enabled = available, active = preview, led = Mk2Colors.LedGreen,
                 onPress = { val on = !ui.browse.preview; ui.cmd { browsePreviewEnabled(on) } }),
             FKey("CARGAR → PAD", enabled = audio, onPress = { loadToSlot(ui.effectiveSlot) }),
-            FKey("+ CARPETA", onPress = { ui.library.requestAddFolder() }),
+            FKey("NUEVO", onPress = { ui.requestNewProject() }),
             FKey("GUARDAR", onPress = { ui.openSaveDialog() }),
         ),
     )

@@ -1,6 +1,6 @@
 # M7 · BEAT FX (contrato común)
 
-Estado: en desarrollo (2026-12-01). Es un modo de actuación, inspirado en la idea de "Flex Beat" pero con un nombre genérico: los 16 pads disparan efectos rítmicos sobre **toda la mezcla que suena**.
+Estado: en desarrollo (2026-12-01); partes A y B implementadas (ver §7). Es un modo de actuación, inspirado en la idea de "Flex Beat" pero con un nombre genérico: los 16 pads disparan efectos rítmicos sobre **toda la mezcla que suena**.
 
 Partes:
 - **A**: DSP en `core/engine`.
@@ -113,8 +113,14 @@ Precisiones tras la parte C:
 
 ## 4b. Touch strip con más provecho (pedido del usuario; parte B)
 
-Hoy el botón del strip recorre TUNE, VOL, FOCUS, FILTER y PITCH. Se añaden dos modos, y el ciclo queda así:
-TUNE → VOL → FOCUS → FILTER → PITCH → **FX** → **THROW** → TUNE.
+Hoy el botón del strip recorre TUNE, VOL, FOCUS, FILTER y PITCH. Se añaden tres modos (AUTO, FX y THROW) y el ciclo queda así:
+**AUTO** → TUNE → VOL → FILTER → PITCH → **FX** → **THROW** → AUTO. FOCUS sale del ciclo (AUTO lo hace en SAMPLE).
+
+### AUTO (contextual; por defecto)
+- MIXER: el strip mueve el `vol` del canal seleccionado en **relativo** (sin salto al tocar; el strip entero = 36 dB; los LEDs del strip = nivel actual). Cada toque, y cada cambio de canal durante el toque, toma su propia referencia. El jog sigue moviendo el campo con foco, y el foco por defecto de MIXER pasa a `pan`.
+- FX: `mix` del slot activo, relativo (el strip entero = 0..100 %); en un slot vacío no hace nada.
+- BEAT FX: el ctl del efecto (§4). SAMPLE: el cursor. Resto de páginas: como TUNE.
+- FX (learn) y THROW, si están elegidos, mandan en todas las páginas. El modo no se guarda en el proyecto (siempre se arranca en AUTO).
 
 ### FX (strip asignable, "learn")
 - **Asignar**: en la página MIXER o FX, con el foco en un campo numérico, **SHIFT + tocar el strip** asigna ese campo al strip. El LCD lo confirma con `STRIP: AUX B TIME`.
@@ -167,3 +173,15 @@ La tablet muestra `STRIP: FX · AUX B TIME` en la cabecera, donde ya pone `STRIP
 - **JNI**: `external fun newProject()`. Se puede tocar el Kotlin mínimo necesario: `NativeBridge`, `Mk2Backend` y el menú o pantalla de proyecto.
 - **El kit de prueba sintetizado**: solo se carga en el primer arranque, cuando no hay ningún proyecto ni autoguardado. Ya no se carga en cada arranque.
 - **Pruebas**: tras `newProject()` no queda ningún sample, ninguna secuencia ni canción tiene eventos y el mixer está en los valores por defecto. Con cambios sin guardar pide confirmación. Además, guardar y cargar un proyecto en blanco funciona.
+
+## 7. Parte B: implementado (2026-12-01) y desviaciones
+
+§4, §4b y §6 están implementados en `core/app/groovebox.cpp`, `core/include/mk2/app/{groovebox,lcd_c}.hpp`, `core/app/project_io.*`, `android/app/src/main/cpp/jni_bridge.cpp` y el Kotlin mínimo de NUEVO. Pruebas: `m7_*` en `core/tests/test_groovebox.cpp`.
+
+- **Proyecto v6**: bloques `"beatfx"` (`quant`, `latch`, `wet`) y `"strip"` (`spring`, `throwAux`, `target {kind,a,b,c}`). Una v5 carga con los valores por defecto. `kProjectVersion = 6` (se actualizó `test_library.cpp`, que comprobaba la versión). El efecto activo y el modo del strip no se guardan.
+- **JSON**: la clave del modo del strip sigue siendo `"stripMode"` (la que ya parsea la tablet), con los ids nuevos `"auto"`, `"fx"` y `"throw"`; más `"stripTarget"`, `"spring"`, `"throwAux"` y el bloque `"beatfx"` tal como lo parsea `parseBeatFx` (`active`/`pending`/`held` = pads 0..15, wet 0..1; `ctlLabel`: WET, DURATION, POSITION, DEPTH, CUTOFF, FEEDBACK, AMOUNT). Las rejillas `name` salen de `beatFxName` (el contrato decía ≤ 7 caracteres pero "RPT 1/16" y "RPT 1/32" tienen 8): el LCD usa etiquetas propias de ≤ 6 caracteres (`R 1/16`, `TAPE`, `SCRTCH`...).
+- **BEAT FX**: pila de pads mantenidos y latch en Groovebox (el Engine solo recibe start/stop); el pad 1 (OFF) suelta todo; cambiar `latch` suelta lo que suene; el strip va al ctl y, con REPEAT/REVERSE/HALF/CHOP activos, también al wet (que queda en el campo `wet`). `pending` = último pad pedido mientras el Engine publica un arranque en espera.
+- **Strip FX**: SHIFT + tocar en MIXER/FX asigna y pasa el strip a FX (no se asigna en modo THROW, donde SHIFT = todo el banco; con un campo no numérico avisa `STRIP: NO ASIGNABLE`). El destino se controla por los mismos setters que los campos. SPRING y THROW vuelven con una rampa (150 / 100 ms) que avanza el hilo de UI o, sin controlador, el trabajador. `STRIP: SHIFT+TOUCH = ASIGNAR` mide 28 caracteres: el LCD del MK2 lo recorta con "..." (la franja de aviso cabe 25); la tablet lo muestra entero.
+- **Proyecto nuevo**: `Groovebox::newProject()` (sin confirmación, asíncrono, por el trabajador) y `askNewProject()` (con confirmación `NEW: DISCARD CHANGES? JOG=OK` si hay cambios). Atajo MK2: **SHIFT + MODE + pad 1** (libre: antes SHIFT+MODE no hacía nada). Para dejar el undo del Engine vacío se carga el banco pasando primero por la secuencia 2 si la activa es la 1 (el Engine deja un nivel de undo al recargar sobre la activa). `Groovebox::isFirstRun()` (sin proyectos ni autoguardado) decide el kit de prueba: `jni_bridge` y `mk2play` lo cargan solo si `restoreAutosave()` falló y es el primer arranque (mk2play también con `--no-restore`).
+- **Tablet**: `NativeBridge.newProject()`, `Mk2Backend.newProject()` (real y falso), botón NUEVO en F5 de BROWSE (sustituye a "+ CARPETA", que sigue en el panel de carpetas) y en el menú de pulsación larga del LCD; con `project.dirty` abre un diálogo de confirmación. La cabecera muestra `STRIP: AUTO · VOL`, `STRIP: FX · AUX B TIME`, etc.
+- **LEDs de banco**: solo el del banco actual, valor 2 en A–D y 4 en E–H (`kBankLedLow`/`kBankLedHigh`, pendientes de confirmar en hardware).

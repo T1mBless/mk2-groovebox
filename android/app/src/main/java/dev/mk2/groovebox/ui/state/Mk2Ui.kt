@@ -21,7 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Menús superpuestos de la UI; solo uno abierto a la vez. Los pinta [dev.mk2.groovebox.ui.components.MenuLayer]. */
-enum class UiMenu { NONE, PALETTE, LEVELS16, MODES, SAVE, LOAD, SAMPLE_APPLY, SAMPLE_CROP }
+enum class UiMenu { NONE, PALETTE, LEVELS16, MODES, SAVE, LOAD, SAMPLE_APPLY, SAMPLE_CROP, NEW }
 
 /** Carga de proyecto pendiente de confirmar: posición en la lista filtrada del browser y nombre mostrado. */
 data class PendingLoad(val index: Int, val name: String)
@@ -187,6 +187,17 @@ class Mk2Ui(
     fun openSaveDialog() {
         if (saveStatus !is SaveStatus.Saving) saveStatus = SaveStatus.Idle
         openMenu(UiMenu.SAVE)
+    }
+
+    /** NUEVO (M7 §6): con cambios sin guardar pide confirmación (diálogo); sin cambios crea el proyecto en blanco ya. */
+    fun requestNewProject() {
+        if (project.dirty) openMenu(UiMenu.NEW) else confirmNewProject()
+    }
+
+    fun confirmNewProject() {
+        closeMenus()
+        cmd { newProject() }
+        showNotice("PROYECTO NUEVO")
     }
 
     /** Nombres (los mostrados) de los proyectos ya guardados, para avisar de que se sobrescribirá. */

@@ -72,6 +72,13 @@ fun PaletteMenu(ui: Mk2Ui) {
             Box(
                 Modifier
                     .width(300.dp)
+                    .height(44.dp)
+                    .pointerInput(Unit) { detectTapGestures { ui.requestNewProject() } },
+                contentAlignment = Alignment.CenterStart,
+            ) { LcdText("NUEVO PROYECTO…") }
+            Box(
+                Modifier
+                    .width(300.dp)
                     .height(40.dp)
                     .pointerInput(Unit) {
                         detectTapGestures {

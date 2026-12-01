@@ -133,11 +133,47 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
 - Técnica: un búfer circular de los últimos compases de la salida master, que se manipula en el hilo de audio sin reservas de memoria.
 - El nombre de la función será genérico (BEAT FX), no "Flex Beat".
 
+### M7.1 – Créditos y salvapantallas (pedido del usuario, justo después de M7)
+- **Logo "TIMBLESS" en pixel art**: un bitmap propio, el mismo en la tablet y en el LCD del MK2.
+- **Ventana ACERCA DE en la tablet**, en estilo C:
+  - El logo animado: se enciende píxel a píxel y luego le pasa un barrido de brillo.
+  - "Hecho por Timbless", Instagram @timbless98, el GitHub (falta el usuario) y la versión.
+  - Los enlaces se abren con un Intent.
+- **Salvapantallas estilo DVD** tras 5 minutos sin tocar la tablet ni el MK2:
+  - El logo rebota y cambia de paleta en cada rebote. El audio sigue sonando.
+  - Cualquier toque o pulsación lo quita sin activar nada.
+  - En la mini pantalla del MK2 también rebota: alterna normal e invertido y parpadea en las esquinas.
+- **Arranque en el MK2**: al conectarlo, el logo se dibuja en ~1,5 s y luego pasa a MAIN.
+- **Página de créditos en el MK2**, dentro de AJUSTES.
+
 ### Pulido pedido por el usuario (2026-12-01, después de M7)
 La app ya es funcional. Estos son ajustes de flujo que el usuario irá detallando:
 - **SONG con los pads**: armar la canción añadiendo secuencias al golpear pads (como en NEXT SEQ, pero escribiendo en la lista de la canción).
 - **Exportar por stems**: un WAV por pad, por programa o por AUX, además de la mezcla.
 - **COMP con ataque**: el ataque es fijo (5 ms). Hay que darle un parámetro propio o un segundo nivel de parámetros.
+- **M8 · Mezcla pro (idea del usuario)**: ampliar los efectos a **8 parámetros** (2 páginas de 4; en el MK2 se cambia de página con SHIFT). Así entran el ataque del COMP y los nuevos tipos:
+  - **EQ GRÁFICO**: 10 bandas por octava de 31 Hz a 16 kHz, ±12 dB. Se puede poner en cualquier slot y cuesta ~0,2 % por instancia.
+  - **LIMIT**: limitador con anticipación de ~1,5 ms. Pensado para el último slot del master. Parámetros:
+    - **GAIN**: ganancia de entrada de 0 a +18 dB, para empujar el volumen del master en recintos que lo pidan.
+    - **CEIL**: techo de −12 a 0 dBFS.
+    - **RELEASE**.
+    - Medidor de reducción de ganancia (GR), para ver cuánto está apretando.
+
+  La compresión en paralelo (NY) ya se puede hacer con un AUX (COMP + EQ) y el envío de cada pad: se documentará como receta.
+- **Medidores con dither (idea del usuario)**: medidores con tres niveles.
+  - **Cuerpo sólido** = nivel RMS.
+  - **Trama de dither** al 50 % entre el RMS y el pico.
+  - **Línea de pico retenido** durante ~1,5 s, y después cae despacio.
+  - **Indicador de clip** arriba, con la trama más densa.
+
+  Va en la tablet (MIXER y FX) y en el LCD del MK2 (los 16 faders mini de MIXER). El motor tiene que publicar el RMS además del pico.
+- **Análisis de samples (tipo Serato Sample)**:
+  - **BPM**: onsets + periodicidad en 70–180 BPM, corrigiendo el doble o la mitad. Arregla el BPM absurdo de SAMPLE EDIT con samples cortos.
+  - **Tonalidad**: cromagrama de las 12 notas comparado con los perfiles de las 24 tonalidades; da la tonalidad y la confianza.
+  - **Dónde se ve**: en el browser y en SAMPLE.
+  - **MATCH KEY**: afina el pad a la tonalidad de la escala del proyecto.
+  - **MATCH BPM**: cambia la velocidad, que también cambia el tono.
+  - **Después, como hito aparte**: time-stretch real, que cambia el tempo sin cambiar el tono.
 - **PIANO ROLL** (para las notas tocadas con 16 LEVELS en TUNE):
   - **Tablet**: vista ROLL de un pad en SEQ EDIT.
     - Filas = notas (las de la escala elegida o las 12 cromáticas, con la tónica resaltada).

@@ -70,6 +70,21 @@ fun SaveDialog(ui: Mk2Ui) {
     }
 }
 
+/** Confirmación de NUEVO proyecto (solo con cambios sin guardar): "¿DESCARTAR CAMBIOS?" y NUEVO / CANCELAR. */
+@Composable
+fun NewDialog(ui: Mk2Ui) {
+    Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LcdText("¿PROYECTO NUEVO?", size = 32.sp)
+        Row(Modifier.fillMaxWidth().height(32.dp)) {
+            LcdText("Se perderán los cambios no guardados", inverse = true, size = 24.sp)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LcdButton("NUEVO", { ui.confirmNewProject() }, Modifier.weight(1f))
+            LcdButton("CANCELAR", { ui.closeMenus() }, Modifier.weight(1f))
+        }
+    }
+}
+
 /** Confirmación de carga de proyecto: "¿CARGAR X?" y, con cambios sin guardar, el aviso de que se perderán. */
 @Composable
 fun LoadDialog(ui: Mk2Ui) {

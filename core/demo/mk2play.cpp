@@ -269,10 +269,10 @@ int main(int argc, char** argv) {
     }
 
     // ---- Kit ----
+    // Con --kit se carga ya; sin el, el kit de prueba solo entra en el primer arranque (M7 §6), mas abajo.
     std::string kitDesc;
     if (opt.kitDir.empty()) {
-        gb.loadTestKit(0);
-        kitDesc = "banco A = kit de prueba sintetizado";
+        kitDesc = "vacio";
     } else {
         std::vector<std::string> errors;
         int loaded = 0;
@@ -286,9 +286,9 @@ int main(int argc, char** argv) {
         gb.loadTestKit(1);
         kitDesc = "banco A = " + opt.kitDir + " (" + std::to_string(loaded) + "/16 samples), banco B = kit sintetizado";
     }
-    std::printf("Kit        : %s\n", kitDesc.c_str());
 
     // ---- Biblioteca (BROWSE) y proyectos ----
+    bool restored = false;
     gb.setMediaLibrary(std::make_shared<app::FsMediaLibrary>(opt.libraries, opt.projects));
     std::printf("Proyectos  : %s (%zu carpeta(s) de biblioteca)\n", opt.projects.c_str(), opt.libraries.size());
     if (opt.noRestore) {
@@ -296,8 +296,18 @@ int main(int argc, char** argv) {
     } else if (!opt.kitDir.empty()) {
         std::printf("Sesion     : no se restaura con --kit\n");
     } else if (gb.restoreAutosave()) {
+        restored = true;
         std::printf("Sesion     : restaurada (autosave)\n");
     }
+    if (opt.kitDir.empty()) {  // kit de prueba: solo en el primer arranque (sin proyectos ni autoguardado) o con --no-restore
+        if (!restored && (opt.noRestore || gb.isFirstRun())) {
+            gb.loadTestKit(0);
+            kitDesc = "banco A = kit de prueba sintetizado (primer arranque)";
+        } else {
+            kitDesc = restored ? "el de la sesion restaurada" : "vacio (ya hay proyectos: usa BROWSE)";
+        }
+    }
+    std::printf("Kit        : %s\n", kitDesc.c_str());
 
     // ---- MK2 ----
     WinMmTransport transport;

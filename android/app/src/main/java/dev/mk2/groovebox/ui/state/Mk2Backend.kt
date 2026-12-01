@@ -52,6 +52,7 @@ interface Mk2Backend {
     /** Devuelve el nombre con el que se guardó ("" = el actual o PROJ_001...). */
     fun saveProject(name: String): String
     fun loadProject(id: String)
+    fun newProject()
     /** Elementos "id\u001Fname". */
     fun listProjects(): Array<String>
     fun flushAutosave()
@@ -175,6 +176,7 @@ object NativeBackend : Mk2Backend {
     override fun browsePreviewEnabled(enabled: Boolean) = NativeBridge.browsePreviewEnabled(enabled)
     override fun saveProject(name: String) = NativeBridge.saveProject(name)
     override fun loadProject(id: String) = NativeBridge.loadProject(id)
+    override fun newProject() = NativeBridge.newProject()
     override fun listProjects() = NativeBridge.listProjects()
     override fun flushAutosave() = NativeBridge.flushAutosave()
     override fun libraryRefresh() = NativeBridge.libraryRefresh()
@@ -277,6 +279,7 @@ object FakeBackend : Mk2Backend {
     override fun browsePreviewEnabled(enabled: Boolean) {}
     override fun saveProject(name: String) = name.ifEmpty { "PROJ_004" }
     override fun loadProject(id: String) {}
+    override fun newProject() {}
     override fun listProjects() = FakeData.projects
     override fun flushAutosave() {}
     override fun libraryRefresh() {}
