@@ -404,47 +404,58 @@ void SampleRecorder::mixMonitor(float* out, int frames, int outRate) {
     const int inRate = inRate_.load(std::memory_order_relaxed);
     if (inRate <= 0 || outRate <= 0) return;
     const double step = static_cast<double>(inRate) / outRate;
+    constexpr std::size_t kCarryMax = sizeof(monCarry_) / sizeof(monCarry_[0]) / 2;
+    float* const sc = monScratch_.data();
     int done = 0;
     while (done < frames) {
         const int nOut = std::min(frames - done, kMonBlock);
-        const std::size_t need = static_cast<std::size_t>(std::ceil(nOut * step)) + 2;
-        if (need + 2 > kMonScratchFrames) return;
+        if (!monPrimed_) {  // al (re)cebar se empieza de cero: sin restos de otra toma o de otra frecuencia
+            monPos_ = 0.0;
+            monCarryN_ = 0;
+        }
+        // Scratch F[0..L): primero los restos del bloque anterior, luego frames nuevos. La salida i usa F[i0] y F[i0 + 1]
+        // con i0 = floor(t); hacen falta L >= floor(tLast) + 2 frames y, para dejar t en [0, 1), L >= floor(tEnd).
+        const double tLast = monPos_ + static_cast<double>(nOut - 1) * step;
+        const double tEnd = monPos_ + static_cast<double>(nOut) * step;
+        const std::size_t len = std::max(static_cast<std::size_t>(tLast) + 2, static_cast<std::size_t>(tEnd));
+        if (len + 1 > kMonScratchFrames) return;
+        const std::size_t toRead = len > monCarryN_ ? len - monCarryN_ : 0;
         std::size_t avail = mon_.available();
         if (!monPrimed_) {
-            if (avail < need + 256) return;
+            if (avail < toRead + 256) return;
             monPrimed_ = true;
-        }
-        if (avail > need * 4 + 4096) {
-            mon_.skip(avail - (need + 512));
-            avail = mon_.available();
-        }
-        const std::size_t m = mon_.read(monScratch_.data() + 2, std::min(avail, need));
-        monScratch_[0] = monPrev_[0];
-        monScratch_[1] = monPrev_[1];
-        // X[-1] = scratch[0], X[k] = scratch[k + 1]
-        double t = monPos_;
-        int produced = 0;
-        for (; produced < nOut; ++produced) {
-            const long i0 = static_cast<long>(std::floor(t));
-            if (i0 + 1 > static_cast<long>(m) - 1) break;
-            const float f = static_cast<float>(t - static_cast<double>(i0));
-            const float* a = &monScratch_[static_cast<std::size_t>(i0 + 1) * 2];
-            const float* b = a + 2;
-            float* o = out + 2 * static_cast<std::size_t>(done + produced);
-            o[0] += a[0] * (1.0f - f) + b[0] * f;
-            o[1] += a[1] * (1.0f - f) + b[1] * f;
-            t += step;
-        }
-        if (m > 0) {
-            monPrev_[0] = monScratch_[(m + 1) * 2 - 2];
-            monPrev_[1] = monScratch_[(m + 1) * 2 - 1];
-            monPos_ = t - static_cast<double>(m);
-        }
-        done += produced;
-        if (produced < nOut) {
+        } else if (avail < toRead) {  // infraccion: se vuelve a cebar
             monPrimed_ = false;
             return;
         }
+        if (avail > toRead * 4 + 4096) {  // el productor va muy por delante: salta lo viejo (corte, no deriva)
+            mon_.skip(avail - (toRead + 512));
+            avail = mon_.available();
+        }
+        for (std::size_t k = 0; k < monCarryN_ * 2; ++k) sc[k] = monCarry_[k];
+        const std::size_t m = mon_.read(sc + monCarryN_ * 2, toRead);
+        const std::size_t L = monCarryN_ + m;
+        if (m < toRead) {  // no pasa (un solo consumidor y avail >= toRead), pero nunca se lee fuera de lo leido
+            monPrimed_ = false;
+            return;
+        }
+        double t = monPos_;
+        for (int i = 0; i < nOut; ++i) {
+            const std::size_t i0 = static_cast<std::size_t>(t);
+            if (i0 + 1 >= L) break;  // defensa: no ocurre por construccion de `len`
+            const float f = static_cast<float>(t - static_cast<double>(i0));
+            const float* a = sc + i0 * 2;
+            float* o = out + 2 * static_cast<std::size_t>(done + i);
+            o[0] += a[0] * (1.0f - f) + a[2] * f;
+            o[1] += a[1] * (1.0f - f) + a[3] * f;
+            t += step;
+        }
+        std::size_t d = std::min(static_cast<std::size_t>(t), L);
+        if (L - d > kCarryMax) d = L - kCarryMax;
+        monCarryN_ = L - d;
+        for (std::size_t k = 0; k < monCarryN_ * 2; ++k) monCarry_[k] = sc[d * 2 + k];
+        monPos_ = t - static_cast<double>(d);
+        done += nOut;
     }
 }
 

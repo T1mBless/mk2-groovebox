@@ -6834,6 +6834,176 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
 }
 
 
+// ---- restoreAutosave: gana lo MAS RECIENTE (autosave vs proyecto con nombre) ----
+namespace {
+std::string readText(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+void writeText(const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+}
+// Pone (ms >= 0) o quita (ms < 0) la marca "savedAt" de project.json.
+void patchSavedAt(const std::string& dir, const char* id, long long ms) {
+    const fs::path p = fs::path(dir) / id / "project.json";
+    std::string t = readText(p);
+    const size_t k = t.find("\"savedAt\":");
+    CHECK(k != std::string::npos);
+    if (k == std::string::npos) return;
+    size_t e = t.find_first_of(",\r\n}", k);
+    size_t b = k;
+    if (ms < 0) {  // quita la entrada entera (con su coma y salto)
+        while (e < t.size() && (t[e] == ',' || t[e] == '\r' || t[e] == '\n')) ++e;
+        while (b > 0 && (t[b - 1] == ' ' || t[b - 1] == '\t')) --b;
+        t.erase(b, e - b);
+    } else {
+        t.replace(k, e - k, "\"savedAt\": " + std::to_string(ms));
+    }
+    writeText(p, t);
+}
+// Sesion 1: guarda X (con kit), toca algo y deja un autosave de X (bpm 100, sin Drive en AUX C), y vuelve a
+// guardar X con Drive en AUX C. Autosave "viejo" respecto de X.
+void makeStaleAutosaveSession(const std::string& dir) {
+    Rig r;
+    auto lib = std::make_shared<FakeLib>(dir);
+    lib->addRoot("R");
+    r.gb.setMediaLibrary(lib);
+    settle(r);
+    r.gb.loadTestKit(0);
+    r.render(4);
+    CHECK_EQ(r.gb.saveProject("X"), std::string("X"));
+    settle(r);
+    r.gb.setBpm(100.0);
+    r.render(4);
+    r.advanceMs(61000);
+    const fs::path pj = fs::path(dir) / "_autosave" / "project.json";
+    CHECK(waitFor(r, [&] { return fs::is_regular_file(pj); }, 8000));
+    settle(r);
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Drive));
+    r.gb.setBpm(133.0);
+    r.render(4);
+    CHECK_EQ(r.gb.saveProject("X"), std::string("X"));
+    settle(r);
+}
+// Sesion 2: restoreAutosave y devuelve el resultado; el llamador comprueba el estado.
+struct Restored {
+    Rig r;
+    bool ok = false;
+    explicit Restored(const std::string& dir) {
+        auto lib = std::make_shared<FakeLib>(dir);
+        lib->addRoot("R");
+        r.gb.setMediaLibrary(lib);
+        settle(r);
+        {
+            Pump pump(r);
+            ok = r.gb.restoreAutosave();
+        }
+        r.render(4);
+        r.gb.pumpUi();
+    }
+};
+}  // namespace
+
+TEST(restore_autosave_prefers_newer_saved_project) {
+    const std::string dir = testTmp("restore_newer_proj");
+    makeStaleAutosaveSession(dir);
+    patchSavedAt(dir, "_autosave", 1700000000000LL);
+    patchSavedAt(dir, "X", 1700000600000LL);  // X se guardo 10 min despues (el autosave no corre con PLAY)
+    Restored s(dir);
+    CHECK(s.ok);
+    CHECK(s.r.gb.engine().fx(kChainAux0 + 2, 0).type == FxType::Drive);  // solo lo tiene X
+    CHECK(std::abs(s.r.gb.status().bpm - 133.0) < 1e-9);
+    CHECK_EQ(s.r.gb.currentProjectName(), std::string("X"));
+    CHECK(!s.r.gb.status().project.dirty);
+}
+
+TEST(restore_autosave_keeps_newer_autosave) {
+    const std::string dir = testTmp("restore_newer_auto");
+    makeStaleAutosaveSession(dir);
+    patchSavedAt(dir, "X", 1700000000000LL);
+    patchSavedAt(dir, "_autosave", 1700000600000LL);
+    Restored s(dir);
+    CHECK(s.ok);
+    CHECK(s.r.gb.engine().fx(kChainAux0 + 2, 0).type != FxType::Drive);  // estado del autosave
+    CHECK(std::abs(s.r.gb.status().bpm - 100.0) < 1e-9);
+    CHECK_EQ(s.r.gb.currentProjectName(), std::string("X"));
+    CHECK(s.r.gb.status().project.dirty);  // sesion restaurada: pendiente de guardar
+}
+
+TEST(restore_autosave_uses_file_mtime_without_savedat) {
+    for (int variant = 0; variant < 2; ++variant) {
+        const std::string dir = testTmp(variant == 0 ? "restore_mtime_a" : "restore_mtime_b");
+        makeStaleAutosaveSession(dir);
+        patchSavedAt(dir, "_autosave", -1);  // proyectos viejos: sin savedAt
+        patchSavedAt(dir, "X", -1);
+        CHECK(readText(fs::path(dir) / "X" / "project.json").find("savedAt") == std::string::npos);
+        const auto now = fs::file_time_type::clock::now();
+        std::error_code ec;
+        const auto older = now - std::chrono::hours(2);
+        fs::last_write_time(fs::path(dir) / (variant == 0 ? "_autosave" : "X") / "project.json", older, ec);
+        CHECK(!ec);
+        Restored s(dir);
+        CHECK(s.ok);
+        if (variant == 0) {  // autosave mas viejo por mtime: gana X
+            CHECK(s.r.gb.engine().fx(kChainAux0 + 2, 0).type == FxType::Drive);
+            CHECK(!s.r.gb.status().project.dirty);
+        } else {  // X mas viejo: gana el autosave
+            CHECK(s.r.gb.engine().fx(kChainAux0 + 2, 0).type != FxType::Drive);
+            CHECK(s.r.gb.status().project.dirty);
+        }
+        CHECK_EQ(s.r.gb.currentProjectName(), std::string("X"));
+    }
+}
+
+TEST(autosave_runs_when_the_transport_stops) {
+    const std::string dir = testTmp("autosave_on_stop");
+    Rig r;
+    auto lib = std::make_shared<FakeLib>(dir);
+    lib->addRoot("R");
+    r.gb.setMediaLibrary(lib);
+    settle(r);
+    r.gb.loadTestKit(0);
+    r.render(4);
+    const fs::path pj = fs::path(dir) / "_autosave" / "project.json";
+    r.gb.play();
+    r.gb.setBpm(101.5);
+    r.render(4);
+    r.advanceMs(61000);  // el periodico se salta mientras suena
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    r.render(2);
+    CHECK(!fs::exists(pj));
+    r.gb.stop();  // nunca se autoguardo: guarda al parar
+    CHECK(waitFor(r, [&] { return fs::is_regular_file(pj); }, 8000));
+    settle(r);
+    CHECK(readText(pj).find("101.5") != std::string::npos);
+    // parar otra vez enseguida (< kAutosaveNs desde el ultimo): no guarda
+    std::error_code ec;
+    const auto t0 = fs::last_write_time(pj, ec);
+    r.gb.play();
+    r.gb.setBpm(90.0);
+    r.render(4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    r.render(2);
+    r.gb.stop();
+    r.render(4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    r.render(4);
+    CHECK(fs::last_write_time(pj, ec) == t0);
+    // pasado kAutosaveNs de reloj sonando, parar si guarda
+    r.gb.play();
+    r.render(4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    r.render(2);
+    r.advanceMs(61000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    r.render(2);
+    r.gb.stop();
+    CHECK(waitFor(r, [&] { return fs::last_write_time(pj, ec) != t0; }, 8000));
+    settle(r);
+    CHECK(readText(pj).find("\"bpm\": 90") != std::string::npos);
+}
+
 // ---------------------------------------------------------------------------
 int main() {
 #ifdef _MSC_VER

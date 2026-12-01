@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -326,6 +327,7 @@ std::string projectToJson(const ProjectData& d) {
     json::Writer w(true);
     w.beginObject();
     w.kvInt("version", kProjectVersion).kv("name", d.name);
+    w.kvInt("savedAt", d.savedAt);
     w.kvNum("bpm", d.bpm).kvF("swing", d.swing);
     w.key("quantize").beginObject().kvBool("on", d.quantOn).kvInt("grid", d.quantGrid).endObject();
     w.kvInt("clickMode", d.clickMode);
@@ -420,6 +422,7 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
     d.version = static_cast<int>(r.intReq(root, "version", 1, 1000000));
     if (r.ok() && d.version > kProjectVersion) r.fail("version de proyecto no soportada: " + std::to_string(d.version));
     d.name = r.str(root, "name", 200);
+    d.savedAt = static_cast<long long>(r.num(root, "savedAt", 0, 0, 1e15));
     d.bpm = std::round(r.num(root, "bpm", kDefaultTempo, kMinTempo, kMaxTempo) * 10.0) / 10.0;
     d.swing = static_cast<float>(r.num(root, "swing", 50.0, 50.0, 75.0));
     if (const Value* q = root.get("quantize")) {
@@ -711,6 +714,30 @@ bool projectExists(const std::string& projectsDir, const std::string& id) {
     if (projectsDir.empty() || id.empty()) return false;
     std::error_code ec;
     return fs::is_regular_file(P(projectsDir) / P(id) / "project.json", ec);
+}
+
+bool projectStamp(const std::string& projectsDir, const std::string& id, std::string& name, long long& savedAtMs) {
+    name.clear();
+    savedAtMs = 0;
+    if (!projectExists(projectsDir, id)) return false;
+    const fs::path pj = P(projectsDir) / P(id) / "project.json";
+    std::vector<uint8_t> bytes;
+    std::string err;
+    ProjectData d;
+    if (!readBytes(pj, kMaxJsonBytes, bytes, err)) return false;
+    if (!projectFromJson(std::string(bytes.begin(), bytes.end()), d, err)) return false;
+    name = d.name;
+    savedAtMs = d.savedAt;
+    if (savedAtMs <= 0) {  // respaldo: mtime del archivo, pasado al reloj de pared (C++17: sin clock_cast)
+        std::error_code ec;
+        const fs::file_time_type ft = fs::last_write_time(pj, ec);
+        if (ec) return false;
+        const auto sysNow = std::chrono::system_clock::now();
+        const auto fileNow = fs::file_time_type::clock::now();
+        const auto at = sysNow + std::chrono::duration_cast<std::chrono::system_clock::duration>(ft - fileNow);
+        savedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
+    }
+    return true;
 }
 
 bool loadProjectDir(const std::string& projectsDir, const std::string& id, ProjectData& out, std::string& err) {

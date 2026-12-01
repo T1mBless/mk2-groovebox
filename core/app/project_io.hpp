@@ -62,6 +62,7 @@ inline std::array<ProjectAux, kAux> defaultProjectAux() {
 struct ProjectData {
     int version = kProjectVersion;
     std::string name;
+    long long savedAt = 0;   // epoch ms del guardado (0 = desconocido: proyectos viejos); lo escribe doSave
     double bpm = kDefaultTempo;
     float swing = 50.0f;
     bool quantOn = false;
@@ -103,6 +104,9 @@ bool saveProjectDir(const std::string& projectsDir, const std::string& id, const
 // Lee y valida TODO (JSON, rangos, WAV de cada slot) antes de devolver; en error `out` queda sin definir.
 bool loadProjectDir(const std::string& projectsDir, const std::string& id, ProjectData& out, std::string& err);
 bool projectExists(const std::string& projectsDir, const std::string& id);
+// Nombre guardado y marca de guardado (epoch ms) de un proyecto sin leer sus samples. Si project.json no trae
+// savedAt (proyectos viejos) usa la fecha de modificacion del archivo. false si no existe o no es valido.
+bool projectStamp(const std::string& projectsDir, const std::string& id, std::string& name, long long& savedAtMs);
 // Proyectos validos (con project.json); el autosave primero con nombre "SESION ANTERIOR".
 std::vector<ProjectListing> listProjectDirs(const std::string& projectsDir);
 

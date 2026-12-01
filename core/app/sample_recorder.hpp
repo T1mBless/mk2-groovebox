@@ -162,9 +162,12 @@ private:
     std::atomic<int> lastSlot_{-1};
 
     // ---- estado del monitor (solo hilo de audio) ----
+    // El remuestreador lineal conserva entre bloques los frames ya leidos y aun no consumidos (monCarry_, como mucho 4;
+    // en la practica <= 2) y la posicion fraccionaria `monPos_` (en frames, relativa al primero de ellos, siempre >= 0).
     bool monPrimed_ = false;
-    double monPos_ = -1.0;
-    float monPrev_[2] = {0, 0};
+    double monPos_ = 0.0;
+    float monCarry_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    std::size_t monCarryN_ = 0;
     std::vector<float> monScratch_;
 
     // ---- protegido por mu_ ----

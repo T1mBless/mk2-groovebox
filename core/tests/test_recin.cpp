@@ -890,6 +890,47 @@ TEST(meters_peaks_and_monitor_mix_the_input_into_the_output) {
     CHECK_EQ(r.buf[2 * 100], 0.0f);
 }
 
+// Regresion: el remuestreador del monitor derivaba -2 frames por bloque y acababa leyendo ANTES de su scratch
+// (segfault intermitente segun donde cayera la memoria). La salida debe ser una rampa continua (misma pendiente),
+// sin saltos hacia atras, a 1:1 y con conversion de frecuencia (entrada 24 kHz -> salida 48 kHz).
+static void checkMonitorRamp(int inRate) {
+    Rig r(inRate);
+    r.gb.setMode(Mode::RecIn);
+    adj(r.gb, "mon", 1);
+    adj(r.gb, "monvol", 100);  // al maximo (0 dB)
+    for (int i = 0; i < 500 && r.in->starts < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    r.gb.recWaitIdle();
+    const double slope = 1.0 / 4.0e6 * inRate / kRate;  // por frame de salida
+    std::int64_t g = 0;
+    auto push = [&] {
+        const int n = kBlock * inRate / kRate;
+        std::vector<float> st(static_cast<size_t>(n) * 2);
+        for (int i = 0; i < n; ++i) st[2 * i] = st[2 * i + 1] = static_cast<float>((g + i + 1) / 4.0e6);
+        g += n;
+        r.in->push(st);
+    };
+    for (int i = 0; i < 6; ++i) push();  // cebado
+    std::vector<float> cap;
+    for (int b = 0; b < 400; ++b) {
+        r.render(&cap);
+        push();
+    }
+    // tras el cebado hay que oir la rampa entera, sin huecos, y la pendiente constante
+    size_t first = 0;
+    while (first < cap.size() && cap[2 * first] == 0.0f) ++first;
+    CHECK(first < 4 * static_cast<size_t>(kBlock));
+    int bad = 0;
+    size_t n = 0;
+    for (size_t k = first + 1; 2 * k < cap.size(); ++k, ++n)
+        if (std::fabs(static_cast<double>(cap[2 * k] - cap[2 * (k - 1)]) - slope) > slope * 0.02) ++bad;
+    CHECK(n > 300u * kBlock);
+    CHECK_EQ(bad, 0);
+}
+TEST(monitor_resampler_output_is_a_continuous_ramp_without_drift) {
+    checkMonitorRamp(kRate);
+    checkMonitorRamp(kRate / 2);
+}
+
 TEST(led_blinks_while_armed_and_is_steady_while_recording_and_lcd_stays_in_budget) {
     Rig r;
     CHECK(r.gb.attachController(r.t, false));

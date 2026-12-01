@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <condition_variable>
@@ -5399,6 +5400,9 @@ struct Groovebox::Impl {
     void workerLoop() {
         std::int64_t lastAuto = clock();
         std::int64_t lastFxGc = clock();
+        constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::min();
+        std::int64_t lastAutoSaved = kNever;  // ultimo autoguardado hecho de verdad (no el ultimo intento)
+        bool wasRunning = false;
         while (workerRun.load()) {
             Job job;
             bool have = false;
@@ -5424,10 +5428,16 @@ struct Groovebox::Impl {
                 lastFxGc = now;
                 engine.collectGarbage();
             }
-            if (now - lastAuto >= kAutosaveNs) {
+            const bool running = isRunning();
+            if (wasRunning && !running && (lastAutoSaved == kNever || now - lastAutoSaved >= kAutosaveNs)) {
+                // al PARAR: lo que se toco con PLAY puesto no se autoguardo (autosaveTick lo salta mientras suena)
                 lastAuto = now;
-                autosaveTick();
+                if (autosaveTick()) lastAutoSaved = now;
+            } else if (now - lastAuto >= kAutosaveNs) {
+                lastAuto = now;
+                if (autosaveTick()) lastAutoSaved = now;
             }
+            wasRunning = running;
         }
     }
 
@@ -6141,6 +6151,8 @@ struct Groovebox::Impl {
             dir = projDir;
             captureLocked(d, sig);
             d.name = autosave ? curProject : id;
+            d.savedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
         }
         {  // las secuencias con eventos se leen por el protocolo del Engine (espera al hilo de audio)
             const EngineStatus est = engine.snapshotStatus();
@@ -6181,12 +6193,13 @@ struct Groovebox::Impl {
         return true;
     }
 
-    void autosaveTick() {
+    // true si guardo (hay cambios, el transporte esta parado y la escritura salio bien).
+    bool autosaveTick() {
         {
             std::lock_guard<std::mutex> lk(ctlMu);
-            if (!lib || projDir.empty() || isRunning() || computeSigLocked() == autoSig) return;
+            if (!lib || projDir.empty() || isRunning() || computeSigLocked() == autoSig) return false;
         }
-        doSave(kAutosaveId, true, 300, false);
+        return doSave(kAutosaveId, true, 300, false);
     }
 
     int loadFxDropped = 0;  // efectos descartados por la reserva en la ultima carga (ctlMu)
@@ -7032,10 +7045,21 @@ bool Groovebox::restoreAutosave() {
         dir = i.projDir;
     }
     if (!projectExists(dir, kAutosaveId)) return false;
+    // Se carga lo MAS RECIENTE: si el autosave viene de un proyecto con nombre y ese proyecto se guardo despues
+    // (o a la vez), el autosave esta viejo (no guarda mientras suena) y gana el proyecto guardado.
+    std::string loadId = kAutosaveId;
+    {
+        std::string autoName, projName;
+        long long autoAt = 0, projAt = 0;
+        if (projectStamp(dir, kAutosaveId, autoName, autoAt) && !autoName.empty() && autoName != kAutosaveId &&
+            autoName.find_first_of("/\\") == std::string::npos && projectStamp(dir, autoName, projName, projAt) &&
+            projAt >= autoAt)
+            loadId = autoName;
+    }
     i.lastLoadOk = false;
     Job j;
     j.kind = JobKind::LoadProject;
-    j.id = kAutosaveId;
+    j.id = loadId;
     i.post(std::move(j));
     i.waitIdle(30000);
     return i.lastLoadOk.load();
