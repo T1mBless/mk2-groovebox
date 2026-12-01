@@ -35,6 +35,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // El APK de depuración es el que se instala en la tablet: el motor de audio (FX, reverb,
+            // cadenas) debe ir optimizado igual; con -O0 consumía ~8 veces más CPU.
+            externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=RelWithDebInfo") } }
+        }
         release {
             isMinifyEnabled = false
         }
