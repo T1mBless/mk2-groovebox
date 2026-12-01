@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 
+#include "mk2/engine/fx.hpp"
 #include "mk2/engine/machine.hpp"
 #include "mk2/engine/sample.hpp"
 #include "mk2/engine/spsc_queue.hpp"
@@ -40,6 +41,9 @@ constexpr int kBanks = 8;
 constexpr int kPadsPerBank = 16;
 constexpr int kSlots = kBanks * kPadsPerBank;  // 128
 constexpr int kMaxVoices = 32;
+constexpr int kAux = 4;           // buses de envio AUX A..D
+constexpr int kChannels = 32;     // reserva de bufers de canal (pads con EQ o inserts mientras suenan o tienen cola)
+constexpr int kMixFrames = 1024;  // frames maximos por pasada de renderBuses (el Engine trocea a esto)
 
 struct PadParams {
     enum PlayMode { OneShot, NoteOn };  // NoteOn: suena mientras se mantiene (noteOff = release)
@@ -70,10 +74,27 @@ struct PadParams {
     // los parametros CUSTOM globales). Las voces que ya suenan leen este valor vivo (con crossfade de ~4 ms).
     int machine = kMachineGlobal;
 
-    // Envios a los buses FX A y B (0..1 lineal; 0 = nada). Post-fader y post-pan. Las voces que ya suenan leen el valor
-    // vivo (suavizado ~5 ms).
-    float sendA = 0.0f;
-    float sendB = 0.0f;
+    // Envios a los AUX A..D (0..1 lineal; 0 = nada). Post-fader, post-pan y post-insert. Las voces que ya suenan leen el
+    // valor vivo (suavizado ~5 ms).
+    float send[kAux] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // EQ fijo de 3 bandas del canal (M6.1): LOW shelf 100 Hz, MID pico (200 Hz..8 kHz, Q 0,9) y HIGH shelf 8 kHz, +-15 dB.
+    // Con las tres ganancias a 0 el pad no usa bufer de canal (camino rapido).
+    float eqLowDb = 0.0f;
+    float eqMidDb = 0.0f;
+    float eqMidHz = 1000.0f;
+    float eqHighDb = 0.0f;
+};
+
+// Entradas y salidas de Sampler::renderBuses (todo lo escribe/lee el hilo de audio).
+struct MixIO {
+    float* master = nullptr;        // suma final: se SOBRESCRIBE (frames estereo intercalados)
+    float* aux[kAux] = {};          // buses de envio AUX A..D: se SOBRESCRIBEN; nullptr = ese envio se descarta
+    float* pgm[kBanks] = {};        // buses de programa: se SOBRESCRIBEN; nullptr = el banco suma directo en master
+    FxChain* chains = nullptr;      // cadenas de inserts de los pads (indice = slot); nullptr = sin inserts
+    FxContext ctx;                  // tempo y cabezal del primer frame (LFO del FILTER, delay sincronizado)
+    int auxMask = 0;                // salida: bit k = algun envio a AUX k con senal en este trozo
+    int pgmMask = 0;                // salida: bit b = algo se sumo en el bus del programa b
 };
 
 // Modificadores por golpe (se graban con el evento de la secuencia).
@@ -150,17 +171,22 @@ public:
     void beginBlock();
     void renderPart(float* outInterleavedStereo, int frames);  // = renderBuses(out, nullptr, nullptr) + finishMix(out)
 
-    // Cadena partida (M6, la usa el Engine): renderBuses acumula las voces (post-fader, post-pan) en tres buses
-    // estereo intercalados que SOBRESCRIBE: dry, sendA y sendB (sendA/sendB pueden ser nullptr: ese envio se descarta y
-    // no cuesta nada). Devuelve una mascara: bit 0 = algun envio A > 0 sono en este trozo, bit 1 = idem B.
-    // Despues el Engine suma los retornos FX y el metronomo en `dry` y llama a finishMix(dry), que aplica la ganancia
+    // Cadena partida (la usa el Engine). renderBuses renderiza las voces con el canal de cada pad y las deja en los buses de
+    // `io` (que SOBRESCRIBE): master, AUX A..D y programas (ver MixIO). Rellena io.auxMask / io.pgmMask. Despues el Engine
+    // procesa programas, AUX y master, suma el metronomo en `master` y llama a finishMix(master), que aplica la ganancia
     // master (rampa fija por muestra) y el soft-clip in situ y acumula peakL/peakR/clippedBlocks (salida final).
-    // Nada de esto depende del troceo del bloque.
-    int renderBuses(float* dry, float* sendA, float* sendB, int frames);
+    //
+    // Canal del pad (M6.1): un pad con EQ no plano o con inserts usa un bufer de canal de la reserva de kChannels mientras
+    // suena o tiene cola (sus inserts por encima de -90 dB; cola maxima: 1 s por debajo). En el canal: EQ -> inserts ->
+    // vol/pan -> envios. Un pad plano y sin inserts usa el camino rapido (vol/pan y envios por voz, sin bufer): la salida
+    // es la misma. Si la reserva se agota el pad cae al camino rapido y cuenta un chanOverflow. vol/pan se aplican a nivel
+    // de slot (pendiente fija de 5 ms por unidad, independiente del troceo).
+    // Nada de esto depende del troceo del bloque. `frames` puede ser > kMixFrames (se trocea por dentro).
+    void renderBuses(MixIO& io, int frames);
     void finishMix(float* inOutStereo, int frames, float* peakOutL = nullptr, float* peakOutR = nullptr);
     // Una vez por callback (render() lo hace solo): publica los medidores por slot, con caida de 20 dB/s.
     void publishMeters(int frames);
-    // Un slot silenciado no envia a los buses FX (sus voces ya sonando siguen en dry; ver Engine::setSlotMute).
+    // Un slot silenciado no envia a los AUX (sus voces ya sonando siguen en el programa; ver Engine::setSlotMute).
     void setSlotSendMuteNow(int slot, bool muted);
     // Pico post-fader (lineal) del slot, legible desde cualquier hilo.
     float slotMeter(int slot) const {
@@ -172,6 +198,13 @@ public:
     void allNotesOffNow();
     // Modo de reproducción del slot (lo último aplicado en el hilo de audio).
     PadParams::PlayMode padMode(int slot) const;
+
+    // --- Pruebas ---
+    // Fuerza el camino de canal en todos los pads (aunque no haya nada que procesar). Solo para pruebas.
+    void setForceChannelPath(bool on) { forceChan_.store(on, std::memory_order_relaxed); }
+    // Canales de pad en uso y veces que un pad que lo necesitaba no encontro canal libre.
+    int activeChannels() const { return activeChans_.load(std::memory_order_relaxed); }
+    uint32_t chanOverflow() const { return chanOverflow_.load(std::memory_order_relaxed); }
 
     // --- Estadísticas (atómicas, legibles desde cualquier hilo) ---
     int activeVoices() const { return activeVoices_.load(std::memory_order_relaxed); }
@@ -216,8 +249,8 @@ private:
         float fLastLog2 = -1.0f, fLastReso = -1.0f;
         SvfCoef fc;
         SvfState fl, fr;
-        float gl = 0.0f, gr = 0.0f;
-        float sa = 0.0f, sb = 0.0f;  // envios A/B suavizados
+        float vg = 1.0f;             // ganancia por velocity (vol/pan son del slot)
+        float s[kAux] = {};          // envios A..D suavizados (camino rapido)
         bool sInit = false;
         // --- Maquina (todo preasignado en la voz; ver renderMachine) ---
         bool mActive = false;        // estado inicializado (la voz pasa por la cadena)
@@ -265,7 +298,11 @@ private:
     void fadeKill(Voice& v);
     void releaseVoice(Voice& v);
     void sweepRetired();
-    void renderVoice(Voice& v, float* dry, float* sendA, float* sendB, int frames);
+    struct ChunkGain;
+    void renderSlice(MixIO& io, int frames);
+    void renderVoice(Voice& v, float* dst, float* const* aux, bool chan, const ChunkGain& cg, MixIO& io, int frames);
+    void processChannel(int ci, MixIO& io, int frames, const ChunkGain& cg);
+    void freeChannel(int ci);
     void updateMachineCtl(Voice& v);
     const MachineParams& resolveMachine(int padMachine, bool& active) const;
     void renderMachine(Voice& v, const float* d, int64_t n, int ch, bool stereo, float& l, float& r);
@@ -284,13 +321,41 @@ private:
     bool sendMute_[kSlots] = {};
     float slotPk_[kSlots] = {};        // pico acumulado en el callback actual
     float slotMeterVal_[kSlots] = {};  // valor con caida
-    int sendMask_ = 0;                 // envios con senal en el renderBuses en curso
+    // Canal del pad (M6.1)
+    struct Chan {
+        int slot = -1;           // -1 = libre
+        Eq3 eq;
+        int idle = 0;            // muestras seguidas sin voces y con la salida de los inserts < -90 dB
+        float sCur[kAux] = {};   // envios suavizados
+    };
+    struct SlotMix {             // vol/pan del slot (lado audio)
+        float tVol = 1.0f, tPan = 0.0f, cVol = 1.0f, cPan = 0.0f;
+    };
+    struct ChunkGain {           // ganancias de un slot en el trozo actual
+        bool ramp = false;
+        float cVol = 1.0f, cPan = 0.0f, tVol = 1.0f, tPan = 0.0f;
+        float mL = 1, mR = 1, sL = 1, sR = 1, kL = 1, kR = 1;  // valores fijos (sin rampa)
+    };
+    static void gainsFor(float vol, float pan, float& mL, float& mR, float& sL, float& sR, float& kL, float& kR);
+    void gainAt(const ChunkGain& g, int i, float& mL, float& mR, float& sL, float& sR, float& kL, float& kR) const;
+    std::unique_ptr<float[]> chanBuf_;  // kChannels * 2 * kMixFrames
+    Chan chan_[kChannels];
+    int chanOf_[kSlots];
+    bool ovf_[kSlots] = {};
+    SlotMix slotMix_[kSlots];
+    ChunkGain cg_[kSlots];
+    uint8_t slotAct_[kSlots] = {};
+    float volStep_ = 1.0f / 240.0f, panStep_ = 2.0f / 240.0f, sendStep_ = 1.0f / 240.0f;
+    std::atomic<bool> forceChan_{false};
+    std::atomic<int> activeChans_{0};
+    std::atomic<uint32_t> chanOverflow_{0};
     MachineParams gMach_;           // maquina global tal como llego (campos CUSTOM)
     float machWetStep_ = 1.0f / 192.0f;  // pendiente del crossfade de la maquina (~4 ms)
     float ctlCoefCut_ = 0.15f;   // suavizado del corte por recalculo (~2 ms)
     float ctlCoefBend_ = 0.06f;  // suavizado del bend por recalculo (~5 ms)
     std::shared_ptr<const Sample> retired_[kMaxRetired];
     uint64_t voiceCounter_ = 0;
+    uint64_t voiceMarker_ = 0;         // voiceCounter_ al acabar el trozo anterior (voces con age mayor son nuevas)
     float masterCur_ = 1.0f;
     float masterStep_ = 1.0f / 240.0f;  // pendiente máxima por muestra (5 ms por unidad)
     float blkPkL_ = 0.0f, blkPkR_ = 0.0f;  // acumuladores del callback actual

@@ -37,7 +37,8 @@ Engine::Engine()
       importBank_(new Sequence[kSequenceCount]),
       seqs_(new Sequence[kSequenceCount]),
       blockCmds_(new BlockCmd[kCmdCap]),
-      mixBuf_(new float[static_cast<size_t>(4 * 2 * kMixChunk)]) {
+      chains_(new FxChain[kChains]),
+      mixBuf_(new float[static_cast<size_t>((kAux + kBanks) * 2 * kMixChunk)]) {
     undo_.buf.reset(new Sequence[kUndoLevels]);
     redo_.buf.reset(new Sequence[kUndoLevels]);
     tap_.reserve(1 << 17);
@@ -50,12 +51,17 @@ Engine::Engine()
     for (auto& a : sViewOn_) a.store(0, std::memory_order_relaxed);
     for (auto& a : sViewAcc_) a.store(0, std::memory_order_relaxed);
     for (auto& a : sViewCnt_) a.store(0, std::memory_order_relaxed);
-    for (auto& a : sFxMeter_) a.store(0.0f, std::memory_order_relaxed);
+    for (auto& a : sMeter_) a.store(0.0f, std::memory_order_relaxed);
+    for (auto& a : sPgmDirect_) a.store(true, std::memory_order_relaxed);
     recomputeTps();
     prepareFx();
 }
 
-Engine::~Engine() = default;
+Engine::~Engine() {
+    Cmd c;
+    while (cmdQ_.try_pop(c))
+        if (c.type == CmdType::FxInstall) delete c.eff;  // efectos creados que no llegaron a instalarse
+}
 
 void Engine::recomputeTps() {
     tps_ = tempo_ * static_cast<double>(kPpq) / (60.0 * static_cast<double>(rate_));
@@ -71,8 +77,8 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
     sampler_.prepare(rate_, maxBlockFrames);
     prepareFx();
     Cmd c;
-    while (cmdQ_.try_pop(c)) {
-    }
+    while (cmdQ_.try_pop(c))
+        if (c.type == CmdType::FxInstall) delete c.eff;
     for (int i = 0; i < kSequenceCount; ++i) {
         seqs_[i].clear();
         seqBars_[i] = kDefaultLengthBars;
@@ -149,64 +155,178 @@ void Engine::prepare(int sampleRate, int maxBlockFrames) {
 // ---------------------------------------------------------------------------
 // Control (cualquier hilo)
 // ---------------------------------------------------------------------------
-// Mezclador y FX por defecto (A = REVERB, B = DELAY, MASTER = OFF, retornos 0 dB). Con el audio parado.
+// Mezclador y FX por defecto (AUX A = REVERB, AUX B = DELAY con mix 1, el resto vacio, retornos y vol de programa a
+// 0 dB). Con el audio parado. Los efectos viejos se destruyen aqui (hilo de control).
 void Engine::prepareFx() {
-    fxCtl_[0] = fxDefaults(FxType::Reverb);
-    fxCtl_[1] = fxDefaults(FxType::Delay);
-    fxCtl_[2] = FxParams();
-    retDbCtl_[0] = retDbCtl_[1] = 0.0f;
-    for (int u = 0; u < kFxUnits; ++u) {
-        fx_[u].prepare(rate_, 0);
-        fx_[u].setInsert(u == kFxUnits - 1);
-        fx_[u].setParams(fxCtl_[u], true);
+    std::unique_ptr<FxEffect> g;
+    while (fxGarbage_.try_pop(g)) g.reset();
+    fxGarbagePending_ = 0;
+    for (int c = 0; c < kChains; ++c) {
+        chains_[c].prepare(rate_, chainSlots(c));
+        for (int sl = 0; sl < kFxMaxSlots; ++sl) fxCtl_[c][sl] = FxParams();
     }
-    retCur_[0] = retCur_[1] = retTgt_[0] = retTgt_[1] = 1.0f;
+    const FxParams a = fxDefaults(FxType::Reverb), b = fxDefaults(FxType::Delay);
+    fxCtl_[kChainAux0][0] = a;
+    fxCtl_[kChainAux0 + 1][0] = b;
+    chains_[kChainAux0].unit(0).install(fxCreate(a, rate_), a, true);
+    chains_[kChainAux0 + 1].unit(0).install(fxCreate(b, rate_), b, true);
+    fxUsedCtl_ = 2;
     retStep_ = 1.0f / static_cast<float>(std::max(1, static_cast<int>(0.005 * rate_)));
-    busIdle_[0] = busIdle_[1] = 2 * rate_;  // sin envios no procesan hasta que llegue senal
+    for (int k = 0; k < kAux; ++k) {
+        auxRetDbCtl_[k] = 0.0f;
+        auxCur_[k] = auxTgt_[k] = 1.0f;
+        auxIdle_[k] = 2 * rate_;  // sin envios no procesan hasta que llegue senal
+    }
+    for (int k = 0; k < kBanks; ++k) {
+        pgmVolDbCtl_[k] = 0.0f;
+        pgmCur_[k] = pgmTgt_[k] = 1.0f;
+        pgmIdle_[k] = 2 * rate_;
+        sPgmDirect_[static_cast<size_t>(k)].store(true, std::memory_order_relaxed);
+    }
     fxFreeTick_ = 0.0;
-    for (int i = 0; i < kFxUnits * 2; ++i) {
-        fxPk_[i] = fxMeterVal_[i] = 0.0f;
-        sFxMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
+    for (int i = 0; i < kMeters; ++i) {
+        mtrPk_[i] = mtrVal_[i] = 0.0f;
+        sMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
+    }
+    cpuSmooth_ = 0.0f;
+    sCpu_.store(0.0f, std::memory_order_relaxed);
+}
+
+void Engine::drainFxGarbageLocked() {
+    std::unique_ptr<FxEffect> g;
+    while (fxGarbage_.try_pop(g)) {
+        if (fxGarbagePending_ > 0) --fxGarbagePending_;
+        g.reset();  // aqui (hilo de control) se destruye el efecto
     }
 }
 
-void Engine::setFx(int unit, const FxParams& params) {
-    if (unit < 0 || unit >= kFxUnits) return;
+void Engine::collectGarbage() {
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    drainFxGarbageLocked();
+}
+
+bool Engine::setFx(int chain, int slot, const FxParams& params) {
+    if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain)) return false;
     FxParams p = params;
-    if (static_cast<uint8_t>(p.type) > static_cast<uint8_t>(FxType::Comp)) p.type = FxType::Off;
+    if (static_cast<uint8_t>(p.type) >= static_cast<uint8_t>(kFxTypeCount)) p.type = FxType::Off;
     for (float& v : p.p) v = !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
     p.mix = !(p.mix > 0.0f) ? 0.0f : (p.mix > 1.0f ? 1.0f : p.mix);
     std::lock_guard<std::mutex> lk(ctlMutex_);
-    fxCtl_[unit] = p;
-    Cmd c;
-    c.type = CmdType::FxSet;
-    c.i = unit;
-    c.fx = p;
-    if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+    FxParams& cur = fxCtl_[chain][slot];
+    if (p.type != cur.type) {
+        if (cur.type == FxType::Off && fxUsedCtl_ >= kFxPool) return false;  // reserva llena
+        if (fxGarbagePending_ >= kFxGarbageCap / 2) drainFxGarbageLocked();
+        if (fxGarbagePending_ >= kFxGarbageCap - 2) return false;
+        Cmd c;
+        c.type = CmdType::FxInstall;
+        c.i = chain;
+        c.i2 = slot;
+        c.fx = p;
+        c.eff = fxCreate(p, rate_).release();  // HILO DE CONTROL: aqui se reserva la memoria del efecto
+        if (!cmdQ_.try_push(c)) {
+            delete c.eff;
+            droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (cur.type != FxType::Off) ++fxGarbagePending_;  // el efecto viejo acabara en la cola de basura
+        fxUsedCtl_ += (p.type != FxType::Off ? 1 : 0) - (cur.type != FxType::Off ? 1 : 0);
+    } else if (p.type != FxType::Off) {
+        Cmd c;
+        c.type = CmdType::FxUpdate;
+        c.i = chain;
+        c.i2 = slot;
+        c.fx = p;
+        if (!cmdQ_.try_push(c)) {
+            droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    cur = p;
+    return true;
 }
 
-FxParams Engine::fx(int unit) const {
-    if (unit < 0 || unit >= kFxUnits) return FxParams();
+FxParams Engine::fx(int chain, int slot) const {
+    if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain)) return FxParams();
     std::lock_guard<std::mutex> lk(ctlMutex_);
-    return fxCtl_[unit];
+    return fxCtl_[chain][slot];
 }
 
-void Engine::setBusReturnDb(int bus, float db) {
-    if (bus < 0 || bus > 1) return;
+bool Engine::swapFx(int chain, int slotA, int slotB) {
+    const int n = chainSlots(chain);
+    if (slotA < 0 || slotB < 0 || slotA >= n || slotB >= n || slotA == slotB) return false;
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    Cmd c;
+    c.type = CmdType::FxSwap;
+    c.i = chain;
+    c.i2 = slotA;
+    c.i3 = slotB;
+    if (!cmdQ_.try_push(c)) {
+        droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    std::swap(fxCtl_[chain][slotA], fxCtl_[chain][slotB]);
+    return true;
+}
+
+int Engine::fxUsed() const {
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    return fxUsedCtl_;
+}
+
+void Engine::setAuxReturnDb(int aux, float db) {
+    if (aux < 0 || aux >= kAux) return;
     db = !(db > -60.0f) ? -60.0f : (db > 6.0f ? 6.0f : db);
     std::lock_guard<std::mutex> lk(ctlMutex_);
-    retDbCtl_[bus] = db;
+    auxRetDbCtl_[aux] = db;
     Cmd c;
-    c.type = CmdType::BusRet;
-    c.i = bus;
+    c.type = CmdType::AuxRet;
+    c.i = aux;
     c.d = static_cast<double>(db);
     if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
 }
 
-float Engine::busReturnDb(int bus) const {
-    if (bus < 0 || bus > 1) return 0.0f;
+float Engine::auxReturnDb(int aux) const {
+    if (aux < 0 || aux >= kAux) return 0.0f;
     std::lock_guard<std::mutex> lk(ctlMutex_);
-    return retDbCtl_[bus];
+    return auxRetDbCtl_[aux];
+}
+
+void Engine::setProgramVolDb(int bank, float db) {
+    if (bank < 0 || bank >= kBanks) return;
+    db = !(db > -60.0f) ? -60.0f : (db > 6.0f ? 6.0f : db);
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    pgmVolDbCtl_[bank] = db;
+    Cmd c;
+    c.type = CmdType::PgmVol;
+    c.i = bank;
+    c.d = static_cast<double>(db);
+    if (!cmdQ_.try_push(c)) droppedCmds_.fetch_add(1, std::memory_order_relaxed);
+}
+
+float Engine::programVolDb(int bank) const {
+    if (bank < 0 || bank >= kBanks) return 0.0f;
+    std::lock_guard<std::mutex> lk(ctlMutex_);
+    return pgmVolDbCtl_[bank];
+}
+
+float Engine::auxMeter(int aux, int ch) const {
+    if (aux < 0 || aux >= kAux || ch < 0 || ch > 1) return 0.0f;
+    return sMeter_[static_cast<size_t>(aux * 2 + ch)].load(std::memory_order_relaxed);
+}
+
+float Engine::programMeter(int bank, int ch) const {
+    if (bank < 0 || bank >= kBanks || ch < 0 || ch > 1) return 0.0f;
+    if (sPgmDirect_[static_cast<size_t>(bank)].load(std::memory_order_relaxed)) {  // suma directa: sin bus propio
+        float m = 0.0f;
+        for (int i = 0; i < kPadsPerBank; ++i) m = std::max(m, sampler_.slotMeter(bank * kPadsPerBank + i));
+        return m;
+    }
+    return sMeter_[static_cast<size_t>(kAux * 2 + bank * 2 + ch)].load(std::memory_order_relaxed);
+}
+
+float Engine::masterMeter(int ch) const {
+    if (ch < 0 || ch > 1) return 0.0f;
+    return sMeter_[static_cast<size_t>(kAux * 2 + kBanks * 2 + ch)].load(std::memory_order_relaxed);
 }
 
 void Engine::push(const Cmd& c) {
@@ -674,58 +794,83 @@ void Engine::mixClick(float* out, int n) {
     }
 }
 
-// Un trozo de hasta kMixChunk frames: voces -> buses -> FX A/B -> suma -> FX MASTER -> click -> master + soft-clip.
+// Un trozo de hasta kMixChunk frames: voces/canales -> buses de programa y AUX -> master -> cadena MASTER -> click ->
+// vol master + soft-clip.
 void Engine::renderChunk(float* out, int m, double lfoTick) {
     FxContext ctx;
     ctx.bpm = tempo_;
     ctx.tick = lfoTick;
     ctx.ticksPerSample = tps_;
-    float* bus[2] = {mixBuf_.get(), mixBuf_.get() + 2 * kMixChunk};
-    float* ret[2] = {mixBuf_.get() + 4 * kMixChunk, mixBuf_.get() + 6 * kMixChunk};
-    const int mask = sampler_.renderBuses(out, fx_[0].active() ? bus[0] : nullptr, fx_[1].active() ? bus[1] : nullptr, m);
+    float* base = mixBuf_.get();
+    MixIO io;
+    io.master = out;
+    io.chains = chains_.get();
+    io.ctx = ctx;
+    for (int a = 0; a < kAux; ++a) io.aux[a] = base + static_cast<size_t>(a) * 2 * kMixChunk;
+    for (int b = 0; b < kBanks; ++b) {
+        // Sin inserts y a 0 dB el programa suma directo en master (sin bus ni coste).
+        const bool proc = chains_[kChainPgm0 + b].active() || pgmCur_[b] != 1.0f || pgmTgt_[b] != 1.0f;
+        io.pgm[b] = proc ? base + static_cast<size_t>(kAux + b) * 2 * kMixChunk : nullptr;
+        sPgmDirect_[static_cast<size_t>(b)].store(!proc, std::memory_order_relaxed);
+    }
+    sampler_.renderBuses(io, m);
+
     const int idleLimit = 2 * rate_;
     constexpr float kSilence = 3.1623e-5f;  // -90 dB
-    for (int b = 0; b < 2; ++b) {
-        FxUnit& u = fx_[b];
-        const float tgt = retTgt_[b];
-        float g = retCur_[b];
-        bool run = false;
-        if (u.active()) {
-            if ((mask >> b) & 1) busIdle_[b] = 0;
-            run = busIdle_[b] < idleLimit;
+    // Un bus (programa o AUX): cadena de inserts, vol/retorno con rampa y suma en master. `sent` = llego senal este trozo.
+    auto mixBus = [&](FxChain& ch, float* bus, bool sent, float& cur, float tgt, int& idle, int mi) {
+        const bool act = ch.active();
+        bool run;
+        if (act) {
+            if (sent) idle = 0;
+            run = idle < idleLimit || ch.generator();
+        } else {
+            run = sent;
         }
-        if (!run) {  // FX apagado o cola extinta: no procesa (el retorno sigue su rampa)
+        float g = cur;
+        if (!run) {  // vacio o cola extinta: no procesa (el retorno sigue su rampa)
             const float mv = static_cast<float>(m) * retStep_;
-            g = g < tgt ? std::min(tgt, g + mv) : std::max(tgt, g - mv);
-            retCur_[b] = g;
-            continue;
+            cur = g < tgt ? std::min(tgt, g + mv) : std::max(tgt, g - mv);
+            return;
         }
-        u.process(bus[b], ret[b], m, ctx);
+        if (act) ch.process(bus, bus, m, ctx);
         float pkL = 0.0f, pkR = 0.0f, raw = 0.0f;
         for (int i = 0; i < m; ++i) {
             if (g < tgt) g = std::min(tgt, g + retStep_);
             else if (g > tgt) g = std::max(tgt, g - retStep_);
-            const float l = ret[b][2 * i], r = ret[b][2 * i + 1];
+            const float l = bus[2 * i], r = bus[2 * i + 1];
             raw = std::max(raw, std::max(std::fabs(l), std::fabs(r)));
             out[2 * i] += l * g;
             out[2 * i + 1] += r * g;
             pkL = std::max(pkL, std::fabs(l * g));
             pkR = std::max(pkR, std::fabs(r * g));
         }
-        retCur_[b] = g;
-        fxPk_[b * 2] = std::max(fxPk_[b * 2], pkL);
-        fxPk_[b * 2 + 1] = std::max(fxPk_[b * 2 + 1], pkR);
-        if (!((mask >> b) & 1)) {
-            if (raw < kSilence) busIdle_[b] = std::min(idleLimit, busIdle_[b] + m);
-            else busIdle_[b] = 0;
-        }
-    }
-    if (fx_[kFxUnits - 1].active()) fx_[kFxUnits - 1].process(out, out, m, ctx);
+        cur = g;
+        mtrPk_[mi] = std::max(mtrPk_[mi], pkL);
+        mtrPk_[mi + 1] = std::max(mtrPk_[mi + 1], pkR);
+        if (act && !sent && !ch.generator()) idle = raw < kSilence ? std::min(idleLimit, idle + m) : 0;
+    };
+    for (int b = 0; b < kBanks; ++b)
+        if (io.pgm[b]) mixBus(chains_[kChainPgm0 + b], io.pgm[b], ((io.pgmMask >> b) & 1) != 0, pgmCur_[b], pgmTgt_[b], pgmIdle_[b], kAux * 2 + b * 2);
+    for (int a = 0; a < kAux; ++a)
+        mixBus(chains_[kChainAux0 + a], io.aux[a], ((io.auxMask >> a) & 1) != 0, auxCur_[a], auxTgt_[a], auxIdle_[a], a * 2);
+
+    FxChain& mc = chains_[kChainMaster];
+    if (mc.active()) mc.process(out, out, m, ctx);
     mixClick(out, m);
     float pkL = 0.0f, pkR = 0.0f;
     sampler_.finishMix(out, m, &pkL, &pkR);
-    fxPk_[4] = std::max(fxPk_[4], pkL);
-    fxPk_[5] = std::max(fxPk_[5], pkR);
+    mtrPk_[kMeters - 2] = std::max(mtrPk_[kMeters - 2], pkL);
+    mtrPk_[kMeters - 1] = std::max(mtrPk_[kMeters - 1], pkR);
+    // Efectos que acaban de salir de un fundido: a la cola de basura (nunca se destruyen aqui).
+    for (int c = 0; c < kChains; ++c)
+        for (int sl = 0; sl < chains_[c].slots(); ++sl) drainRetired(chains_[c].unit(sl));
+}
+
+void Engine::drainRetired(FxUnit& u) {
+    if (!u.hasRetired()) return;
+    std::unique_ptr<FxEffect> r = u.takeRetired();
+    if (!fxGarbage_.try_push(std::move(r))) u.restoreRetired(std::move(r));  // cola llena (no deberia): se reintenta
 }
 
 void Engine::renderSegment(float* out, int n) {
@@ -1565,16 +1710,41 @@ void Engine::exec(const BlockCmd& bc) {
         case CmdType::EvMove: evMoveNow(c.i, c.u, c.u2); break;
         case CmdType::StepToggle: stepToggleNow(c); break;
         case CmdType::StepAccent: stepAccentNow(c); break;
-        case CmdType::FxSet:
-            if (c.i >= 0 && c.i < kFxUnits) {
-                fx_[c.i].setParams(c.fx);
-                if (c.i < 2) busIdle_[c.i] = 0;
+        case CmdType::FxInstall: {
+            std::unique_ptr<FxEffect> e(c.eff);  // el comando cede la propiedad
+            if (c.i >= 0 && c.i < kChains && c.i2 >= 0 && c.i2 < chainSlots(c.i)) {
+                FxUnit& u = chains_[c.i].unit(c.i2);
+                u.install(std::move(e), c.fx);
+                drainRetired(u);
+                wakeChain(c.i);
+            } else if (e) {
+                fxGarbage_.try_push(std::move(e));  // direccion invalida: nunca se destruye en el hilo de audio
             }
             break;
-        case CmdType::BusRet:
-            if (c.i >= 0 && c.i < 2) {
+        }
+        case CmdType::FxUpdate:
+            if (c.i >= 0 && c.i < kChains && c.i2 >= 0 && c.i2 < chainSlots(c.i)) {
+                chains_[c.i].unit(c.i2).update(c.fx);
+                wakeChain(c.i);
+            }
+            break;
+        case CmdType::FxSwap:
+            if (c.i >= 0 && c.i < kChains) {
+                chains_[c.i].requestSwap(c.i2, c.i3);
+                wakeChain(c.i);
+            }
+            break;
+        case CmdType::AuxRet:
+            if (c.i >= 0 && c.i < kAux) {
                 const float db = static_cast<float>(c.d);
-                retTgt_[c.i] = db <= -59.9f ? 0.0f : std::pow(10.0f, db / 20.0f);
+                auxTgt_[c.i] = db <= -59.9f ? 0.0f : std::pow(10.0f, db / 20.0f);
+            }
+            break;
+        case CmdType::PgmVol:
+            if (c.i >= 0 && c.i < kBanks) {
+                const float db = static_cast<float>(c.d);
+                pgmTgt_[c.i] = db <= -59.9f ? 0.0f : std::pow(10.0f, db / 20.0f);
+                pgmIdle_[c.i] = 0;
             }
             break;
         case CmdType::Quantize:
@@ -1792,6 +1962,7 @@ void Engine::advance(int n) {
 
 void Engine::process(float* out, int frames, int64_t hostTimeNs) {
     if (!out || frames <= 0) return;
+    const auto cpuT0 = std::chrono::steady_clock::now();
     sampler_.beginBlock();
     tapBase_ = tap_.written();
     drainPreview();
@@ -1866,19 +2037,26 @@ void Engine::process(float* out, int frames, int64_t hostTimeNs) {
     sampler_.publishMeters(frames);
     {
         const float decay = std::pow(10.0f, -static_cast<float>(frames) / static_cast<float>(rate_));  // 20 dB/s
-        for (int i = 0; i < kFxUnits * 2; ++i) {
-            float v = fxMeterVal_[i] * decay;
-            if (fxPk_[i] > v) v = fxPk_[i];
-            fxPk_[i] = 0.0f;
+        for (int i = 0; i < kMeters; ++i) {
+            float v = mtrVal_[i] * decay;
+            if (mtrPk_[i] > v) v = mtrPk_[i];
+            mtrPk_[i] = 0.0f;
             if (v < 1e-6f) v = 0.0f;
-            if (v != fxMeterVal_[i]) {
-                fxMeterVal_[i] = v;
-                sFxMeter_[static_cast<size_t>(i)].store(v, std::memory_order_relaxed);
+            if (v != mtrVal_[i]) {
+                mtrVal_[i] = v;
+                sMeter_[static_cast<size_t>(i)].store(v, std::memory_order_relaxed);
             }
         }
     }
     if (tapOn_.load(std::memory_order_relaxed)) tap_.write(out, 2, static_cast<size_t>(frames));
     publishStatus();
+    {
+        // Carga de CPU: tiempo de este callback / duracion del bloque, suavizada (constante de ~10 callbacks).
+        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - cpuT0).count();
+        const double dur = static_cast<double>(frames) / static_cast<double>(rate_);
+        cpuSmooth_ += (static_cast<float>(el / dur) - cpuSmooth_) * 0.1f;
+        sCpu_.store(cpuSmooth_, std::memory_order_relaxed);
+    }
 }
 
 void Engine::publishStatus() {

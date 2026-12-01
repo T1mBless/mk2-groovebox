@@ -102,17 +102,22 @@ interface Mk2Backend {
     /** [what]: "seq" o "song". */
     fun exportWav(what: String, loops: Int)
 
-    // Mixer y FX (M6). unit: 0 = A, 1 = B, 2 = MASTER.
+    // Mixer tipo MPC (M6.1). chain: 0..127 pad, 128..135 programa, 136..139 AUX, 140 MASTER.
     fun mixSetVol(slot: Int, db: Float)
     fun mixSetPan(slot: Int, pan: Float)
-    fun mixSetSend(slot: Int, bus: Int, amount: Float)
+    fun mixSetSend(slot: Int, aux: Int, amount: Float)
     fun mixSetSolo(slot: Int, on: Boolean)
-    fun fxSetType(unit: Int, type: String)
+    /** [band] 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB. */
+    fun mixSetEq(slot: Int, band: Int, value: Float)
+    fun pgmSetVol(bank: Int, db: Float)
+    fun fxSetType(chain: Int, slot: Int, type: String)
     /** [index] 0..3 = parámetro, 4 = mix; [value] 0..1. */
-    fun fxSetParam(unit: Int, index: Int, value: Float)
-    fun fxSetReturn(unit: Int, db: Float)
-    fun fxSelectUnit(unit: Int)
-    /** 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R. */
+    fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float)
+    fun fxSwap(chain: Int, a: Int, b: Int)
+    /** [aux] 0..3 = retorno del AUX; 4 = vol master. */
+    fun fxSetReturn(aux: Int, db: Float)
+    fun fxSelect(chain: Int, slot: Int)
+    /** 30 valores: 16 pads, AUX A..D L/R, PGM L/R, MASTER L/R, cpu, fxUsed. */
     fun mixerMeters(bank: Int): FloatArray
 }
 
@@ -201,12 +206,15 @@ object NativeBackend : Mk2Backend {
     override fun exportWav(what: String, loops: Int) { NativeBridge.exportWav(what, loops) }
     override fun mixSetVol(slot: Int, db: Float) { NativeBridge.mixSetVol(slot, db) }
     override fun mixSetPan(slot: Int, pan: Float) { NativeBridge.mixSetPan(slot, pan) }
-    override fun mixSetSend(slot: Int, bus: Int, amount: Float) { NativeBridge.mixSetSend(slot, bus, amount) }
+    override fun mixSetSend(slot: Int, aux: Int, amount: Float) { NativeBridge.mixSetSend(slot, aux, amount) }
     override fun mixSetSolo(slot: Int, on: Boolean) { NativeBridge.mixSetSolo(slot, on) }
-    override fun fxSetType(unit: Int, type: String) { NativeBridge.fxSetType(unit, type) }
-    override fun fxSetParam(unit: Int, index: Int, value: Float) { NativeBridge.fxSetParam(unit, index, value) }
-    override fun fxSetReturn(unit: Int, db: Float) { NativeBridge.fxSetReturn(unit, db) }
-    override fun fxSelectUnit(unit: Int) { NativeBridge.fxSelectUnit(unit) }
+    override fun mixSetEq(slot: Int, band: Int, value: Float) { NativeBridge.mixSetEq(slot, band, value) }
+    override fun pgmSetVol(bank: Int, db: Float) { NativeBridge.pgmSetVol(bank, db) }
+    override fun fxSetType(chain: Int, slot: Int, type: String) { NativeBridge.fxSetType(chain, slot, type) }
+    override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) { NativeBridge.fxSetParam(chain, slot, index, value) }
+    override fun fxSwap(chain: Int, a: Int, b: Int) { NativeBridge.fxSwap(chain, a, b) }
+    override fun fxSetReturn(aux: Int, db: Float) { NativeBridge.fxSetReturn(aux, db) }
+    override fun fxSelect(chain: Int, slot: Int) { NativeBridge.fxSelect(chain, slot) }
     override fun mixerMeters(bank: Int): FloatArray = NativeBridge.mixerMeters(bank)
 }
 
@@ -295,12 +303,15 @@ object FakeBackend : Mk2Backend {
     override fun exportWav(what: String, loops: Int) {}
     override fun mixSetVol(slot: Int, db: Float) {}
     override fun mixSetPan(slot: Int, pan: Float) {}
-    override fun mixSetSend(slot: Int, bus: Int, amount: Float) {}
+    override fun mixSetSend(slot: Int, aux: Int, amount: Float) {}
     override fun mixSetSolo(slot: Int, on: Boolean) {}
-    override fun fxSetType(unit: Int, type: String) {}
-    override fun fxSetParam(unit: Int, index: Int, value: Float) {}
-    override fun fxSetReturn(unit: Int, db: Float) {}
-    override fun fxSelectUnit(unit: Int) {}
+    override fun mixSetEq(slot: Int, band: Int, value: Float) {}
+    override fun pgmSetVol(bank: Int, db: Float) {}
+    override fun fxSetType(chain: Int, slot: Int, type: String) {}
+    override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) {}
+    override fun fxSwap(chain: Int, a: Int, b: Int) {}
+    override fun fxSetReturn(aux: Int, db: Float) {}
+    override fun fxSelect(chain: Int, slot: Int) {}
     override fun mixerMeters(bank: Int): FloatArray = FakeData.meters(System.nanoTime() / 1_000_000L)
 }
 
@@ -534,47 +545,100 @@ object FakeData {
         (kotlin.math.exp(-local * 5f) * (0.65f + 0.35f * kotlin.math.abs(kotlin.math.sin(x * 900f))) + 0.05f).coerceIn(0f, 1f)
     }
 
-    /** 22 medidores falsos (16 pads, A L/R, B L/R, MST L/R) con movimiento según [ms]. */
-    fun meters(ms: Long): FloatArray = FloatArray(22) { i ->
+    /** 30 medidores falsos (16 pads, AUX A..D L/R, PGM L/R, MASTER L/R, cpu, fxUsed) con movimiento según [ms]. */
+    fun meters(ms: Long): FloatArray = FloatArray(30) { i ->
         val t = ms / 1000.0
-        val base = if (i < 16) 0.75 - (i % 8) * 0.07 else 0.5
         val wob = 0.5 + 0.5 * kotlin.math.sin(t * (2.0 + i * 0.37) + i)
-        (base * wob * wob).toFloat().coerceIn(0f, 1.2f)
+        when (i) {
+            28 -> (0.23 + 0.05 * kotlin.math.sin(t)).toFloat()
+            29 -> 8f
+            else -> {
+                val base = if (i < 16) 0.75 - (i % 8) * 0.07 else 0.5
+                (base * wob * wob).toFloat().coerceIn(0f, 1.2f)
+            }
+        }
     }
 
     private val fxNames = mapOf(
-        "off" to "OFF", "delay" to "DELAY", "reverb" to "REVERB", "filter" to "FILTER", "vinyl" to "VINYL", "comp" to "COMP",
+        "off" to "OFF", "eq" to "EQ", "filter" to "FILTER", "comp" to "COMP", "drive" to "DRIVE", "chorus" to "CHORUS",
+        "delay" to "DELAY", "reverb" to "REVERB", "vinyl" to "VINYL",
     )
 
+    /** JSON de un slot de FX de la cadena con foco (tipo, parámetros con nombre/valor/pasos/etiquetas, mix). */
+    private fun fxSlotJson(type: String): String {
+        fun slot(p: String, pn: String, pv: String, steps: String, mix: Double, pl: String = "[[],[],[],[]]") =
+            "{\"type\":\"$type\",\"name\":\"${fxNames[type]}\",\"p\":$p,\"pn\":$pn,\"pv\":$pv," +
+                "\"steps\":$steps,\"pl\":$pl,\"mix\":$mix}"
+        return when (type) {
+            "reverb" -> slot("[0.5,0.4,0.1,0.8]", "[\"SIZE\",\"DAMP\",\"PRE\",\"WIDTH\"]", "[\"2.1s\",\"40%\",\"20ms\",\"80%\"]", "[0,0,0,0]", 1.0)
+            "delay" -> slot("[0.44,0.35,0.6,0.5]", "[\"TIME\",\"FDBK\",\"TONE\",\"PING\"]", "[\"1/8\",\"33%\",\"8.2k\",\"50%\"]", "[10,0,0,0]", 1.0,
+                "[[\"1/32\",\"1/16T\",\"1/16\",\"1/8T\",\"1/8\",\"1/8D\",\"1/4\",\"1/4D\",\"1/2\",\"1 BAR\"],[],[],[]]")
+            "filter" -> slot("[0.62,0.3,0.0,0.43]", "[\"CUT\",\"RES\",\"TYPE\",\"LFO\"]", "[\"2.4k\",\"3.1\",\"LP\",\"1/2\"]", "[0,0,3,8]", 0.8,
+                "[[],[],[\"LP\",\"BP\",\"HP\"],[\"OFF\",\"4 BAR\",\"2 BAR\",\"1 BAR\",\"1/2\",\"1/4\",\"1/8\",\"1/16\"]]")
+            "comp" -> slot("[0.4,0.35,0.3,0.1]", "[\"THR\",\"RATIO\",\"REL\",\"GAIN\"]", "[\"-16dB\",\"4:1\",\"250ms\",\"+2dB\"]", "[0,0,0,0]", 1.0)
+            "vinyl" -> slot("[0.3,0.2,0.1,0.5]", "[\"CRACK\",\"NOISE\",\"WOW\",\"AGE\"]", "[\"30%\",\"20%\",\"10%\",\"50%\"]", "[0,0,0,0]", 1.0)
+            "eq" -> slot("[0.6,0.5,0.4,0.43]", "[\"LOW\",\"MID\",\"FREQ\",\"HIGH\"]", "[\"+3.0dB\",\"0.0dB\",\"1.0k\",\"-2.0dB\"]", "[0,0,0,0]", 1.0)
+            "chorus" -> slot("[0.3,0.5,0.2,0.7]", "[\"RATE\",\"DEPTH\",\"FDBK\",\"WIDTH\"]", "[\"1.6Hz\",\"50%\",\"14%\",\"70%\"]", "[0,0,0,0]", 0.5)
+            "drive" -> slot("[0.4,0.7,0.0,0.0]", "[\"DRIVE\",\"TONE\",\"BITS\",\"RATE\"]", "[\"12dB\",\"9.5k\",\"OFF\",\"OFF\"]", "[0,0,10,6]", 1.0,
+                "[[],[],[\"OFF\",\"12\",\"11\",\"10\",\"9\",\"8\",\"7\",\"6\",\"5\",\"4\"],[\"OFF\",\"22k\",\"16k\",\"11k\",\"8k\",\"6k\"]]")
+            else -> slot("[0.5,0.5,0.5,0.5]", "[\"\",\"\",\"\",\"\"]", "[\"\",\"\",\"\",\"\"]", "[0,0,0,0]", 1.0)
+        }
+    }
+
+    /** Contenido de las cadenas de la preview: pad A01 EQ, pad A06 DRIVE, pad A10 COMP, PGM A COMP, AUX A REVERB, AUX B DELAY, MASTER COMP + VINYL. */
+    private fun chainTypes(chain: Int): List<String> = when (chain) {
+        0 -> listOf("eq", "off")
+        5 -> listOf("drive", "off")
+        9 -> listOf("comp", "off")
+        128 -> listOf("comp", "off")
+        136 -> listOf("reverb", "off", "off")
+        137 -> listOf("delay", "off", "off")
+        140 -> listOf("comp", "vinyl", "off", "off")
+        in 0..127, in 128..135 -> listOf("off", "off")
+        in 136..139 -> listOf("off", "off", "off")
+        else -> listOf("off", "off", "off", "off")
+    }
+
+    private fun strs(l: List<String>) = l.joinToString(",", "[", "]") { "\"$it\"" }
+
     /**
-     * statusJson del mixer para el modo [mode] ("mixer" o "fx"): banco A, pad 6 seleccionado, un mute, un solo opcional;
-     * FX A = REVERB, FX B = DELAY (TIME escalonado) y MASTER = FILTER (TYPE escalonado).
+     * statusJson del mixer (M6.1) para el modo [mode] ("mixer" o "fx"): banco A, pad 6 seleccionado con EQ e insert
+     * DRIVE, un mute, un solo opcional; AUX A = REVERB, AUX B = DELAY, MASTER = COMP + VINYL; [selChain]/[selSlot] es
+     * la cadena con foco en la página FX (136 = AUX A por defecto).
      */
-    fun mixerStatusJson(mode: String = "mixer", anySolo: Boolean = false, fxUnit: Int = 0): String {
+    fun mixerStatusJson(mode: String = "mixer", anySolo: Boolean = false, selChain: Int = 136, selSlot: Int = 0): String {
         val ch = (0 until 16).joinToString(",") { i ->
             val vol = when (i) { 0 -> -4.0; 1 -> -7.5; 2 -> -60.0; 4 -> -10.0; 5 -> 0.0; 9 -> 3.0; 12 -> -2.0; else -> -6.0 - (i % 4) }
             val pan = when (i) { 4 -> -0.4; 5 -> 0.55; 10 -> 0.3; else -> 0.0 }
             val sa = if (i % 3 == 0) 0.25 else if (i == 5) 0.6 else 0.0
             val sb = if (i == 1 || i == 4) 0.4 else 0.0
-            "{\"vol\":$vol,\"pan\":$pan,\"sa\":$sa,\"sb\":$sb,\"solo\":${anySolo && i == 1}}"
+            val sd = if (i == 5) 0.2 else 0.0
+            val eq = if (i == 5) "[3.0,-2.0,1500.0,4.5]" else "[0,0,1000,0]"
+            "{\"vol\":$vol,\"pan\":$pan,\"s\":[$sa,$sb,0,$sd],\"eq\":$eq,\"solo\":${anySolo && i == 1},\"ins\":${strs(chainTypes(i))}}"
         }
-        fun fx(unit: String, type: String, p: String, pn: String, pv: String, steps: String, mix: Double, ret: Double, pl: String = "[[],[],[],[]]") =
-            "{\"unit\":\"$unit\",\"type\":\"$type\",\"name\":\"${fxNames[type]}\",\"p\":$p,\"pn\":$pn,\"pv\":$pv," +
-                "\"steps\":$steps,\"pl\":$pl,\"mix\":$mix,\"ret\":$ret}"
-        val fxs = listOf(
-            fx("A", "reverb", "[0.5,0.4,0.1,0.8]", "[\"SIZE\",\"DAMP\",\"PRE\",\"WIDTH\"]", "[\"2.1s\",\"40%\",\"20ms\",\"80%\"]", "[0,0,0,0]", 1.0, 0.0),
-            fx("B", "delay", "[0.44,0.35,0.6,0.5]", "[\"TIME\",\"FDBK\",\"TONE\",\"PING\"]", "[\"1/8\",\"33%\",\"8.2k\",\"50%\"]", "[10,0,0,0]", 1.0, -3.0,
-                "[[\"1/32\",\"1/16T\",\"1/16\",\"1/8T\",\"1/8\",\"1/8D\",\"1/4\",\"1/4D\",\"1/2\",\"1 BAR\"],[],[],[]]"),
-            fx("M", "filter", "[0.62,0.3,0.0,0.43]", "[\"CUT\",\"RES\",\"TYPE\",\"LFO\"]", "[\"2.4k\",\"3.1\",\"LP\",\"1/2\"]", "[0,0,3,8]", 0.8, -4.0,
-                "[[],[],[\"LP\",\"BP\",\"HP\"],[\"OFF\",\"4 BAR\",\"2 BAR\",\"1 BAR\",\"1/2\",\"1/4\",\"1/8\",\"1/16\"]]"),
-        ).joinToString(",")
+        val aux = (0 until 4).joinToString(",") { a ->
+            "{\"ret\":${if (a == 1) -3.0 else 0.0},\"chain\":${strs(chainTypes(136 + a))}}"
+        }
+        val used = (0..140).sumOf { c -> chainTypes(c).count { it != "off" } }
+        val label = when (selChain) {
+            in 0..127 -> "PAD ${'A' + selChain / 16}${String.format(java.util.Locale.US, "%02d", selChain % 16 + 1)}"
+            in 128..135 -> "PGM ${'A' + selChain - 128}"
+            in 136..139 -> "AUX ${'A' + selChain - 136}"
+            else -> "MASTER"
+        }
+        val selVol = when (selChain) { 5 -> 0.0; 128 -> -1.5; 137 -> -3.0; 140 -> -4.0; else -> 0.0 }
+        val slots = chainTypes(selChain).joinToString(",") { fxSlotJson(it) }
         val title = if (mode == "fx") "FX" else "MIXER"
         val mutes = (0 until 16).joinToString(",") { (it == 2).toString() }
         return """
         {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,
          "page":{"mode":"$mode","title":"$title","focus":0,"modeMenu":false,"fields":[]},
          "selectedSlot":5,"padMutes":[$mutes],"stripMode":"focus","levels16":false,"lcdPalette":0,
-         "mixer":{"anySolo":$anySolo,"fxUnit":$fxUnit,"ch":[$ch],"fx":[$fxs]}}
+         "mixer":{"anySolo":$anySolo,"fxUsed":$used,"fxMax":24,"ch":[$ch],
+           "pgm":{"bank":0,"vol":-1.5,"ins":${strs(chainTypes(128))}},
+           "aux":[$aux],
+           "master":{"vol":-4.0,"chain":${strs(chainTypes(140))}},
+           "sel":{"chain":$selChain,"slot":$selSlot,"label":"$label","vol":$selVol,"slots":[$slots]}}}
         """.trimIndent()
     }
 

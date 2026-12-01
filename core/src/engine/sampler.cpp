@@ -81,7 +81,9 @@ inline float softClip(float x) {
 
 }  // namespace
 
-Sampler::Sampler() = default;
+Sampler::Sampler() : chanBuf_(new float[static_cast<size_t>(kChannels) * 2 * kMixFrames]) {
+    for (auto& c : chanOf_) c = -1;
+}
 Sampler::~Sampler() = default;
 
 // ---------------------------------------------------------------------------
@@ -104,7 +106,21 @@ void Sampler::prepare(int sampleRate, int /*maxBlockFrames*/) {
         slotMeterVal_[i] = 0.0f;
         slotMeter_[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
     }
+    volStep_ = masterStep_;
+    panStep_ = 2.0f * masterStep_;
+    sendStep_ = masterStep_;
     for (auto& v : voices_) v.active = false;
+    for (int i = 0; i < kChannels; ++i) chan_[i].slot = -1;
+    for (int i = 0; i < kSlots; ++i) {
+        chanOf_[i] = -1;
+        ovf_[i] = false;
+        slotMix_[i] = SlotMix();
+        const PadParams& pp = slots_[i].params;
+        slotMix_[i].tVol = slotMix_[i].cVol = std::pow(10.0f, pp.gainDb / 20.0f);
+        slotMix_[i].tPan = slotMix_[i].cPan = pp.pan;
+    }
+    voiceMarker_ = voiceCounter_;
+    activeChans_.store(0, std::memory_order_relaxed);
     activeVoices_.store(0, std::memory_order_relaxed);
 }
 
@@ -143,8 +159,11 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     if (p.machine < kMachineGlobal || p.machine >= kMachineCount) p.machine = kMachineGlobal;
     p.gainDb = clampf(p.gainDb, -96.0f, 24.0f);
     p.pan = clampf(p.pan, -1.0f, 1.0f);
-    p.sendA = clampf(p.sendA, 0.0f, 1.0f);
-    p.sendB = clampf(p.sendB, 0.0f, 1.0f);
+    for (float& sd : p.send) sd = clampf(sd, 0.0f, 1.0f);
+    p.eqLowDb = clampf(p.eqLowDb, -Eq3::kMaxDb, Eq3::kMaxDb);
+    p.eqMidDb = clampf(p.eqMidDb, -Eq3::kMaxDb, Eq3::kMaxDb);
+    p.eqHighDb = clampf(p.eqHighDb, -Eq3::kMaxDb, Eq3::kMaxDb);
+    p.eqMidHz = clampf(p.eqMidHz, 200.0f, 8000.0f);
     p.tuneSemis = clampf(p.tuneSemis, -24.0f, 24.0f);
     p.attackMs = clampf(p.attackMs, 0.0f, 60000.0f);
     p.decayMs = clampf(p.decayMs, 0.0f, 60000.0f);
@@ -313,20 +332,10 @@ void Sampler::startVoice(int slot, uint8_t vel, const HitMods& mods) {
     }
     v.ctlLeft = 0;
 
-    // Ganancia: dB * velocity * pan.
+    // Ganancia por velocity. El vol (gainDb) y el pan son del slot y se aplican vivos (ver ChunkGain): ley de potencia
+    // constante para samples mono y balance con centro en ganancia unidad (sqrt2 compensa la ley -3 dB) para estereo.
     const float velN = static_cast<float>(vel) / 127.0f;
-    const float velGain = 1.0f + (std::pow(velN, 1.6f) - 1.0f) * p.velSens;
-    const float gain = std::pow(10.0f, p.gainDb / 20.0f) * velGain;
-    const double ang = (static_cast<double>(p.pan) + 1.0) * kPi / 4.0;
-    float pl = static_cast<float>(std::cos(ang));
-    float pr = static_cast<float>(std::sin(ang));
-    if (smp->channels >= 2) {
-        // Estéreo: balance con centro en ganancia unidad (sqrt2 compensa la ley -3 dB).
-        pl = std::min(1.0f, pl * 1.41421356f);
-        pr = std::min(1.0f, pr * 1.41421356f);
-    }
-    v.gl = gain * pl;
-    v.gr = gain * pr;
+    v.vg = 1.0f + (std::pow(velN, 1.6f) - 1.0f) * p.velSens;
 
     // ADSR (lineal).
     const double sr = static_cast<double>(sampleRate_);
@@ -401,7 +410,20 @@ void Sampler::applyCommand(Command& c) {
         case CmdType::NoteOff: releaseSlot(c.slot); break;
         case CmdType::AllOff: allNotesOffNow(); break;
         case CmdType::SetSample: applySetSample(c.slot, std::move(c.sample)); break;
-        case CmdType::SetParams: slots_[c.slot].params = c.params; break;
+        case CmdType::SetParams: {
+            slots_[c.slot].params = c.params;
+            SlotMix& m = slotMix_[c.slot];
+            m.tVol = std::pow(10.0f, c.params.gainDb / 20.0f);
+            m.tPan = c.params.pan;
+            bool busy = chanOf_[c.slot] >= 0;
+            for (const auto& v : voices_)
+                if (v.active && v.slot == c.slot) busy = true;
+            if (!busy) {  // sin voces ni canal: salta directo (la rampa de 5 ms solo hace falta si suena)
+                m.cVol = m.tVol;
+                m.cPan = m.tPan;
+            }
+            break;
+        }
         case CmdType::SetBend: slotBend_[c.slot] = c.f; break;
         case CmdType::SetMachine: gMach_ = c.mach; break;
     }
@@ -412,20 +434,19 @@ void Sampler::applyCommand(Command& c) {
 void Sampler::updateVoiceCtl(Voice& v) {
     const PadParams& p = slots_[v.slot].params;
 
-    // Envios a los buses FX (suavizados ~5 ms; un slot silenciado no envia).
+    // Envios a los AUX (suavizados ~5 ms; un slot silenciado no envia).
     {
         const bool mu = sendMute_[v.slot];
-        const float tA = mu ? 0.0f : p.sendA, tB = mu ? 0.0f : p.sendB;
-        if (!v.sInit) {
-            v.sInit = true;
-            v.sa = tA;
-            v.sb = tB;
-        } else {
-            v.sa += (tA - v.sa) * ctlCoefBend_;
-            v.sb += (tB - v.sb) * ctlCoefBend_;
-            if (std::fabs(tA - v.sa) < 1e-4f) v.sa = tA;
-            if (std::fabs(tB - v.sb) < 1e-4f) v.sb = tB;
+        for (int k = 0; k < kAux; ++k) {
+            const float t = mu ? 0.0f : p.send[k];
+            if (!v.sInit) {
+                v.s[k] = t;
+            } else {
+                v.s[k] += (t - v.s[k]) * ctlCoefBend_;
+                if (std::fabs(t - v.s[k]) < 1e-4f) v.s[k] = t;
+            }
         }
+        v.sInit = true;
     }
 
     const float tb = slotBend_[v.slot];
@@ -633,12 +654,28 @@ void Sampler::renderMachine(Voice& v, const float* d, int64_t n, int ch, bool st
     }
 }
 
-void Sampler::renderVoice(Voice& v, float* dry, float* sendA, float* sendB, int frames) {
+void Sampler::renderVoice(Voice& v, float* dst, float* const* aux, bool chan, const ChunkGain& cg, MixIO& io, int frames) {
     const Sample* s = v.sample;
     const float* d = s->data.data();
     const int64_t n = static_cast<int64_t>(s->frames());
     const int ch = s->channels;
     const bool stereo = ch >= 2;
+    if (!chan) {
+        const int bank = v.slot >> 4;
+        if (io.pgm[bank]) io.pgmMask |= 1 << bank;
+    }
+    // Ganancias de este slot. Camino rapido: vol/pan completos (ley mono o estereo). Camino de canal: la voz solo aplica
+    // el factor que hace que (factor * ley estereo del canal) sea la ley mono (1 si el sample es estereo).
+    float gL = 1.0f, gR = 1.0f;
+    if (!cg.ramp) {
+        if (chan) {
+            gL = stereo ? 1.0f : cg.kL;
+            gR = stereo ? 1.0f : cg.kR;
+        } else {
+            gL = stereo ? cg.sL : cg.mL;
+            gR = stereo ? cg.sR : cg.mR;
+        }
+    }
 
     for (int i = 0; i < frames; ++i) {
         if (v.pos >= v.endPos) {
@@ -715,21 +752,32 @@ void Sampler::renderVoice(Voice& v, float* dry, float* sendA, float* sendB, int 
             l = svfTick(v.fl, v.fc, v.fType, l);
             r = stereo ? svfTick(v.fr, v.fc, v.fType, r) : l;
         }
-        const float ol = l * g * v.gl;  // post-fader, post-pan
-        const float orr = r * g * v.gr;
-        dry[2 * i] += ol;
-        dry[2 * i + 1] += orr;
-        const float ap = std::max(std::fabs(ol), std::fabs(orr));
-        if (ap > slotPk_[v.slot]) slotPk_[v.slot] = ap;
-        if (sendA && v.sa > 0.0f) {
-            sendA[2 * i] += ol * v.sa;
-            sendA[2 * i + 1] += orr * v.sa;
-            sendMask_ |= 1;
+        if (cg.ramp) {
+            float mL, mR, sL, sR, kL, kR;
+            gainAt(cg, i, mL, mR, sL, sR, kL, kR);
+            if (chan) {
+                gL = stereo ? 1.0f : kL;
+                gR = stereo ? 1.0f : kR;
+            } else {
+                gL = stereo ? sL : mL;
+                gR = stereo ? sR : mR;
+            }
         }
-        if (sendB && v.sb > 0.0f) {
-            sendB[2 * i] += ol * v.sb;
-            sendB[2 * i + 1] += orr * v.sb;
-            sendMask_ |= 2;
+        const float eg = g * v.vg;
+        const float ol = l * eg * gL;  // post-fader, post-pan (camino rapido) o pre-canal
+        const float orr = r * eg * gR;
+        dst[2 * i] += ol;
+        dst[2 * i + 1] += orr;
+        if (!chan) {
+            const float ap = std::max(std::fabs(ol), std::fabs(orr));
+            if (ap > slotPk_[v.slot]) slotPk_[v.slot] = ap;
+            for (int k = 0; k < kAux; ++k) {
+                if (aux[k] && v.s[k] > 0.0f) {
+                    aux[k][2 * i] += ol * v.s[k];
+                    aux[k][2 * i + 1] += orr * v.s[k];
+                    io.auxMask |= 1 << k;
+                }
+            }
         }
         v.pos += v.step;
         if (!v.active) return;
@@ -781,22 +829,244 @@ void Sampler::render(float* out, int frames) {
 
 void Sampler::renderPart(float* out, int frames) {
     if (!out || frames <= 0) return;
-    renderBuses(out, nullptr, nullptr, frames);
+    MixIO io;
+    io.master = out;
+    renderBuses(io, frames);
     finishMix(out, frames);
 }
 
-int Sampler::renderBuses(float* dry, float* sendA, float* sendB, int frames) {
-    if (!dry || frames <= 0) return 0;
-    const size_t n = static_cast<size_t>(frames) * 2;
-    std::fill(dry, dry + n, 0.0f);
-    if (sendA) std::fill(sendA, sendA + n, 0.0f);
-    if (sendB) std::fill(sendB, sendB + n, 0.0f);
-    sendMask_ = 0;
-    for (auto& v : voices_)
-        if (v.active) renderVoice(v, dry, sendA, sendB, frames);
+void Sampler::gainsFor(float vol, float pan, float& mL, float& mR, float& sL, float& sR, float& kL, float& kR) {
+    const double ang = (static_cast<double>(pan) + 1.0) * kPi / 4.0;
+    const float c = static_cast<float>(std::cos(ang));
+    const float sn = static_cast<float>(std::sin(ang));
+    mL = vol * c;
+    mR = vol * sn;
+    sL = vol * std::min(1.0f, c * 1.41421356f);
+    sR = vol * std::min(1.0f, sn * 1.41421356f);
+    kL = std::max(0.70710678f, c);
+    kR = std::max(0.70710678f, sn);
+}
+
+void Sampler::gainAt(const ChunkGain& g, int i, float& mL, float& mR, float& sL, float& sR, float& kL, float& kR) const {
+    const float n = static_cast<float>(i + 1);
+    float v = g.cVol, p = g.cPan;
+    v = v < g.tVol ? std::min(g.tVol, v + volStep_ * n) : std::max(g.tVol, v - volStep_ * n);
+    p = p < g.tPan ? std::min(g.tPan, p + panStep_ * n) : std::max(g.tPan, p - panStep_ * n);
+    gainsFor(v, p, mL, mR, sL, sR, kL, kR);
+}
+
+void Sampler::freeChannel(int ci) {
+    Chan& c = chan_[ci];
+    if (c.slot >= 0) chanOf_[c.slot] = -1;
+    c.slot = -1;
+}
+
+void Sampler::renderBuses(MixIO& io, int frames) {
+    if (!io.master || frames <= 0) return;
+    io.auxMask = 0;
+    io.pgmMask = 0;
+    if (frames <= kMixFrames) {
+        renderSlice(io, frames);
+        return;
+    }
+    MixIO s = io;
+    for (int off = 0; off < frames; off += kMixFrames) {
+        const int m = std::min(kMixFrames, frames - off);
+        const size_t o = 2 * static_cast<size_t>(off);
+        s.master = io.master + o;
+        for (int k = 0; k < kAux; ++k) s.aux[k] = io.aux[k] ? io.aux[k] + o : nullptr;
+        for (int b = 0; b < kBanks; ++b) s.pgm[b] = io.pgm[b] ? io.pgm[b] + o : nullptr;
+        s.ctx.tick = io.ctx.tick + static_cast<double>(off) * io.ctx.ticksPerSample;
+        renderSlice(s, m);
+    }
+    io.auxMask = s.auxMask;
+    io.pgmMask = s.pgmMask;
+}
+
+// Un trozo de hasta kMixFrames: asigna canales, renderiza las voces (camino rapido o canal) y procesa los canales.
+void Sampler::renderSlice(MixIO& io, int frames) {
+    const size_t n2 = static_cast<size_t>(frames) * 2;
+    std::fill(io.master, io.master + n2, 0.0f);
+    for (int k = 0; k < kAux; ++k)
+        if (io.aux[k]) std::fill(io.aux[k], io.aux[k] + n2, 0.0f);
+    for (int b = 0; b < kBanks; ++b)
+        if (io.pgm[b]) std::fill(io.pgm[b], io.pgm[b] + n2, 0.0f);
+
+    std::fill(slotAct_, slotAct_ + kSlots, static_cast<uint8_t>(0));
+    for (const auto& v : voices_)
+        if (v.active) slotAct_[v.slot] = 1;
+    const bool force = forceChan_.load(std::memory_order_relaxed);
+    auto padEqOn = [](const PadParams& p) {
+        return std::fabs(p.eqLowDb) > 0.005f || std::fabs(p.eqMidDb) > 0.005f || std::fabs(p.eqHighDb) > 0.005f;
+    };
+
+    // (1) canales ya asignados: objetivos del EQ, y se liberan si no queda nada que procesar o su cola acabo (1 s).
+    for (int ci = 0; ci < kChannels; ++ci) {
+        Chan& c = chan_[ci];
+        if (c.slot < 0) continue;
+        const PadParams& p = slots_[c.slot].params;
+        c.eq.setTargets(p.eqLowDb, p.eqMidDb, p.eqMidHz, p.eqHighDb);
+        const bool chainOn = io.chains && io.chains[c.slot].active();
+        const bool keep = force || c.eq.active() || chainOn;
+        if (!keep || (!slotAct_[c.slot] && c.idle >= sampleRate_)) freeChannel(ci);
+    }
+    // (2) pads con voces que necesitan canal y no lo tienen.
+    for (int sl = 0; sl < kSlots; ++sl) {
+        if (!slotAct_[sl]) {
+            ovf_[sl] = false;
+            continue;
+        }
+        if (chanOf_[sl] >= 0) continue;
+        const PadParams& p = slots_[sl].params;
+        const bool wants = force || padEqOn(p) || (io.chains && io.chains[sl].active());
+        if (!wants) {
+            ovf_[sl] = false;
+            continue;
+        }
+        int freeCh = -1;
+        for (int ci = 0; ci < kChannels; ++ci)
+            if (chan_[ci].slot < 0) {
+                freeCh = ci;
+                break;
+            }
+        if (freeCh < 0) {  // reserva agotada: camino rapido y se cuenta una vez por episodio
+            if (!ovf_[sl]) {
+                ovf_[sl] = true;
+                chanOverflow_.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        ovf_[sl] = false;
+        Chan& c = chan_[freeCh];
+        c.slot = sl;
+        chanOf_[sl] = freeCh;
+        c.idle = 0;
+        // Si todas las voces del pad son de este trozo (nota nueva) el EQ entra ya completo; si no (EQ activado con el
+        // pad sonando) entra con la rampa de ~10 ms.
+        bool fresh = true;
+        for (const auto& v : voices_)
+            if (v.active && v.slot == sl && v.age <= voiceMarker_) fresh = false;
+        c.eq.prepare(sampleRate_);
+        c.eq.setTargets(p.eqLowDb, p.eqMidDb, p.eqMidHz, p.eqHighDb, fresh);
+        if (io.chains) io.chains[sl].settle();  // la cadena no se procesaba: sus fundidos pendientes no tienen sentido
+        for (int k = 0; k < kAux; ++k) c.sCur[k] = sendMute_[sl] ? 0.0f : p.send[k];
+    }
+    int nChan = 0;
+    for (int ci = 0; ci < kChannels; ++ci)
+        if (chan_[ci].slot >= 0) {
+            ++nChan;
+            float* b = chanBuf_.get() + static_cast<size_t>(ci) * 2 * kMixFrames;
+            std::fill(b, b + n2, 0.0f);
+        }
+    activeChans_.store(nChan, std::memory_order_relaxed);
+
+    // (3) ganancias de vol/pan de los slots que suenan o tienen canal.
+    for (int sl = 0; sl < kSlots; ++sl) {
+        if (!slotAct_[sl] && chanOf_[sl] < 0) continue;
+        const SlotMix& m = slotMix_[sl];
+        ChunkGain& g = cg_[sl];
+        g.cVol = m.cVol;
+        g.cPan = m.cPan;
+        g.tVol = m.tVol;
+        g.tPan = m.tPan;
+        g.ramp = m.cVol != m.tVol || m.cPan != m.tPan;
+        if (!g.ramp) gainsFor(m.cVol, m.cPan, g.mL, g.mR, g.sL, g.sR, g.kL, g.kR);
+    }
+
+    // (4) voces
+    for (auto& v : voices_) {
+        if (!v.active) continue;
+        const int ci = chanOf_[v.slot];
+        if (ci >= 0) {
+            renderVoice(v, chanBuf_.get() + static_cast<size_t>(ci) * 2 * kMixFrames, nullptr, true, cg_[v.slot], io, frames);
+        } else {
+            const int bank = v.slot >> 4;
+            renderVoice(v, io.pgm[bank] ? io.pgm[bank] : io.master, io.aux, false, cg_[v.slot], io, frames);
+        }
+    }
+    // (5) canales: EQ -> inserts -> vol/pan -> programa y envios
+    for (int ci = 0; ci < kChannels; ++ci)
+        if (chan_[ci].slot >= 0) processChannel(ci, io, frames, cg_[chan_[ci].slot]);
+
+    // (6) las rampas de vol/pan avanzan lo que dura el trozo (formula cerrada: no depende del troceo)
+    for (int sl = 0; sl < kSlots; ++sl) {
+        if (!slotAct_[sl] && chanOf_[sl] < 0) continue;
+        SlotMix& m = slotMix_[sl];
+        const float n = static_cast<float>(frames);
+        m.cVol = m.cVol < m.tVol ? std::min(m.tVol, m.cVol + volStep_ * n) : std::max(m.tVol, m.cVol - volStep_ * n);
+        m.cPan = m.cPan < m.tPan ? std::min(m.tPan, m.cPan + panStep_ * n) : std::max(m.tPan, m.cPan - panStep_ * n);
+    }
+    voiceMarker_ = voiceCounter_;
     sweepRetired();
     activeVoices_.store(liveVoices(), std::memory_order_relaxed);
-    return sendMask_;
+}
+
+void Sampler::processChannel(int ci, MixIO& io, int frames, const ChunkGain& cg) {
+    constexpr float kSilence = 3.1623e-5f;  // -90 dB
+    Chan& c = chan_[ci];
+    const int slot = c.slot;
+    float* b = chanBuf_.get() + static_cast<size_t>(ci) * 2 * kMixFrames;
+    c.eq.process(b, frames);
+    if (io.chains && io.chains[slot].active()) io.chains[slot].process(b, b, frames, io.ctx);
+
+    float pre = 0.0f;
+    for (int i = 0; i < 2 * frames; ++i) pre = std::max(pre, std::fabs(b[i]));
+    const bool live = slotAct_[slot] || pre >= kSilence;
+    c.idle = live ? 0 : c.idle + frames;
+
+    // vol/pan del canal (ley estereo; los samples mono ya traen el factor que la convierte en ley mono)
+    float pk = 0.0f;
+    if (!cg.ramp) {
+        for (int i = 0; i < frames; ++i) {
+            const float l = b[2 * i] * cg.sL, r = b[2 * i + 1] * cg.sR;
+            b[2 * i] = l;
+            b[2 * i + 1] = r;
+            pk = std::max(pk, std::max(std::fabs(l), std::fabs(r)));
+        }
+    } else {
+        for (int i = 0; i < frames; ++i) {
+            float mL, mR, sL, sR, kL, kR;
+            gainAt(cg, i, mL, mR, sL, sR, kL, kR);
+            const float l = b[2 * i] * sL, r = b[2 * i + 1] * sR;
+            b[2 * i] = l;
+            b[2 * i + 1] = r;
+            pk = std::max(pk, std::max(std::fabs(l), std::fabs(r)));
+        }
+    }
+    if (pk > slotPk_[slot]) slotPk_[slot] = pk;
+
+    // programa (o master directo)
+    const int bank = slot >> 4;
+    float* dst = io.pgm[bank] ? io.pgm[bank] : io.master;
+    if (io.pgm[bank]) io.pgmMask |= 1 << bank;
+    for (int i = 0; i < 2 * frames; ++i) dst[i] += b[i];
+
+    // envios (post-fader, post-insert), con rampa de pendiente fija
+    for (int k = 0; k < kAux; ++k) {
+        const float tgt = sendMute_[slot] ? 0.0f : slots_[slot].params.send[k];
+        const float cur = c.sCur[k];
+        float* a = io.aux[k];
+        if (!a) {
+            c.sCur[k] = tgt;
+            continue;
+        }
+        if (cur == tgt) {
+            if (tgt > 0.0f) {
+                for (int i = 0; i < 2 * frames; ++i) a[i] += b[i] * tgt;
+                if (live) io.auxMask |= 1 << k;
+            }
+            continue;
+        }
+        for (int i = 0; i < frames; ++i) {
+            const float st = sendStep_ * static_cast<float>(i + 1);
+            const float g = cur < tgt ? std::min(tgt, cur + st) : std::max(tgt, cur - st);
+            a[2 * i] += b[2 * i] * g;
+            a[2 * i + 1] += b[2 * i + 1] * g;
+        }
+        const float st = sendStep_ * static_cast<float>(frames);
+        c.sCur[k] = cur < tgt ? std::min(tgt, cur + st) : std::max(tgt, cur - st);
+        if (live) io.auxMask |= 1 << k;
+    }
 }
 
 // Master: pendiente fija por muestra + soft-clip, in situ, y estadisticas de la salida final.

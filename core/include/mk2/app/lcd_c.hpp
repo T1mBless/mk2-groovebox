@@ -89,12 +89,17 @@ struct Model {
     std::string nsCurName, nsNextName;
     std::vector<std::string> sgLines;                      // SONG: hasta 5 lineas
     int sgSel = -1, sgPlay = -1;                           // fila del paso en edicion (inverso) y del que suena
-    // Paginas MIXER y FX (M6-B)
-    std::array<std::uint8_t, 16> mxVol{}, mxSa{}, mxSb{};  // MIXER: vol (-60..+6 dB -> 0..100), envios A y B (0..100)
+    // Paginas MIXER y FX (M6-B, M6.1-B)
+    std::array<std::uint8_t, 16> mxVol{};                  // MIXER: vol (-60..+6 dB -> 0..100)
+    std::array<std::array<std::uint8_t, 4>, 16> mxSnd{};   // envios A..D (0..100)
     std::array<std::int8_t, 16> mxPan{};                   // pan -100..100
     std::array<std::uint8_t, 16> mxFlag{};                 // bit 0 = mute, bit 1 = solo
     int mxSel = -1;                                        // canal seleccionado del banco (0..15), -1 = otro banco
+    std::array<std::string, 4> mxEq{};                     // EQ del canal seleccionado: LOW, MID, FREQ, HIGH ("+3.5", "1.2k"); "" = sin EQ
     std::array<std::uint8_t, 4> fxBar{};                   // FX: los 4 parametros normalizados, 0..100
+    std::vector<std::string> fxChain;                      // FX: la cadena (2 a 4 cajitas); "-" = vacio
+    int fxAct = 0;                                         // FX: slot activo (0-based)
+    int fxUsed = 0, fxMax = 24;                            // FX: slots ocupados / reserva ("7/24")
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -117,8 +122,9 @@ struct Model {
                riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
-               sgPlay == o.sgPlay && mxVol == o.mxVol && mxSa == o.mxSa && mxSb == o.mxSb && mxPan == o.mxPan &&
-               mxFlag == o.mxFlag && mxSel == o.mxSel && fxBar == o.fxBar;
+               sgPlay == o.sgPlay && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
+               mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
+               fxUsed == o.fxUsed && fxMax == o.fxMax;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -638,8 +644,9 @@ inline void drawSong(Ctx& c, const Model& m) {
     }
 }
 
-// Pagina MIXER: 16 faders mini del banco visible (barra = vol; a su derecha dos lineas finas = envios A y B; debajo una
-// marca de pan y la M / S), el canal seleccionado en video inverso y una linea con el campo con foco.
+// Pagina MIXER: 16 faders mini del banco visible (barra = vol; a su derecha cuatro lineas finas = envios A..D; debajo una
+// marca de pan y la M / S), el canal seleccionado en video inverso y una linea con el campo con foco (con el foco en una
+// banda del EQ, la linea muestra las cuatro: LOW, MID, FREQ y HIGH).
 inline void drawMixer(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, m.titleRight);
     constexpr int kTop = 12, kBot = 61, kFaderBottom = 45, kFaderH = 32;
@@ -650,10 +657,11 @@ inline void drawMixer(Ctx& c, const Model& m) {
         const Rgb ink = sel ? c.bg : c.ink;
         if (sel) c.fb.fillRect(x0, kTop, 10, kBot - kTop + 1, c.ink);
         const int h = 1 + std::min<int>(m.mxVol[k], 100) * (kFaderH - 1) / 100;
-        c.fb.fillRect(x0 + 1, kFaderBottom + 1 - h, 4, h, ink);
-        const int ha = std::min<int>(m.mxSa[k], 100) * kFaderH / 100, hb = std::min<int>(m.mxSb[k], 100) * kFaderH / 100;
-        if (ha > 0) c.fb.fillRect(x0 + 6, kFaderBottom + 1 - ha, 1, ha, ink);
-        if (hb > 0) c.fb.fillRect(x0 + 8, kFaderBottom + 1 - hb, 1, hb, ink);
+        c.fb.fillRect(x0 + 1, kFaderBottom + 1 - h, 3, h, ink);
+        for (int s = 0; s < 4; ++s) {
+            const int hs = std::min<int>(m.mxSnd[k][static_cast<size_t>(s)], 100) * kFaderH / 100;
+            if (hs > 0) c.fb.fillRect(x0 + 5 + s, kFaderBottom + 1 - hs, 1, hs, ink);
+        }
         // pan: linea de 8 px con una marca de 2 px (izquierda ... derecha)
         c.fb.hline(x0 + 1, 49, 8, ink);
         const int px = x0 + 1 + (std::min(std::max<int>(m.mxPan[k], -100), 100) + 100) * 6 / 200;
@@ -666,14 +674,30 @@ inline void drawMixer(Ctx& c, const Model& m) {
     }
     if (m.focus >= 0 && m.focus < static_cast<int>(m.fields.size())) {
         const PageField& f = m.fields[static_cast<size_t>(m.focus)];
-        inv(c, 2, 64, mk2playui::fitText(f.label + " " + f.value, 1, 150));
+        static const char* const ids[4] = {"eqlo", "eqmid", "eqfrq", "eqhi"};
+        int band = -1;
+        for (int b = 0; b < 4; ++b)
+            if (f.id == ids[b]) band = b;
+        if (band >= 0 && !m.mxEq[0].empty()) {
+            static const char* const pre[4] = {"L", "M", "", "H"};
+            int x = 2;
+            for (int b = 0; b < 4; ++b)
+                x += seg(c, x, 64, std::string(pre[b]) + m.mxEq[static_cast<size_t>(b)], b == band);
+        } else {
+            inv(c, 2, 64, mk2playui::fitText(f.label + " " + f.value, 1, 150));
+        }
     }
 }
 
-// Pagina FX: titulo "FX A: DELAY" (unidad y tipo; el que tiene el foco, en inverso), 4 barras con nombre y valor, y
-// debajo MIX y RET (en MASTER, el vol master).
+// Pagina FX: titulo "AUX A 2/3 REVERB" / "PAD A01 1/2 EQ" (destino, slot y tipo; el que tiene el foco, en inverso) con el
+// contador de slots ocupados ("7/24") a la derecha; debajo la cadena como 2 a 4 cajitas (la activa en inverso, "-" si esta
+// vacia), los 4 parametros con nombre, barra y valor, y al final MIX y RET (vol en PAD, PGM y MST).
 inline void drawFx(Ctx& c, const Model& m) {
     c.fb.fillRect(0, 0, 160, 11, c.ink);
+    char cnt[16];
+    std::snprintf(cnt, sizeof cnt, "%d/%d", std::min(std::max(m.fxUsed, 0), 99), std::min(std::max(m.fxMax, 1), 99));
+    const int cw = Framebuffer::textWidth(cnt, 1);
+    c.fb.drawText(160 - 2 - cw, 2, cnt, c.bg, 1);
     {
         int x = 2;
         auto piece = [&](const std::string& t, bool foc) {
@@ -686,20 +710,32 @@ inline void drawFx(Ctx& c, const Model& m) {
             }
             x += w;
         };
-        piece("FX ", false);
-        piece(mk2playui::fitText(val(m, "unit"), 1, 30), focused(m, "unit"));
-        piece(": ", false);
-        piece(mk2playui::fitText(val(m, "type"), 1, 90), focused(m, "type"));
+        piece(mk2playui::fitText(val(m, "loc"), 1, 20), focused(m, "loc"));
+        if (find(m, "idx")) piece(" " + mk2playui::fitText(val(m, "idx"), 1, 24), focused(m, "idx"));
+        piece(" " + mk2playui::fitText(val(m, "slot"), 1, 24), focused(m, "slot"));
+        piece(" " + mk2playui::fitText(val(m, "type"), 1, 40), focused(m, "type"));
+    }
+    {
+        const int n = std::min(std::max(static_cast<int>(m.fxChain.size()), 1), 4);
+        const int w = (156 - 2 * (n - 1)) / n;
+        for (int i = 0; i < n && i < static_cast<int>(m.fxChain.size()); ++i) {
+            const int x = 2 + i * (w + 2);
+            const bool act = i == m.fxAct;
+            if (act) c.fb.fillRect(x, 13, w, 9, c.ink);
+            else c.fb.drawRect(x, 13, w, 9, c.ink);
+            const std::string t = mk2playui::fitText(m.fxChain[static_cast<size_t>(i)], 1, w - 2);
+            c.fb.drawText(x + (w - Framebuffer::textWidth(t, 1)) / 2, 14, t, act ? c.bg : c.ink, 1);
+        }
     }
     static const char* const ids[4] = {"p1", "p2", "p3", "p4"};
     if (val(m, "type") == "OFF") {
         const int w = Framebuffer::textWidth("OFF", 2);
-        c.fb.drawText((160 - w) / 2, 26, "OFF", c.ink, 2);
+        c.fb.drawText((160 - w) / 2, 33, "OFF", c.ink, 2);
     } else {
         for (int i = 0; i < 4; ++i) {
             const PageField* f = find(m, ids[i]);
             if (!f) continue;
-            const int y = 14 + i * 10;
+            const int y = 25 + i * 8;
             const bool foc = focused(m, ids[i]);
             const Rgb col = foc ? c.bg : c.ink;
             if (foc) c.fb.fillRect(0, y - 1, 160, 9, c.ink);
@@ -713,14 +749,14 @@ inline void drawFx(Ctx& c, const Model& m) {
     }
     {
         int x = 2;
-        x += seg(c, x, 57, "MIX " + val(m, "mix"), focused(m, "mix"));
+        x += seg(c, x, 58, "MIX " + val(m, "mix"), focused(m, "mix"));
         std::string lab = "RET";
         if (const PageField* r = find(m, "ret")) {
             lab = r->label;
             for (char& ch : lab)
                 if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
         }
-        seg(c, x, 57, lab + " " + val(m, "ret"), focused(m, "ret"));
+        seg(c, x, 58, lab + " " + val(m, "ret"), focused(m, "ret"));
     }
 }
 

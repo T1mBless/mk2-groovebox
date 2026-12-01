@@ -16,12 +16,15 @@
 
 namespace mk2::app {
 
-// Version 4 (M6): por pad `sendA`/`sendB`, bloque "fx" (3 unidades: tipo, p[4], mix; y los 2 retornos en dB). Una v3 (o
-// anterior) se carga con los defaults (A = REVERB, B = DELAY, MASTER = OFF, retornos 0 dB, envios 0).
+// Version 5 (M6.1): por pad `send[4]`, `eq[4]` (LOW dB, MID dB, MID Hz, HIGH dB) e `ins[2]` (inserts); `programs` (8: vol
+// e ins[2]); `aux` (4: ret y chain[3]); `master` (chain[4]); el vol master sigue en `volumeDb`. Los FX se guardan como
+// {type, p[4], mix}. Una v4 se migra: sendA/sendB -> envios A/B, unidad A -> AUX A slot 1, B -> AUX B slot 1, MASTER ->
+// MASTER slot 1, y se conservan los retornos. Una v3 (o anterior) carga los defaults (AUX A = REVERB, AUX B = DELAY).
+// Version 4 (M6): por pad `sendA`/`sendB`, bloque "fx" (3 unidades: tipo, p[4], mix; y los 2 retornos en dB).
 // Version 3: 16 secuencias (nombre, longitud y eventos), secuencia activa y song (pasos, songMode, songLoop).
 // Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. Las versiones 1 y 2 se siguen leyendo y su
 // secuencia unica (`loopBars` + `sequence`) pasa a la secuencia 1.
-constexpr int kProjectVersion = 4;
+constexpr int kProjectVersion = 5;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {
@@ -30,6 +33,7 @@ struct ProjectSlot {
     std::string name;        // nombre mostrado del sample
     std::string source;      // ruta de origen (informativa; vacia si no se conoce)
     PadParams params;
+    FxParams ins[2];                       // v5: inserts del canal del pad
     std::shared_ptr<const Sample> sample;  // nullptr hasta que loadProjectDir decodifica el WAV
 };
 
@@ -39,13 +43,20 @@ struct ProjectSeq {
     std::vector<SeqEvent> events;
 };
 
-// FX por defecto de un proyecto (= los del Engine tras prepare): A = REVERB, B = DELAY, MASTER = OFF.
-inline std::array<FxParams, kFxUnits> defaultProjectFx() {
-    std::array<FxParams, kFxUnits> f;
-    f[0] = fxDefaults(FxType::Reverb);
-    f[1] = fxDefaults(FxType::Delay);
-    f[2] = FxParams();
-    return f;
+struct ProjectProgram {
+    float vol = 0.0f;        // dB (-60..+6)
+    FxParams ins[2];
+};
+struct ProjectAux {
+    float ret = 0.0f;        // dB (-60..+6)
+    FxParams chain[3];
+};
+// AUX por defecto de un proyecto (= los del Engine tras prepare): A = REVERB, B = DELAY en el slot 1.
+inline std::array<ProjectAux, kAux> defaultProjectAux() {
+    std::array<ProjectAux, kAux> a;
+    a[0].chain[0] = fxDefaults(FxType::Reverb);
+    a[1].chain[0] = fxDefaults(FxType::Delay);
+    return a;
 }
 
 struct ProjectData {
@@ -59,8 +70,9 @@ struct ProjectData {
     int scale = 0, root = 0, oct = 0;
     int levels16Type = 0;    // 0 vel, 1 tune, 2 filter, 3 decay
     int volumeDb = 0;
-    std::array<FxParams, kFxUnits> fx = defaultProjectFx();  // v4
-    float retDb[2] = {0.0f, 0.0f};                            // v4: retornos de los buses A y B (-60..+6)
+    std::array<ProjectProgram, kBanks> programs;              // v5: vol e inserts de cada programa (banco)
+    std::array<ProjectAux, kAux> aux = defaultProjectAux();   // v5: cadena de 3 slots y retorno de cada AUX
+    FxParams master[4];                                       // v5: cadena del MASTER
     MachineParams machine;   // maquina GLOBAL (preset, campos CUSTOM, Res y dither); por defecto CLEAN
     std::vector<ProjectSlot> slots;
     std::vector<int> mutes;  // slots silenciados

@@ -293,6 +293,15 @@ ProjectData sampleProject() {
     d.oct = -1;
     d.levels16Type = 1;
     d.volumeDb = -6;
+    d.programs[3].vol = -4.5f;
+    d.programs[3].ins[1] = fxDefaults(FxType::Comp);
+    d.aux[0].ret = -3.0f;
+    d.aux[0].chain[1] = fxDefaults(FxType::Filter);
+    d.aux[2].chain[2] = fxDefaults(FxType::Vinyl);
+    d.aux[3].ret = 2.5f;
+    d.master[0] = fxDefaults(FxType::Comp);
+    d.master[3] = fxDefaults(FxType::Drive);
+    d.master[3].p[2] = 0.25f;
     d.machine = machinePreset(1).p;  // 12/26 como maquina global
     d.machine.dither = true;
     d.machine.res = 96;
@@ -316,6 +325,15 @@ ProjectData sampleProject() {
         s.params.sampleStart = static_cast<uint32_t>(10 * k);
         s.params.sampleEnd = static_cast<uint32_t>(400 + k);
         s.params.filterType = static_cast<FilterType>(k + 1);
+        for (int a = 0; a < kAux; ++a) s.params.send[a] = 0.1f * static_cast<float>(a + 1) + 0.01f * static_cast<float>(k);
+        s.params.eqLowDb = 3.5f + static_cast<float>(k);
+        s.params.eqMidDb = -4.0f;
+        s.params.eqMidHz = 2500.0f;
+        s.params.eqHighDb = 1.5f;
+        s.ins[0] = fxDefaults(FxType::Eq);
+        s.ins[0].p[0] = 0.8f;
+        s.ins[1] = fxDefaults(k == 1 ? FxType::Chorus : FxType::Drive);
+        s.ins[1].mix = 0.4f;
         s.params.cutoffHz = 1234.5f;
         s.params.reso = 0.33f;
         s.params.filterEnvAmt = -1.5f;
@@ -363,12 +381,17 @@ TEST(project_save_load_roundtrip_exact) {
     CHECK(o.scale == 5 && o.root == 7 && o.oct == -1 && o.levels16Type == 1 && o.volumeDb == -6);
     CHECK(o.mutes == d.mutes);
     CHECK_EQ(o.version, kProjectVersion);
-    CHECK_EQ(o.version, 4);
+    CHECK_EQ(o.version, 5);
     CHECK(o.seqs[5].bars == 16 && o.seqs[5].name == "bass" && o.seqs[5].events.size() == 1 && o.seqs[5].events[0].tick == 4000);
     CHECK(o.currentSeq == 5 && o.songMode && o.songLoop && o.song.size() == 2 && o.song[1].first == 5 && o.song[0].second == 2);
     CHECK(o.machine.preset == 1 && o.machine.rate == 26040.0f && o.machine.bits == 12 &&
           o.machine.interp == MachineInterp::Drop && !o.machine.aa && o.machine.outLpHz == 14500.0f &&
           o.machine.drive == 15.0f && o.machine.res == 96 && o.machine.dither);
+    CHECK(o.programs[3].vol == -4.5f && o.programs[3].ins[1].type == FxType::Comp && o.programs[0].ins[0].type == FxType::Off);
+    CHECK(o.aux[0].ret == -3.0f && o.aux[0].chain[0].type == FxType::Reverb && o.aux[0].chain[1].type == FxType::Filter);
+    CHECK(o.aux[1].chain[0].type == FxType::Delay && o.aux[2].chain[2].type == FxType::Vinyl && o.aux[3].ret == 2.5f);
+    CHECK(o.master[0].type == FxType::Comp && o.master[1].type == FxType::Off && o.master[3].type == FxType::Drive &&
+          o.master[3].p[2] == 0.25f);
     CHECK_EQ(o.seqs[0].events.size(), d.seqs[0].events.size());
     for (size_t i = 0; i < o.seqs[0].events.size() && i < d.seqs[0].events.size(); ++i) {
         const SeqEvent &a = o.seqs[0].events[i], &b = d.seqs[0].events[i];
@@ -390,6 +413,13 @@ TEST(project_save_load_roundtrip_exact) {
         CHECK(a.params.cutoffHz == b.params.cutoffHz && a.params.reso == b.params.reso &&
               a.params.filterEnvAmt == b.params.filterEnvAmt && a.params.filterEnvDecayMs == b.params.filterEnvDecayMs);
         CHECK_EQ(a.params.machine, b.params.machine);
+        for (int k = 0; k < kAux; ++k) CHECK(a.params.send[k] == b.params.send[k]);
+        CHECK(a.params.eqLowDb == b.params.eqLowDb && a.params.eqMidDb == b.params.eqMidDb &&
+              a.params.eqMidHz == b.params.eqMidHz && a.params.eqHighDb == b.params.eqHighDb);
+        for (int k = 0; k < 2; ++k) {
+            CHECK(a.ins[k].type == b.ins[k].type && a.ins[k].mix == b.ins[k].mix);
+            for (int q = 0; q < kFxParams; ++q) CHECK(a.ins[k].p[q] == b.ins[k].p[q]);
+        }
         CHECK(a.sample != nullptr && b.sample != nullptr);
         if (a.sample && b.sample) {
             CHECK_EQ(a.sample->channels, b.sample->channels);
@@ -431,7 +461,7 @@ TEST(project_corrupt_inputs_are_rejected_with_a_message) {
     CHECK(!loadProjectDir(dir, "p", o, err));
     // version futura
     std::string t = good;
-    t.replace(t.find("\"version\": 4"), 12, "\"version\": 99");
+    t.replace(t.find("\"version\": 5"), 12, "\"version\": 99");
     writeAll(t);
     CHECK(!loadProjectDir(dir, "p", o, err));
     // ruta con ..
@@ -500,7 +530,7 @@ TEST(project_machine_v2_roundtrip_all_presets_and_custom_fields) {
     // El JSON lleva el bloque y los ids de preset por pad
     ProjectData d = sampleProject();
     const std::string js = projectToJson(d);
-    CHECK(js.find("\"version\": 4") != std::string::npos);
+    CHECK(js.find("\"version\": 5") != std::string::npos);
     CHECK(js.find("\"machine\": {") != std::string::npos);
     CHECK(js.find("\"preset\": \"v1226\"") != std::string::npos);
     CHECK(js.find("\"machine\": \"global\"") != std::string::npos);

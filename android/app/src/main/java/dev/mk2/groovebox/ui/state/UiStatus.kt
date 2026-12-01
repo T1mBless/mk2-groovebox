@@ -1,5 +1,6 @@
 package dev.mk2.groovebox.ui.state
 
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -392,89 +393,159 @@ private fun parseSeq(o: JSONObject?): SeqInfo? {
     )
 }
 
-/** Canal del mixer (un pad del banco visible): [vol] en dB (-60..+6), [pan] -1..1, envíos [sa]/[sb] 0..1. */
+/**
+ * Canal del mixer (un pad del banco visible): [vol] en dB (-60..+6), [pan] -1..1, envíos [send] A..D 0..1, EQ de
+ * 3 bandas ([eqLow]/[eqMid]/[eqHigh] en dB, ±15, y [eqHz] de MID, 200..8000) e [ins] = tipos de los 2 inserts ("off" = vacío).
+ */
 @androidx.compose.runtime.Immutable
 data class MixerChannel(
     val vol: Float = 0f,
     val pan: Float = 0f,
-    val sa: Float = 0f,
-    val sb: Float = 0f,
+    val send: List<Float> = List(4) { 0f },
+    val eqLow: Float = 0f,
+    val eqMid: Float = 0f,
+    val eqHz: Float = 1000f,
+    val eqHigh: Float = 0f,
     val solo: Boolean = false,
-)
+    val ins: List<String> = List(2) { "off" },
+) {
+    /** true si las tres ganancias son 0 dB (el núcleo no procesa el EQ). */
+    val eqFlat: Boolean get() = eqLow == 0f && eqMid == 0f && eqHigh == 0f
+}
+
+/** Programa (banco) visible: vol en dB y 2 inserts. */
+@androidx.compose.runtime.Immutable
+data class PgmInfo(val bank: Int = 0, val vol: Float = 0f, val ins: List<String> = List(2) { "off" })
+
+/** AUX A..D: retorno en dB y los 3 slots de su cadena (tipos). */
+@androidx.compose.runtime.Immutable
+data class AuxInfo(val ret: Float = 0f, val chain: List<String> = List(3) { "off" })
+
+/** MASTER: vol en dB y los 4 slots de su cadena (tipos). */
+@androidx.compose.runtime.Immutable
+data class MasterInfo(val vol: Float = 0f, val chain: List<String> = List(4) { "off" })
 
 /**
- * Unidad de FX (A, B o MASTER). [p] normalizados 0..1; [pn] nombres y [pv] textos de los 4 parámetros tal como los
- * da el núcleo; [steps] > 0 = parámetro escalonado de N valores; [ret] en dB (en MASTER es el vol master).
+ * Un slot de la cadena con foco. [p] normalizados 0..1; [pn] nombres y [pv] textos de los 4 parámetros tal como los
+ * da el núcleo; [steps] > 0 = parámetro escalonado de N valores; [pl] etiquetas de todos los pasos de cada escalonado.
  */
 @androidx.compose.runtime.Immutable
-data class FxUnitInfo(
-    val unit: String = "A",
+data class FxSlotInfo(
     val type: String = "off",
     val name: String = "OFF",
     val p: List<Float> = List(4) { 0.5f },
     val pn: List<String> = List(4) { "" },
     val pv: List<String> = List(4) { "" },
     val steps: List<Int> = List(4) { 0 },
-    /** Etiquetas de todos los pasos de cada parámetro escalonado (vacío si es continuo o el núcleo no las manda). */
     val pl: List<List<String>> = List(4) { emptyList() },
     val mix: Float = 1f,
-    val ret: Float = 0f,
 )
 
-/** Bloque `mixer` de statusJson: 16 canales del banco visible y las 3 unidades de FX (A, B, MASTER). */
+/** Cadena con foco en la página FX: [chain] (0..127 pad, 128..135 PGM, 136..139 AUX, 140 MASTER), [slot] activo, [label] y todos sus slots. */
+@androidx.compose.runtime.Immutable
+data class FxSelInfo(
+    val chain: Int = 136,
+    val slot: Int = 0,
+    val label: String = "AUX A",
+    val slots: List<FxSlotInfo> = List(3) { FxSlotInfo() },
+    /** dB del destino (vol pad / vol pgm / retorno aux / vol master); NaN = el núcleo no lo manda. */
+    val vol: Float = Float.NaN,
+) {
+    fun current(): FxSlotInfo = slots.getOrElse(slot) { FxSlotInfo() }
+}
+
+/** Bloque `mixer` de statusJson (M6.1): 16 canales del banco visible, PGM, 4 AUX, MASTER y la cadena con foco. */
 @androidx.compose.runtime.Immutable
 data class MixerInfo(
     val anySolo: Boolean = false,
-    /** Unidad de FX que muestra la página FX (0 A, 1 B, 2 MASTER). */
-    val fxUnit: Int = 0,
+    val fxUsed: Int = 0,
+    val fxMax: Int = 24,
     val ch: List<MixerChannel> = List(16) { MixerChannel() },
-    val fx: List<FxUnitInfo> = listOf(FxUnitInfo("A"), FxUnitInfo("B"), FxUnitInfo("M")),
+    val pgm: PgmInfo = PgmInfo(),
+    val aux: List<AuxInfo> = List(4) { AuxInfo() },
+    val master: MasterInfo = MasterInfo(),
+    val sel: FxSelInfo = FxSelInfo(),
 ) {
     fun channel(i: Int): MixerChannel = ch.getOrElse(i) { MixerChannel() }
-    fun unit(i: Int): FxUnitInfo = fx.getOrElse(i) { FxUnitInfo() }
+    fun auxAt(i: Int): AuxInfo = aux.getOrElse(i) { AuxInfo() }
 }
 
 private fun parseMixer(o: JSONObject?): MixerInfo {
     o ?: return MixerInfo()
     fun JSONObject.f(k: String, d: Double): Float = optDouble(k, d).let { if (it.isNaN()) d.toFloat() else it.toFloat() }
+    fun JSONArray?.fl(i: Int, d: Double): Float = (this?.optDouble(i, d)?.takeUnless { it.isNaN() } ?: d).toFloat()
+    fun JSONArray?.types(n: Int): List<String> = List(n) { i -> this?.optString(i, "off").orEmpty().lowercase().ifEmpty { "off" } }
     val chA = o.optJSONArray("ch")
     val ch = List(16) { i ->
         val c = chA?.optJSONObject(i)
-        if (c == null) MixerChannel() else MixerChannel(
-            vol = c.f("vol", 0.0).coerceIn(-60f, 6f),
-            pan = c.f("pan", 0.0).coerceIn(-1f, 1f),
-            sa = c.f("sa", 0.0).coerceIn(0f, 1f),
-            sb = c.f("sb", 0.0).coerceIn(0f, 1f),
-            solo = c.optBoolean("solo"),
-        )
-    }
-    val fxA = o.optJSONArray("fx")
-    val ids = listOf("A", "B", "M")
-    val fx = List(3) { u ->
-        val f = fxA?.optJSONObject(u)
-        if (f == null) FxUnitInfo(ids[u]) else {
-            val pA = f.optJSONArray("p")
-            val nA = f.optJSONArray("pn")
-            val vA = f.optJSONArray("pv")
-            val sA = f.optJSONArray("steps")
-            val plA = f.optJSONArray("pl")
-            val type = f.optString("type", "off").lowercase().ifEmpty { "off" }
-            FxUnitInfo(
-                unit = f.optString("unit", ids[u]).ifEmpty { ids[u] },
-                type = type,
-                name = f.optString("name").ifEmpty { type.uppercase() },
-                p = List(4) { i -> (pA?.optDouble(i, 0.5)?.takeUnless { it.isNaN() } ?: 0.5).toFloat().coerceIn(0f, 1f) },
-                pn = List(4) { i -> nA?.optString(i).orEmpty() },
-                pv = List(4) { i -> vA?.optString(i).orEmpty() },
-                steps = List(4) { i -> (sA?.optInt(i, 0) ?: 0).coerceAtLeast(0) },
-                pl = List(4) { i -> plA?.optJSONArray(i)?.let { a -> List(a.length()) { k -> a.optString(k) } } ?: emptyList() },
-                mix = f.f("mix", 1.0).coerceIn(0f, 1f),
-                ret = f.f("ret", 0.0).coerceIn(-60f, 6f),
+        if (c == null) MixerChannel() else {
+            val sA = c.optJSONArray("s")
+            val eA = c.optJSONArray("eq")
+            MixerChannel(
+                vol = c.f("vol", 0.0).coerceIn(-60f, 6f),
+                pan = c.f("pan", 0.0).coerceIn(-1f, 1f),
+                send = List(4) { k -> sA.fl(k, 0.0).coerceIn(0f, 1f) },
+                eqLow = eA.fl(0, 0.0).coerceIn(-15f, 15f),
+                eqMid = eA.fl(1, 0.0).coerceIn(-15f, 15f),
+                eqHz = eA.fl(2, 1000.0).coerceIn(200f, 8000f),
+                eqHigh = eA.fl(3, 0.0).coerceIn(-15f, 15f),
+                solo = c.optBoolean("solo"),
+                ins = c.optJSONArray("ins").types(2),
             )
         }
     }
-    return MixerInfo(anySolo = o.optBoolean("anySolo"), fxUnit = o.optInt("fxUnit", 0).coerceIn(0, 2), ch = ch, fx = fx)
+    val pg = o.optJSONObject("pgm")
+    val pgm = if (pg == null) PgmInfo() else PgmInfo(
+        bank = pg.optInt("bank", 0).coerceIn(0, 7), vol = pg.f("vol", 0.0).coerceIn(-60f, 6f), ins = pg.optJSONArray("ins").types(2),
+    )
+    val auxA = o.optJSONArray("aux")
+    val aux = List(4) { a ->
+        val x = auxA?.optJSONObject(a)
+        if (x == null) AuxInfo() else AuxInfo(ret = x.f("ret", 0.0).coerceIn(-60f, 6f), chain = x.optJSONArray("chain").types(3))
+    }
+    val ms = o.optJSONObject("master")
+    val master = if (ms == null) MasterInfo() else MasterInfo(vol = ms.f("vol", 0.0).coerceIn(-60f, 6f), chain = ms.optJSONArray("chain").types(4))
+    val se = o.optJSONObject("sel")
+    val sel = if (se == null) FxSelInfo() else {
+        val sl = se.optJSONArray("slots")
+        val slots = List(sl?.length() ?: 0) { k ->
+            val f = sl?.optJSONObject(k) ?: JSONObject()
+            val pA = f.optJSONArray("p")
+            val nA = f.optJSONArray("pn")
+            val vA = f.optJSONArray("pv")
+            val stA = f.optJSONArray("steps")
+            val plA = f.optJSONArray("pl")
+            val type = f.optString("type", "off").lowercase().ifEmpty { "off" }
+            FxSlotInfo(
+                type = type,
+                name = f.optString("name").ifEmpty { type.uppercase() },
+                p = List(4) { i -> pA.fl(i, 0.5).coerceIn(0f, 1f) },
+                pn = List(4) { i -> nA?.optString(i).orEmpty() },
+                pv = List(4) { i -> vA?.optString(i).orEmpty() },
+                steps = List(4) { i -> (stA?.optInt(i, 0) ?: 0).coerceAtLeast(0) },
+                pl = List(4) { i -> plA?.optJSONArray(i)?.let { a -> List(a.length()) { n -> a.optString(n) } } ?: emptyList() },
+                mix = f.f("mix", 1.0).coerceIn(0f, 1f),
+            )
+        }
+        val chain = se.optInt("chain", 136).coerceIn(0, 140)
+        FxSelInfo(
+            chain = chain,
+            slot = se.optInt("slot", 0).coerceAtLeast(0),
+            label = se.optString("label"),
+            slots = slots.ifEmpty { List(chainSlotCount(chain)) { FxSlotInfo() } },
+            vol = if (se.isNull("vol")) Float.NaN else se.optDouble("vol", Double.NaN).let { if (it.isNaN()) Float.NaN else it.toFloat().coerceIn(-60f, 6f) },
+        )
+    }
+    return MixerInfo(
+        anySolo = o.optBoolean("anySolo"),
+        fxUsed = o.optInt("fxUsed", 0).coerceAtLeast(0),
+        fxMax = o.optInt("fxMax", 24).coerceAtLeast(1),
+        ch = ch, pgm = pgm, aux = aux, master = master, sel = sel,
+    )
 }
+
+/** Slots de una cadena (contrato M6.1 §2): pad y programa 2, AUX 3, MASTER 4. */
+fun chainSlotCount(chain: Int): Int = when { chain < 136 -> 2; chain < 140 -> 3; else -> 4 }
 
 private fun parseMachine(m: JSONObject?): MachineInfo? =
     if (m == null) null else MachineInfo(preset = m.optString("preset"), name = m.optString("name"))

@@ -548,23 +548,35 @@ class Mk2Ui(
     // ---- mixer y FX -----------------------------------------------------------------------------
 
     /**
-     * Medidores lineales: 16 pads del banco visible, A L/R, B L/R, MST L/R. No es estado de Compose: los Canvas lo
-     * leen al dibujar junto con [meterTick] (que es lo que invalida el dibujo, sin recomponer).
+     * Medidores (30, ver `mixerMeters`): 16 pads del banco visible, AUX A..D L/R (16..23), PGM L/R (24, 25), MASTER L/R
+     * (26, 27), cpu (28, fracción) y fxUsed (29). No es estado de Compose: los Canvas lo leen al dibujar junto con
+     * [meterTick] (que es lo que invalida el dibujo, sin recomponer).
      */
     val meters = FloatArray(METER_COUNT)
     val meterTick = mutableIntStateOf(0)
 
-    private var fxUnitPending by mutableIntStateOf(-1)
-    private var fxUnitUntil = 0L
+    private var fxChainPending by mutableIntStateOf(-1)
+    private var fxSlotPending by mutableIntStateOf(0)
+    private var fxSelUntil = 0L
 
-    /** Unidad de FX visible (0 = A, 1 = B, 2 = MASTER): la del núcleo (`mixer.fxUnit`), o la pedida aquí hasta que se confirme. */
-    val fxUnit: Int get() = if (fxUnitPending >= 0) fxUnitPending else core.mixer.fxUnit
+    /** Cadena de FX visible (0..127 pad, 128..135 PGM, 136..139 AUX, 140 MASTER): la del núcleo, o la pedida aquí hasta que se confirme. */
+    val fxChain: Int get() = if (fxChainPending >= 0) fxChainPending else core.mixer.sel.chain
 
-    /** Elige la unidad de FX en el núcleo (y en el LCD del MK2) y la muestra ya, sin esperar la confirmación. */
-    fun selectFxUnit(u: Int) {
-        fxUnitPending = u.coerceIn(0, 2)
-        fxUnitUntil = SystemClock.uptimeMillis() + 800
-        cmd { fxSelectUnit(u) }
+    /** Slot activo de la cadena de FX visible (el pedido aquí hasta que el núcleo lo confirme). */
+    val fxSlot: Int get() = if (fxChainPending >= 0) fxSlotPending else core.mixer.sel.slot
+
+    /** Elige cadena y slot en el núcleo (y en el LCD del MK2) y los muestra ya, sin esperar la confirmación. */
+    fun selectFx(chain: Int, slot: Int) {
+        fxChainPending = chain.coerceIn(0, 140)
+        fxSlotPending = slot.coerceAtLeast(0)
+        fxSelUntil = SystemClock.uptimeMillis() + 800
+        cmd { fxSelect(chain, slot) }
+    }
+
+    /** Lleva a la página FX con esa cadena y slot (chips de MIXER). */
+    fun openFx(chain: Int, slot: Int) {
+        selectFx(chain, slot)
+        cmd { setMode("fx") }
     }
 
     /**
@@ -644,7 +656,9 @@ class Mk2Ui(
             if (snap != null) {
                 val st = snap.parsed.ui
                 core = st
-                if (fxUnitPending >= 0 && (st.mixer.fxUnit == fxUnitPending || SystemClock.uptimeMillis() > fxUnitUntil)) fxUnitPending = -1
+                if (fxChainPending >= 0 &&
+                    ((st.mixer.sel.chain == fxChainPending && st.mixer.sel.slot == fxSlotPending) || SystemClock.uptimeMillis() > fxSelUntil)
+                ) fxChainPending = -1
                 // Un cambio de página (tecla de modo local o MK2) cierra cualquier menú superpuesto.
                 val mode = st.page?.mode
                 if (mode != prevMode) { prevMode = mode; closeMenus() }
@@ -730,7 +744,11 @@ class Mk2Ui(
         )
         val ROOT_NAMES = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
         const val POLL_MS = 33L
-        const val METER_COUNT = 22
+        const val METER_COUNT = 30
+        const val METER_AUX = 16
+        const val METER_PGM = 24
+        const val METER_MASTER = 26
+        const val METER_CPU = 28
         const val METER_MS = 50L
         const val FLASH_MS = 120L
         const val WAVE_BUCKETS = 128

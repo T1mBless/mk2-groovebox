@@ -139,6 +139,67 @@ struct Reader {
     }
 };
 
+// Un efecto: {"type", "p":[4], "mix"}.
+void writeFx(json::Writer& w, const FxParams& u) {
+    w.beginObject();
+    w.kv("type", fxTypeId(u.type));
+    w.key("p").beginArray();
+    for (float v : u.p) w.numF(v);
+    w.endArray();
+    w.kvF("mix", u.mix);
+    w.endObject();
+}
+
+void writeFxArray(json::Writer& w, const char* key, const FxParams* a, int n) {
+    w.key(key).beginArray();
+    for (int i = 0; i < n; ++i) writeFx(w, a[i]);
+    w.endArray();
+}
+
+bool readFx(Reader& r, const Value& e, FxParams& u) {
+    if (!e.isObject()) {
+        r.fail("fx no es un objeto");
+        return false;
+    }
+    FxParams x;
+    const Value* tv = e.get("type");
+    if (!tv || !tv->isString() || !fxTypeFromId(tv->s, x.type)) {
+        r.fail("fx.type no valido");
+        return false;
+    }
+    if (const Value* pv = e.get("p")) {
+        if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxParams)) {
+            r.fail("fx.p no valido");
+            return false;
+        }
+        for (int k = 0; k < kFxParams; ++k) {
+            const Value& n = pv->items[static_cast<size_t>(k)];
+            if (!n.isNumber()) {
+                r.fail("fx.p no valido");
+                return false;
+            }
+            x.p[k] = static_cast<float>(std::min(std::max(n.n, 0.0), 1.0));
+        }
+    } else if (x.type != FxType::Off) {
+        x = fxDefaults(x.type);
+    }
+    x.mix = static_cast<float>(r.num(e, "mix", 1.0, 0, 1));
+    u = x;
+    return r.ok();
+}
+
+// Lista de efectos de longitud <= max (los que falten se quedan como estan).
+bool readFxArray(Reader& r, const Value* arr, FxParams* out, int max) {
+    if (!arr) return true;
+    if (!arr->isArray() || arr->items.size() > static_cast<size_t>(max)) {
+        r.fail("lista de fx no valida");
+        return false;
+    }
+    for (size_t i = 0; i < arr->items.size(); ++i)
+        if (!readFx(r, arr->items[i], out[i])) return false;
+    return true;
+}
+
 void writeParams(json::Writer& w, const PadParams& p) {
     w.key("params").beginObject();
     w.kvF("gainDb", p.gainDb).kvF("pan", p.pan).kvF("tuneSemis", p.tuneSemis);
@@ -148,7 +209,10 @@ void writeParams(json::Writer& w, const PadParams& p) {
     w.kvF("velSens", p.velSens).kvInt("sampleStart", p.sampleStart).kvInt("sampleEnd", p.sampleEnd);
     w.kvInt("filterType", static_cast<int>(p.filterType)).kvF("cutoffHz", p.cutoffHz).kvF("reso", p.reso);
     w.kvF("filterEnvAmt", p.filterEnvAmt).kvF("filterEnvDecayMs", p.filterEnvDecayMs);
-    w.kvF("sendA", p.sendA).kvF("sendB", p.sendB);
+    w.key("send").beginArray();
+    for (float v : p.send) w.numF(v);
+    w.endArray();
+    w.key("eq").beginArray().numF(p.eqLowDb).numF(p.eqMidDb).numF(p.eqMidHz).numF(p.eqHighDb).endArray();
     w.kv("machine", p.machine < 0 ? "global" : machinePreset(p.machine).id);
     w.endObject();
 }
@@ -181,8 +245,30 @@ PadParams readParams(Reader& r, const Value& o) {
     p.reso = static_cast<float>(r.num(o, "reso", p.reso, 0, 1));
     p.filterEnvAmt = static_cast<float>(r.num(o, "filterEnvAmt", p.filterEnvAmt, -4, 4));
     p.filterEnvDecayMs = static_cast<float>(r.num(o, "filterEnvDecayMs", p.filterEnvDecayMs, 1, 60000));
-    p.sendA = static_cast<float>(r.num(o, "sendA", 0.0, 0, 1));  // ausente (v3) = 0
-    p.sendB = static_cast<float>(r.num(o, "sendB", 0.0, 0, 1));
+    p.send[0] = static_cast<float>(r.num(o, "sendA", 0.0, 0, 1));  // v4: A y B (ausente, v3 = 0)
+    p.send[1] = static_cast<float>(r.num(o, "sendB", 0.0, 0, 1));
+    if (const Value* sv = o.get("send")) {                         // v5: 4 envios
+        if (!sv->isArray() || sv->items.size() != static_cast<size_t>(kAux)) {
+            r.fail("params.send no valido");
+        } else {
+            for (int k = 0; k < kAux; ++k) {
+                const Value& n = sv->items[static_cast<size_t>(k)];
+                if (!n.isNumber()) r.fail("params.send no valido");
+                else p.send[k] = static_cast<float>(std::min(std::max(n.n, 0.0), 1.0));
+            }
+        }
+    }
+    if (const Value* ev = o.get("eq")) {                           // v5: LOW dB, MID dB, MID Hz, HIGH dB
+        if (!ev->isArray() || ev->items.size() != 4 || !ev->items[0].isNumber() || !ev->items[1].isNumber() ||
+            !ev->items[2].isNumber() || !ev->items[3].isNumber()) {
+            r.fail("params.eq no valido");
+        } else {
+            p.eqLowDb = static_cast<float>(std::min(std::max(ev->items[0].n, -15.0), 15.0));
+            p.eqMidDb = static_cast<float>(std::min(std::max(ev->items[1].n, -15.0), 15.0));
+            p.eqMidHz = static_cast<float>(std::min(std::max(ev->items[2].n, 200.0), 8000.0));
+            p.eqHighDb = static_cast<float>(std::min(std::max(ev->items[3].n, -15.0), 15.0));
+        }
+    }
     if (const Value* mv = o.get("machine")) {  // ausente (version 1) = GLOBAL
         int idx = kMachineGlobal;
         if (!mv->isString() || (mv->s != "global" && !machinePresetFromId(mv->s.c_str(), idx)))
@@ -254,19 +340,24 @@ std::string projectToJson(const ProjectData& d) {
         w.endObject();
     }
     {
-        w.key("fx").beginObject();
-        w.key("units").beginArray();
-        for (const FxParams& u : d.fx) {
+        w.key("programs").beginArray();
+        for (const ProjectProgram& g : d.programs) {
             w.beginObject();
-            w.kv("type", fxTypeId(u.type));
-            w.key("p").beginArray();
-            for (float v : u.p) w.numF(v);
-            w.endArray();
-            w.kvF("mix", u.mix);
+            w.kvF("vol", g.vol);
+            writeFxArray(w, "ins", g.ins, 2);
             w.endObject();
         }
         w.endArray();
-        w.key("ret").beginArray().numF(d.retDb[0]).numF(d.retDb[1]).endArray();
+        w.key("aux").beginArray();
+        for (const ProjectAux& a : d.aux) {
+            w.beginObject();
+            w.kvF("ret", a.ret);
+            writeFxArray(w, "chain", a.chain, 3);
+            w.endObject();
+        }
+        w.endArray();
+        w.key("master").beginObject();
+        writeFxArray(w, "chain", d.master, 4);
         w.endObject();
     }
     w.key("slots").beginArray();
@@ -274,6 +365,7 @@ std::string projectToJson(const ProjectData& d) {
         w.beginObject();
         w.kvInt("slot", s.slot).kv("file", s.file).kv("name", s.name).kv("source", s.source);
         writeParams(w, s.params);
+        writeFxArray(w, "ins", s.ins, 2);
         w.endObject();
     }
     w.endArray();
@@ -375,51 +467,67 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
             d.machine = machineClamp(m);
         }
     }
-    if (const Value* fo = root.get("fx")) {  // ausente (v3 o anterior) = defaults
-        if (!fo->isObject()) {
-            r.fail("fx no es un objeto");
-        } else {
-            if (const Value* un = fo->get("units")) {
-                if (!un->isArray() || un->items.size() > static_cast<size_t>(kFxUnits)) {
-                    r.fail("fx.units no valido");
-                } else {
-                    for (size_t i = 0; i < un->items.size() && r.ok(); ++i) {
-                        const Value& e = un->items[i];
-                        if (!e.isObject()) {
-                            r.fail("fx.units no valido");
-                            break;
+    if (d.version < 5) {  // v4: bloque "fx" de 3 unidades -> AUX A/B slot 1 y MASTER slot 1 (ausente, v3 = defaults)
+        if (const Value* fo = root.get("fx")) {
+            if (!fo->isObject()) {
+                r.fail("fx no es un objeto");
+            } else {
+                if (const Value* un = fo->get("units")) {
+                    if (!un->isArray() || un->items.size() > 3) {
+                        r.fail("fx.units no valido");
+                    } else {
+                        for (size_t i = 0; i < un->items.size() && r.ok(); ++i) {
+                            FxParams* dst = i == 2 ? &d.master[0] : &d.aux[i].chain[0];
+                            readFx(r, un->items[i], *dst);
                         }
-                        FxParams u;
-                        const Value* tv = e.get("type");
-                        if (!tv || !tv->isString() || !fxTypeFromId(tv->s, u.type)) {
-                            r.fail("fx.type no valido");
-                            break;
-                        }
-                        if (const Value* pv = e.get("p")) {
-                            if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxParams)) {
-                                r.fail("fx.p no valido");
-                                break;
-                            }
-                            for (int k = 0; k < kFxParams; ++k) {
-                                const Value& x = pv->items[static_cast<size_t>(k)];
-                                if (!x.isNumber()) {
-                                    r.fail("fx.p no valido");
-                                    break;
-                                }
-                                u.p[k] = static_cast<float>(std::min(std::max(x.n, 0.0), 1.0));
-                            }
-                        }
-                        u.mix = static_cast<float>(r.num(e, "mix", 1.0, 0, 1));
-                        d.fx[i] = u;
+                    }
+                }
+                if (const Value* rv = fo->get("ret")) {
+                    if (!rv->isArray() || rv->items.size() != 2 || !rv->items[0].isNumber() || !rv->items[1].isNumber())
+                        r.fail("fx.ret no valido");
+                    else
+                        for (size_t k = 0; k < 2; ++k)
+                            d.aux[k].ret = static_cast<float>(std::min(std::max(rv->items[k].n, -60.0), 6.0));
+                }
+            }
+        }
+    } else {
+        if (const Value* pg = root.get("programs")) {
+            if (!pg->isArray() || pg->items.size() > static_cast<size_t>(kBanks)) {
+                r.fail("programs no valido");
+            } else {
+                for (size_t i = 0; i < pg->items.size() && r.ok(); ++i) {
+                    const Value& e = pg->items[i];
+                    if (!e.isObject()) {
+                        r.fail("programs no valido");
+                        break;
+                    }
+                    d.programs[i].vol = static_cast<float>(r.num(e, "vol", 0.0, -60, 6));
+                    readFxArray(r, e.get("ins"), d.programs[i].ins, 2);
+                }
+            }
+        }
+        if (const Value* ax = root.get("aux")) {
+            if (!ax->isArray() || ax->items.size() > static_cast<size_t>(kAux)) {
+                r.fail("aux no valido");
+            } else {
+                for (size_t i = 0; i < ax->items.size() && r.ok(); ++i) {
+                    const Value& e = ax->items[i];
+                    if (!e.isObject()) {
+                        r.fail("aux no valido");
+                        break;
+                    }
+                    d.aux[i].ret = static_cast<float>(r.num(e, "ret", 0.0, -60, 6));
+                    if (const Value* ch = e.get("chain")) {  // lo guardado manda sobre los defaults: se parte de OFF
+                        for (FxParams& f : d.aux[i].chain) f = FxParams();
+                        readFxArray(r, ch, d.aux[i].chain, 3);
                     }
                 }
             }
-            if (const Value* rv = fo->get("ret")) {
-                if (!rv->isArray() || rv->items.size() != 2 || !rv->items[0].isNumber() || !rv->items[1].isNumber())
-                    r.fail("fx.ret no valido");
-                else
-                    for (size_t k = 0; k < 2; ++k) d.retDb[k] = static_cast<float>(std::min(std::max(rv->items[k].n, -60.0), 6.0));
-            }
+        }
+        if (const Value* ms = root.get("master")) {
+            if (!ms->isObject()) r.fail("master no es un objeto");
+            else readFxArray(r, ms->get("chain"), d.master, 4);
         }
     }
 
@@ -442,6 +550,7 @@ bool projectFromJson(const std::string& text, ProjectData& out, std::string& err
                 ps.name = r.str(e, "name", 200);
                 ps.source = r.str(e, "source", 1000);
                 if (const Value* pv = e.get("params")) ps.params = readParams(r, *pv);
+                readFxArray(r, e.get("ins"), ps.ins, 2);
                 d.slots.push_back(std::move(ps));
             }
         }

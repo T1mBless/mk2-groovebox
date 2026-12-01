@@ -877,7 +877,7 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_exportWav(JNIEnv* env
     if (g.gb) g.gb->exportWav(w, loops);
 }
 
-// ---- M6 Mixer y FX (docs/m6-mixer-fx.md §4). Todas son de bloqueo corto (ctlMu del nucleo, sin esperas). ----
+// ---- M6.1 Mixer y FX (docs/m6.1-mixer-pro.md §3). Todas son de bloqueo corto (ctlMu del nucleo, sin esperas). ----
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetVol(JNIEnv*, jobject, jint slot, jfloat db) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->mixSetVol(slot, db);
@@ -888,10 +888,11 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetPan(JNIEnv*, jo
     if (g.gb) g.gb->mixSetPan(slot, pan);
 }
 
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetSend(JNIEnv*, jobject, jint slot, jint bus,
+// aux 0..3 = A..D; amount 0..1.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetSend(JNIEnv*, jobject, jint slot, jint aux,
                                                                       jfloat amount) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->mixSetSend(slot, bus, amount);
+    if (g.gb) g.gb->mixSetSend(slot, aux, amount);
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetSolo(JNIEnv*, jobject, jint slot, jboolean on) {
@@ -899,39 +900,59 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetSolo(JNIEnv*, j
     if (g.gb) g.gb->mixSetSolo(slot, on == JNI_TRUE);
 }
 
-// type: "off" | "delay" | "reverb" | "filter" | "vinyl" | "comp" (otro id: se ignora).
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetType(JNIEnv* env, jobject, jint unit, jstring type) {
+// band 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB (valores reales).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetEq(JNIEnv*, jobject, jint slot, jint band,
+                                                                    jfloat value) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->mixSetEq(slot, band, value);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_pgmSetVol(JNIEnv*, jobject, jint bank, jfloat db) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->pgmSetVol(bank, db);
+}
+
+// type: "off" | "eq" | "filter" | "comp" | "drive" | "chorus" | "delay" | "reverb" | "vinyl" (otro id: se ignora).
+// Si la reserva de 24 efectos esta llena no cambia nada y el aviso "FX FULL 24/24" sale por "message".
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetType(JNIEnv* env, jobject, jint chain, jint slot,
+                                                                     jstring type) {
     const std::string t = toStd(env, type);
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->fxSetTypeById(unit, t);
+    if (g.gb) g.gb->fxSetTypeById(chain, slot, t);
 }
 
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetParam(JNIEnv*, jobject, jint unit, jint index,
-                                                                      jfloat value) {
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetParam(JNIEnv*, jobject, jint chain, jint slot,
+                                                                      jint index, jfloat value) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->fxSetParam(unit, index, value);
+    if (g.gb) g.gb->fxSetParam(chain, slot, index, value);
 }
 
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetReturn(JNIEnv*, jobject, jint unit, jfloat db) {
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSwap(JNIEnv*, jobject, jint chain, jint a, jint b) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->fxSetReturn(unit, db);
+    if (g.gb) g.gb->fxSwap(chain, a, b);
 }
 
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSelectUnit(JNIEnv*, jobject, jint unit) {
+// aux 0..3 = retorno del AUX; 4 = vol master.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetReturn(JNIEnv*, jobject, jint aux, jfloat db) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->fxSelectUnit(unit);
+    if (g.gb) g.gb->fxSetReturn(aux, db);
 }
 
-// 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R. Sin motor: todo a 0.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSelect(JNIEnv*, jobject, jint chain, jint slot) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->fxSelect(chain, slot);
+}
+
+// 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu (0..1), fxUsed. Sin motor: 0.
 JNIEXPORT jfloatArray JNICALL Java_dev_mk2_groovebox_NativeBridge_mixerMeters(JNIEnv* env, jobject, jint bank) {
-    float m[22] = {};
+    float m[30] = {};
     {
         std::lock_guard<std::mutex> lk(g.mu);
         if (g.gb) g.gb->mixerMeters(bank, m);
     }
-    jfloatArray arr = env->NewFloatArray(22);
+    jfloatArray arr = env->NewFloatArray(30);
     if (!arr) return nullptr;
-    env->SetFloatArrayRegion(arr, 0, 22, m);
+    env->SetFloatArrayRegion(arr, 0, 30, m);
     return arr;
 }
 
@@ -1169,30 +1190,43 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
 
 
     {
-        // Mezclador y FX (M6): los 16 canales del banco visible y las 3 unidades. Los textos de los parametros y las
-        // etiquetas de los pasos salen del nucleo (fxParamName / fxParamText / fxParamSteps).
+        // Mezclador y FX (M6.1, contrato §3): los 16 canales del banco visible, el programa de ese banco, los 4 AUX, el
+        // master y el destino con foco de la pagina FX con TODOS los slots de su cadena. Los textos de los parametros y
+        // las etiquetas de los pasos salen del nucleo (fxParamName / fxParamText / fxParamSteps).
         const mk2::app::MixerStatus& x = s.mixer;
+        auto typeList = [](const mk2::FxType* t, int n) {
+            std::string o = "[";
+            for (int i = 0; i < n; ++i) o += (i ? "," : "") + jsonStr(mk2::fxTypeId(t[i]));
+            return o + "]";
+        };
         j += std::string(",\"mixer\":{\"anySolo\":") + jsonBool(x.anySolo);
-        j += ",\"fxUnit\":" + std::to_string(x.fxUnit);
+        j += ",\"fxUsed\":" + std::to_string(x.fxUsed) + ",\"fxMax\":" + std::to_string(x.fxMax);
         j += ",\"ch\":[";
         for (size_t i = 0; i < x.ch.size(); ++i) {
             const mk2::app::MixerChStatus& c = x.ch[i];
-            j += std::string(i ? "," : "") + "{\"vol\":" + jsonNum(c.vol) + ",\"pan\":" + jsonNum(c.pan) +
-                 ",\"sa\":" + jsonNum(c.sendA) + ",\"sb\":" + jsonNum(c.sendB) + ",\"solo\":" + jsonBool(c.solo) + "}";
+            j += std::string(i ? "," : "") + "{\"vol\":" + jsonNum(c.vol) + ",\"pan\":" + jsonNum(c.pan) + ",\"s\":[";
+            for (int a = 0; a < mk2::kAux; ++a) j += (a ? "," : "") + jsonNum(c.send[a]);
+            j += "],\"eq\":[" + jsonNum(c.eqLow) + "," + jsonNum(c.eqMid) + "," + jsonNum(c.eqHz) + "," + jsonNum(c.eqHigh) +
+                 "],\"solo\":" + jsonBool(c.solo) + ",\"ins\":" + typeList(c.ins, 2) + "}";
         }
-        j += "],\"fx\":[";
-        static const char* const kUnit[mk2::kFxUnits] = {"A", "B", "M"};
-        for (int u = 0; u < mk2::kFxUnits; ++u) {
-            const mk2::app::FxUnitStatus& f = x.fx[static_cast<size_t>(u)];
-            const mk2::FxType t = f.fx.type;
-            j += std::string(u ? "," : "") + "{\"unit\":" + jsonStr(kUnit[u]) + ",\"type\":" + jsonStr(mk2::fxTypeId(t)) +
-                 ",\"name\":" + jsonStr(mk2::fxTypeName(t)) + ",\"p\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + jsonNum(f.fx.p[i]);
+        j += "],\"pgm\":{\"bank\":" + std::to_string(x.pgmBank) + ",\"vol\":" + jsonNum(x.pgmVol) +
+             ",\"ins\":" + typeList(x.pgmIns, 2) + "},\"aux\":[";
+        for (size_t a = 0; a < x.aux.size(); ++a)
+            j += std::string(a ? "," : "") + "{\"ret\":" + jsonNum(x.aux[a].ret) + ",\"chain\":" + typeList(x.aux[a].chain, 3) + "}";
+        j += "],\"master\":{\"vol\":" + jsonNum(x.masterVol) + ",\"chain\":" + typeList(x.masterChain, 4) + "}";
+        j += ",\"sel\":{\"chain\":" + std::to_string(x.selChain) + ",\"slot\":" + std::to_string(x.selSlot) +
+             ",\"label\":" + jsonStr(x.selLabel) + ",\"vol\":" + jsonNum(x.selVol) + ",\"slots\":[";
+        for (size_t u = 0; u < x.selSlots.size(); ++u) {
+            const mk2::FxParams& f = x.selSlots[u];
+            const mk2::FxType t = f.type;
+            j += std::string(u ? "," : "") + "{\"type\":" + jsonStr(mk2::fxTypeId(t)) + ",\"name\":" + jsonStr(mk2::fxTypeName(t)) +
+                 ",\"p\":[";
+            for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + jsonNum(f.p[i]);
             j += "],\"pn\":[";
             for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + jsonStr(mk2::fxParamName(t, i));
             j += "],\"pv\":[";
             for (int i = 0; i < mk2::kFxParams; ++i)
-                j += (i ? "," : "") + jsonStr(t == mk2::FxType::Off ? std::string() : mk2::fxParamText(t, i, f.fx.p[i], s.bpm));
+                j += (i ? "," : "") + jsonStr(t == mk2::FxType::Off ? std::string() : mk2::fxParamText(t, i, f.p[i], s.bpm));
             j += "],\"steps\":[";
             for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + std::to_string(mk2::fxParamSteps(t, i));
             j += "],\"pl\":[";
@@ -1204,9 +1238,9 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
                          jsonStr(mk2::fxParamText(t, i, n > 1 ? static_cast<float>(k) / static_cast<float>(n - 1) : 0.0f, s.bpm));
                 j += "]";
             }
-            j += "],\"mix\":" + jsonNum(f.fx.mix) + ",\"ret\":" + jsonNum(f.ret) + "}";
+            j += "],\"mix\":" + jsonNum(f.mix) + "}";
         }
-        j += "]}";
+        j += "]}}";
     }
 
     j += ",\"audio\":{";

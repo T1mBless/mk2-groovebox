@@ -1,28 +1,33 @@
-// Efectos del mezclador (M6): DELAY, REVERB, FILTER, VINYL y COMP.
+// Efectos del mezclador (M6 / M6.1): DELAY, REVERB, FILTER, VINYL, COMP, EQ, CHORUS y DRIVE.
 //
-// Contrato: docs/m6-mixer-fx.md (secciones 2 y 3). Solo cabecera + fx.cpp; sin dependencias de plataforma.
+// Contrato: docs/m6-mixer-fx.md (§2) y docs/m6.1-mixer-pro.md (§1 y §2). Solo cabecera + fx.cpp; sin dependencias de
+// plataforma.
 //
-// FxUnit procesa audio estéreo intercalado. Todos los búferes se reservan en prepare(); process() no reserva,
-// no bloquea, no hace E/S ni lanza excepciones. El resultado NO depende de cómo se trocee el bloque: todos los
-// suavizados son por muestra y los recálculos de coeficientes usan un contador de muestras propio de la unidad.
+// Capas
+//   - FxEffect: un efecto concreto (una clase por tipo, todo su estado y sus búferes dentro). Se crea y se prepara en el
+//     hilo de CONTROL con fxCreate() (ahí se reserva toda su memoria, solo la que su tipo necesita). render() procesa un
+//     bloque entero (sin llamadas virtuales por muestra) y devuelve la señal 100 % húmeda en un búfer propio del efecto.
+//   - FxUnit: un slot de insert (lado audio). Tiene el efecto actual, mezcla dry/wet (`mix`) y el fundido de ~8 ms al
+//     cambiar de efecto (el viejo sale y el nuevo entra a la vez). El efecto viejo no se destruye en el hilo de audio: queda
+//     en `retired` y el Engine lo manda a la cola de basura que vacía collectGarbage().
+//   - FxChain: de 2 a 4 slots en serie. swap() reordena dos slots sin clics (dip de 4 ms + 4 ms de la parte húmeda).
+//   - Eq3: EQ fijo de 3 bandas (shelf grave, pico y shelf agudo) sin reservas; lo usan los canales de los pads y el efecto EQ.
 //
-// Modos:
-//   - envío (insert = false): salida = efecto * mix (100 % húmedo escalado por mix). Con tipo OFF la salida es
-//     silencio y no cuesta nada.
-//   - insert (insert = true): salida = entrada * (1 - mix) + efecto * mix. Con tipo OFF es un paso directo.
-// Cambio de tipo: fade out de ~8 ms del efecto actual, reinicio del estado del nuevo y fade in de ~8 ms.
+// process()/render() no reservan, no bloquean, no hacen E/S ni lanzan excepciones. El resultado NO depende del troceo del
+// bloque: todo el estado avanza por muestra y los recálculos de coeficientes usan un contador de muestras propio.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
-#include <vector>
 
 #include "mk2/engine/svf.hpp"
 
 namespace mk2 {
 
-enum class FxType : uint8_t { Off, Delay, Reverb, Filter, Vinyl, Comp };  // ids: off delay reverb filter vinyl comp
-constexpr int kFxUnits = 3;  // 0 = A, 1 = B, 2 = MASTER
+// Ids: off delay reverb filter vinyl comp eq chorus drive. Los seis primeros conservan el orden de M6.
+enum class FxType : uint8_t { Off, Delay, Reverb, Filter, Vinyl, Comp, Eq, Chorus, Drive };
+constexpr int kFxTypeCount = 9;
 constexpr int kFxParams = 4;
 
 struct FxParams {
@@ -31,13 +36,28 @@ struct FxParams {
     float mix = 1.0f;                                // 0..1
 };
 
-FxParams fxDefaults(FxType t);          // valores de arranque de cada tipo (mix = 1)
+FxParams fxDefaults(FxType t);          // valores de arranque de cada tipo (mix = 1; CHORUS 0,5)
 const char* fxTypeId(FxType t);         // "delay"...
 bool fxTypeFromId(const std::string& id, FxType& out);
 const char* fxTypeName(FxType t);       // "DELAY"... (LCD y tablet)
 const char* fxParamName(FxType t, int i);  // "TIME", "FDBK"... (maximo 5 caracteres; "" si no existe)
 std::string fxParamText(FxType t, int i, float v, double bpm);  // "1/8D", "45%", "2.4s", "LP"...
 int fxParamSteps(FxType t, int i);      // 0 = continuo; N = parametro escalonado de N valores
+
+// --- Cadenas (direcciones) ---
+constexpr int kChainPad0 = 0;      // 0..127: un canal por pad, 2 slots
+constexpr int kChainPgm0 = 128;    // 128..135: programa (banco), 2 slots
+constexpr int kChainAux0 = 136;    // 136..139: AUX A..D, 3 slots
+constexpr int kChainMaster = 140;  // MASTER, 4 slots
+constexpr int kChains = 141;
+constexpr int kFxMaxSlots = 4;
+constexpr int kFxPool = 24;        // slots ocupados (tipo != OFF) como maximo en todo el sistema
+inline int chainSlots(int chain) {
+    if (chain < 0 || chain >= kChains) return 0;
+    if (chain < kChainAux0) return 2;
+    if (chain < kChainMaster) return 3;
+    return 4;
+}
 
 // Contexto temporal de un bloque: tempo y posicion del cabezal para el LFO del FILTER.
 struct FxContext {
@@ -46,103 +66,142 @@ struct FxContext {
     double ticksPerSample = 0.0;  // avance de `tick` por muestra
 };
 
+// Frames maximos por llamada a FxEffect::render (FxUnit::process trocea lo que reciba).
+constexpr int kFxMaxFrames = 1024;
+
+class FxEffect {
+public:
+    FxEffect();
+    virtual ~FxEffect();
+    FxEffect(const FxEffect&) = delete;
+    FxEffect& operator=(const FxEffect&) = delete;
+    virtual FxType type() const = 0;
+    // Objetivos normalizados 0..1 (el efecto los suaviza por muestra).
+    virtual void setParams(const float p[kFxParams]) = 0;
+    // Borra el estado interno (colas, filtros); conserva los parametros.
+    virtual void reset() = 0;
+    // true si genera senal sin entrada (VINYL): un AUX con uno nunca se duerme por silencio.
+    virtual bool generator() const { return false; }
+    // Procesa `frames` (<= kFxMaxFrames) frames estereo intercalados y devuelve la salida 100 % humeda (sin mix), acotada
+    // suavemente a +-1,5 (el EQ no). El puntero es de un búfer interno, valido hasta la siguiente llamada.
+    virtual const float* render(const float* in, int frames, const FxContext& ctx) = 0;
+};
+
+// Crea un efecto preparado con esos parametros (HILO DE CONTROL: reserva memoria). nullptr si p.type == Off.
+std::unique_ptr<FxEffect> fxCreate(const FxParams& p, int sampleRate);
+// Efectos vivos ahora mismo (diagnostico y pruebas de memoria).
+int fxEffectsAlive();
+
+// Un slot de insert. Todos los slots son inserts: salida = entrada * (1 - mix) + efecto * mix. Sin efecto, paso directo.
 class FxUnit {
 public:
     FxUnit();
-    // Con el audio detenido: reserva todos los búferes y deja la unidad en OFF y silenciosa.
-    void prepare(int sampleRate, int maxBlockFrames);
-    void setInsert(bool insert) { insert_ = insert; }
-    bool insert() const { return insert_; }
-    // Hilo de audio (o con el audio parado). `immediate` salta el fade del cambio de tipo.
+    // Con el audio detenido: frecuencia de muestreo (suavizados y fundidos). No reserva.
+    void prepare(int sampleRate);
+    // --- Hilo de audio (o con el audio parado) ---
+    // Instala un efecto nuevo (o nullptr = OFF). Con `immediate` sin fundido; si no, el viejo sale y el nuevo entra en ~8 ms.
+    void install(std::unique_ptr<FxEffect> eff, const FxParams& p, bool immediate = false);
+    // Cambia solo los parametros del efecto actual (mismo tipo) y el mix. No reserva.
+    void update(const FxParams& p);
+    // Efecto viejo ya apagado, para la cola de basura (nullptr si no hay). Lo recoge el Engine tras cada llamada.
+    std::unique_ptr<FxEffect> takeRetired() { return std::move(retired_); }
+    bool hasRetired() const { return retired_ != nullptr; }
+    void restoreRetired(std::unique_ptr<FxEffect>&& e) { retired_ = std::move(e); }  // si la cola de basura no lo admitio
+    // --- Comodidad (control / pruebas): crea el efecto aqui si el tipo cambia. Reserva memoria. ---
     void setParams(const FxParams& p, bool immediate = false);
-    // Borra el estado interno del efecto actual (colas, filtros); conserva los parametros.
+    // Borra el estado del efecto actual.
     void reset();
-    // Tipo que suena ahora (durante un cambio sigue siendo el antiguo hasta acabar el fade out).
-    FxType type() const { return type_; }
-    // true si hay algo que procesar (tipo != OFF o un cambio en curso).
-    bool active() const { return prepared_ && (type_ != FxType::Off || switching_); }
-    // Procesa `frames` frames estéreo intercalados. `in` y `out` pueden ser el mismo puntero.
+    // Termina de golpe los fundidos pendientes (para un slot que no se procesaba: no hay nada que suavizar).
+    void settle();
+    // Con el audio parado: quita todo (destruye los efectos aqui) y deja el slot en OFF con mix 1.
+    void clear();
+    // Tipo que suena ahora (durante un cambio sigue siendo el nuevo).
+    FxType type() const { return cur_ ? cur_->type() : FxType::Off; }
+    // true si hay algo que procesar (un efecto o uno saliendo).
+    bool active() const { return cur_ || old_; }
+    bool generator() const { return cur_ && cur_->generator(); }
+    // Procesa `frames` frames estereo intercalados. `in` y `out` pueden ser el mismo puntero.
+    // gain0/gainStep: ganancia extra del mix (para swap de la cadena): g(i) = gain0 + gainStep * i.
+    void process(const float* in, float* out, int frames, const FxContext& ctx, float gain0 = 1.0f, float gainStep = 0.0f);
+    // Intercambia todo el contenido con otro slot (solo la cadena, entre muestras).
+    void exchange(FxUnit& o);
+
+private:
+    std::unique_ptr<FxEffect> cur_, old_, retired_;
+    float mixTgt_ = 1.0f, mixCur_ = 1.0f;
+    float fn_ = 1.0f;      // peso del efecto actual (fundido de entrada)
+    float fo_ = 0.0f;      // peso del efecto viejo (fundido de salida)
+    float fadeStep_ = 1.0f / 384.0f;
+    float pCoef_ = 0.001f;
+    int rate_ = 48000;
+};
+
+// Cadena de 2 a 4 slots en serie.
+class FxChain {
+public:
+    FxChain() = default;
+    void prepare(int sampleRate, int slots);
+    int slots() const { return slots_; }
+    FxUnit& unit(int i) { return units_[i]; }
+    const FxUnit& unit(int i) const { return units_[i]; }
+    bool active() const {
+        for (int i = 0; i < slots_; ++i)
+            if (units_[i].active()) return true;
+        return swapPending_;
+    }
+    bool generator() const {
+        for (int i = 0; i < slots_; ++i)
+            if (units_[i].generator()) return true;
+        return false;
+    }
+    // Termina de golpe fundidos y swaps pendientes (cadena que no se procesaba).
+    void settle();
+    // Pide intercambiar los slots a y b (hilo de audio): ambos atenuan su parte humeda 4 ms, se intercambian y vuelven en 4 ms.
+    void requestSwap(int a, int b);
+    // `in` y `out` pueden ser el mismo puntero.
     void process(const float* in, float* out, int frames, const FxContext& ctx);
 
 private:
-    static constexpr int kCtlPeriod = 16;  // muestras entre recalculos de coeficientes
-    static constexpr int kRevLines = 8;
-
-    void setupType(FxType t);
-    void updateCtl(const FxContext& ctx, double tick);
-    inline void tickDelay(float l, float r, float& wl, float& wr);
-    inline void tickReverb(float l, float r, float& wl, float& wr);
-    inline void tickFilter(float l, float r, float& wl, float& wr);
-    inline void tickVinyl(float l, float r, float& wl, float& wr);
-    inline void tickComp(float l, float r, float& wl, float& wr);
-
-    bool prepared_ = false;
-    bool insert_ = false;
+    void processRaw(const float* in, float* out, int frames, const FxContext& ctx, float g0, float gStep);
+    FxUnit units_[kFxMaxSlots];
+    int slots_ = 2;
     int rate_ = 48000;
-    float rateF_ = 48000.0f;
-    uint32_t rng_ = 0x2545F491u;
+    bool swapPending_ = false;
+    int swapA_ = 0, swapB_ = 1;
+    int swapPhase_ = 0;     // 1 = bajando, 2 = subiendo
+    int swapLeft_ = 0;      // muestras que faltan de la fase
+    int swapLen_ = 192;     // 4 ms
+};
 
-    // Parametros
-    FxType type_ = FxType::Off;
-    FxType pendingType_ = FxType::Off;
-    bool switching_ = false;       // fade out en curso hacia pendingType_
-    FxParams pend_;                // parametros del tipo pendiente
-    float tgt_[kFxParams] = {};    // objetivo normalizado del tipo actual
-    float cur_[kFxParams] = {};    // valor suavizado
-    float mixTgt_ = 1.0f, mixCur_ = 1.0f;
-    float fade_ = 0.0f;            // 0..1 (ganancia de fade del efecto)
-    float fadeStep_ = 0.0f;
-    float pCoef_ = 0.0f;           // suavizado de parametros (~10 ms)
-    int ctlLeft_ = 0;
+// EQ de 3 bandas: LOW shelf de 100 Hz (+-15 dB), MID pico (200 Hz..8 kHz, Q 0,9, +-15 dB), HIGH shelf de 8 kHz (+-15 dB).
+// Suaviza las ganancias y la frecuencia por muestra (contador propio de 16 muestras, independiente del troceo). Con las
+// tres bandas en 0 dB (y asentadas) process() no hace nada. Sin reservas.
+class Eq3 {
+public:
+    static constexpr float kMaxDb = 15.0f;
+    static constexpr float kLowHz = 100.0f;
+    static constexpr float kHighHz = 8000.0f;
+    static constexpr float kMidQ = 0.9f;
+    void prepare(int sampleRate);
+    void reset();  // borra los estados de los filtros (no los objetivos)
+    // Objetivos (se limitan al rango). Con `snap` los valores actuales saltan al objetivo.
+    void setTargets(float lowDb, float midDb, float midHz, float highDb, bool snap = false);
+    // true si alguna banda no esta plana (objetivo o valor actual != 0 dB).
+    bool active() const { return on_[0] | on_[1] | on_[2]; }
+    void process(float* buf, int frames);  // estereo intercalado, in situ
 
-    // --- DELAY ---
-    std::vector<float> dBuf_[2];
-    int dSize_ = 0, dW_ = 0;
-    float dTime_ = 1.0f;           // retardo suavizado en muestras
-    float dTimeTgt_ = 1.0f;
-    bool dTimeInit_ = false;
-    float dGlide_ = 0.0f;
-    float dFb_ = 0.0f, dLpA_ = 1.0f, dPing_ = 0.0f;
-    float dLp_[2] = {0, 0};
-
-    // --- REVERB ---
-    std::vector<float> rBuf_;      // todas las lineas seguidas
-    int rOff_[kRevLines] = {}, rSize_[kRevLines] = {}, rW_[kRevLines] = {};
-    float rLen_[kRevLines] = {};   // retardo nominal (muestras)
-    float rPh_[kRevLines] = {}, rInc_[kRevLines] = {};
-    float rDepth_ = 0.0f;
-    float rG_[kRevLines] = {}, rLp_[kRevLines] = {};
-    float rDamp_ = 0.0f, rWidth_ = 0.0f;
-    std::vector<float> pdBuf_;
-    int pdSize_ = 0, pdW_ = 0;
-    float pdTime_ = 0.0f, pdTgt_ = 0.0f;
-    std::vector<float> apBuf_[2];
-    int apSize_[2] = {}, apW_[2] = {};
-    float rDc_[2] = {0, 0};
-
-    // --- FILTER ---
-    SvfCoef fC_;
-    SvfState fS_[2];
-    FilterType fType_ = FilterType::LP;
-    float fLfoPer_ = 0.0f;         // periodo en ticks (0 = sin LFO)
-
-    // --- VINYL ---
-    std::vector<float> vBuf_[2];
-    int vSize_ = 0, vW_ = 0;
-    float vWowPh_ = 0.0f, vFlutPh_ = 0.0f, vWowInc_ = 0.0f, vFlutInc_ = 0.0f;
-    float vWowD_ = 0.0f, vFlutD_ = 0.0f;
-    uint32_t vThr_ = 0;            // umbral de 32 bits de un evento de crackle por muestra
-    float vAmp_ = 0.0f;
-    float vCr_[2] = {0, 0};
-    float vHissLp_[2] = {0, 0}, vRumLp_[2] = {0, 0};
-    float vRumA_ = 0.0f, vHissA_ = 0.0f;
-    SvfCoef vHpC_, vLpC_;
-    SvfState vHp_[2], vLp_[2];
-    float vAge_ = 0.0f, vSatK_ = 1.0f, vCompThr_ = 0.0f, vCompSlope_ = 0.0f, vEnv_ = 0.0f;
-
-    // --- COMP ---
-    float cThrDb_ = 0.0f, cSlope_ = 0.0f, cMakeup_ = 1.0f;
-    float cAtk_ = 0.0f, cRel_ = 0.0f, cEnv_ = 0.0f;
+private:
+    void recalc(int band);
+    void refreshOn();
+    static constexpr int kCtl = 16;
+    int rate_ = 48000;
+    float tgtDb_[3] = {0, 0, 0}, curDb_[3] = {0, 0, 0};
+    float tgtHz_ = 1000.0f, curHz_ = 1000.0f;
+    bool on_[3] = {false, false, false};
+    float c_[3][5] = {};   // b0 b1 b2 a1 a2 (normalizados)
+    float z_[3][2][2] = {};  // [banda][canal][z1, z2]
+    float coef_ = 0.01f;
+    int ctl_ = 0;
 };
 
 }  // namespace mk2

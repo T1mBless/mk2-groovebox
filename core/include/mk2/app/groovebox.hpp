@@ -232,23 +232,34 @@ struct SeqStatus {
     std::string exportPath;                // ruta del ultimo WAV exportado ("" = ninguno)
 };
 
-// Mezclador y FX (M6; ver docs/m6-mixer-fx.md). `ch` = los 16 pads del banco visible.
+// Mezclador y FX (M6.1; ver docs/m6.1-mixer-pro.md). `ch` = los 16 pads del banco visible.
 struct MixerChStatus {
     float vol = 0.0f;   // PadParams::gainDb
     float pan = 0.0f;   // -1..1
-    float sendA = 0.0f, sendB = 0.0f;  // 0..1
+    float send[kAux] = {0.0f, 0.0f, 0.0f, 0.0f};  // envios A..D, 0..1
+    float eqLow = 0.0f, eqMid = 0.0f, eqHz = 1000.0f, eqHigh = 0.0f;  // dB, dB, Hz, dB
     bool solo = false;
+    FxType ins[2] = {FxType::Off, FxType::Off};  // tipos de los 2 inserts del pad
 };
-struct FxUnitStatus {
-    int unit = 0;                      // 0 = A, 1 = B, 2 = MASTER
-    FxParams fx;                       // tipo, p[4] y mix
-    float ret = 0.0f;                  // A/B: retorno en dB (-60..+6); MASTER: vol master (dB)
+struct MixerAuxStatus {
+    float ret = 0.0f;                  // retorno en dB (-60..+6)
+    FxType chain[3] = {FxType::Off, FxType::Off, FxType::Off};
 };
 struct MixerStatus {
     bool anySolo = false;
-    int fxUnit = 0;                    // unidad que muestra la pagina FX
+    int fxUsed = 0, fxMax = kFxPool;   // slots de efecto ocupados / reserva
     std::array<MixerChStatus, 16> ch{};
-    std::array<FxUnitStatus, kFxUnits> fx{};
+    int pgmBank = 0;                   // programa del banco visible
+    float pgmVol = 0.0f;               // dB
+    FxType pgmIns[2] = {FxType::Off, FxType::Off};
+    std::array<MixerAuxStatus, kAux> aux{};
+    float masterVol = 0.0f;            // dB (= volumeDb)
+    FxType masterChain[4] = {FxType::Off, FxType::Off, FxType::Off, FxType::Off};
+    // Destino con foco en la pagina FX (el MK2 y la tablet lo comparten)
+    int selChain = kChainAux0, selSlot = 0;
+    std::string selLabel;              // "AUX A", "PAD A01", "PGM A", "MASTER"
+    float selVol = 0.0f;               // vol / retorno del destino, dB
+    std::vector<FxParams> selSlots;    // TODOS los slots de la cadena (tambien los vacios)
 };
 
 struct GrooveboxStatus {
@@ -435,20 +446,25 @@ public:
     void pressEnter();                                       // "enter" del campo con foco
     void toggleSlotMute(int slot);                           // slot absoluto
 
-    // --- Mezclador y FX (M6-B; pagina MIXER y FX; cualquier hilo salvo el de audio) ---
+    // --- Mezclador y FX (M6.1-B; paginas MIXER y FX; cualquier hilo salvo el de audio) ---
     // Los cambios de pad van por el mismo camino que PROGRAM (proyecto, dirty y autosave se comportan igual).
+    // Cadenas: pad 0..127, programa 128..135, AUX 136..139, MASTER 140 (fx.hpp: kChain*).
     void mixSetVol(int slot, float db);                      // -60..+6
     void mixSetPan(int slot, float pan);                     // -1..1
-    void mixSetSend(int slot, int bus, float amount);        // bus 0 = A, 1 = B; 0..1
+    void mixSetSend(int slot, int aux, float amount);        // aux 0..3 = A..D; 0..1
+    void mixSetEq(int slot, int band, float value);          // band 0 = LOW dB, 1 = MID dB, 2 = MID Hz (200..8000), 3 = HIGH dB
     void mixSetSolo(int slot, bool on);                      // el solo no se guarda en el proyecto
-    // Unidad 0 = A, 1 = B, 2 = MASTER. fxSetType carga fxDefaults(type) conservando el mix.
-    void fxSetType(int unit, FxType type);
-    bool fxSetTypeById(int unit, const std::string& id);     // "off" .. "comp"
-    void fxSetParam(int unit, int index, float value);       // index 0..3 = p, 4 = mix; value 0..1
-    void fxSetReturn(int unit, float db);                    // 0/1 = retorno del bus (-60..+6); 2 = vol master (-40..+6)
-    void fxSelectUnit(int unit);                             // unidad con foco en la pagina FX
-    // 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R (seguro desde cualquier hilo).
-    void mixerMeters(int bank, float* out22) const;
+    void pgmSetVol(int bank, float db);                      // vol del programa (banco), -60..+6
+    // fxSetType carga fxDefaults(type) (conserva el mix si el slot no estaba en OFF). Devuelve false (y avisa "FX FULL
+    // 24/24") si la reserva esta llena o la direccion no vale; no cambia nada.
+    bool fxSetType(int chain, int slot, FxType type);
+    bool fxSetTypeById(int chain, int slot, const std::string& id);  // "off" .. "vinyl"
+    void fxSetParam(int chain, int slot, int index, float value);    // index 0..3 = p, 4 = mix; value 0..1
+    void fxSwap(int chain, int a, int b);                    // reordena dos slots de la cadena
+    void fxSetReturn(int aux, float db);                     // 0..3 = retorno del AUX (-60..+6); 4 = vol master (-40..+6)
+    void fxSelect(int chain, int slot);                      // destino con foco en la pagina FX (sincroniza MK2 y tablet)
+    // 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu (0..1), fxUsed.
+    void mixerMeters(int bank, float* out30) const;
     void setLcdPalette(int palette);                         // 0 verde, 1 ambar, 2 azul
     void selectSlot(int slot);                               // selecciona sin sonar
     PageView page() const;

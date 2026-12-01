@@ -210,23 +210,29 @@ object NativeBridge {
     /** [what] = "seq" (la secuencia activa x [loops], 1..16) o "song"; render offline en el nucleo, 2 s de cola. */
     external fun exportWav(what: String, loops: Int)
 
-    // M6 Mixer y FX (docs/m6-mixer-fx.md §4). implementado en jni_bridge.cpp (M6-B)
+    // M6.1 Mixer tipo MPC (docs/m6.1-mixer-pro.md §3). implementado en jni_bridge.cpp (M6.1-B)
     /** Vol del pad en dB (-60..+6). */
     external fun mixSetVol(slot: Int, db: Float)
     /** Pan -1..1. */
     external fun mixSetPan(slot: Int, pan: Float)
-    /** [bus] 0 = A, 1 = B; [amount] 0..1. */
-    external fun mixSetSend(slot: Int, bus: Int, amount: Float)
+    /** [aux] 0..3 = A..D; [amount] 0..1. */
+    external fun mixSetSend(slot: Int, aux: Int, amount: Float)
     external fun mixSetSolo(slot: Int, on: Boolean)
-    /** [unit] 0 A, 1 B, 2 MST; [type] "off"|"delay"|"reverb"|"filter"|"vinyl"|"comp". */
-    external fun fxSetType(unit: Int, type: String)
+    /** [band] 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB (valores reales, no normalizados). */
+    external fun mixSetEq(slot: Int, band: Int, value: Float)
+    /** Vol del programa (banco 0..7) en dB. */
+    external fun pgmSetVol(bank: Int, db: Float)
+    /** [chain] 0..127 pad, 128..135 programa, 136..139 AUX, 140 MASTER; [type] "off"|"eq"|"filter"|"comp"|"drive"|"chorus"|"delay"|"reverb"|"vinyl". El aviso FX FULL sale en "message". */
+    external fun fxSetType(chain: Int, slot: Int, type: String)
     /** [index] 0..3 = p, 4 = mix; [value] 0..1. */
-    external fun fxSetParam(unit: Int, index: Int, value: Float)
-    /** [unit] 0/1 = retorno del bus; 2 = vol master (dB). */
-    external fun fxSetReturn(unit: Int, db: Float)
-    /** Unidad de FX que muestra la página FX (0 A, 1 B, 2 MST). */
-    external fun fxSelectUnit(unit: Int)
-    /** 22 valores lineales: 16 pads del banco, A L/R, B L/R, MST L/R. */
+    external fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float)
+    /** Intercambia dos slots de la cadena. */
+    external fun fxSwap(chain: Int, a: Int, b: Int)
+    /** [aux] 0..3 = retorno del AUX; 4 = vol master (dB). */
+    external fun fxSetReturn(aux: Int, db: Float)
+    /** Cadena y slot con foco en la página FX (sincroniza MK2 y tablet). */
+    external fun fxSelect(chain: Int, slot: Int)
+    /** 30 valores: 16 pads del banco, AUX A..D L/R (8), PGM del banco L/R (2), MASTER L/R (2), cpu, fxUsed. */
     external fun mixerMeters(bank: Int): FloatArray
 
     /** Estado completo en JSON (ver jni_bridge.cpp). */

@@ -35,13 +35,17 @@
 //   - Edicion de eventos de la secuencia activa por la cola de comandos (sin reservas): cada edicion o grupo de
 //     ediciones separadas menos de 500 ms (reloj de muestras) comparte UN snapshot de undo.
 //
-// Mezclador y FX (M6)
-//   - Las voces del Sampler acumulan en 3 buses estereo (dry, send A, send B; post-fader y post-pan). Cada trozo de
-//     process() (entre eventos, como arriba) se mezcla asi: renderBuses -> FX A y FX B (envio: salida = efecto * mix)
-//     -> dry + retorno A + retorno B -> FX MASTER (insert) -> metronomo -> vol master + soft-clip (Sampler::finishMix).
-//     La preescucha se suma despues y no pasa por FX. Los FX procesan cada trozo por separado, pero todo su estado
-//     avanza por muestra, asi que la salida es la misma sea cual sea el troceo del callback.
-//   - Un bus sin envios activos con la salida < -90 dB durante 2 s no procesa; un FX en OFF no cuesta nada.
+// Mezclador y FX (M6 / M6.1; contrato docs/m6.1-mixer-pro.md)
+//   - Cada trozo de process() (entre eventos, como arriba, de hasta 1024 frames) se mezcla asi: Sampler::renderBuses
+//     (voces y canales de los pads: EQ -> 2 inserts -> vol/pan) -> buses de PROGRAMA (8, vol + 2 inserts; sin inserts y a
+//     0 dB el banco suma directo en master) y buses de envio AUX A..D (cadena de 3 slots + retorno) -> master -> cadena
+//     MASTER (4 slots) -> metronomo -> vol master + soft-clip (Sampler::finishMix). La preescucha se suma despues y no
+//     pasa por FX. Todo el estado de los FX avanza por muestra, asi que la salida es la misma sea cual sea el troceo.
+//   - Un AUX o programa con efectos, sin envios activos y con la salida < -90 dB durante 2 s no procesa; un slot en OFF
+//     no cuesta nada.
+//   - Memoria de los efectos bajo demanda: setFx crea el efecto ya preparado EN EL HILO DE CONTROL y lo pasa por la cola
+//     de comandos; el hilo de audio lo intercambia con un fundido de ~8 ms y devuelve el viejo por una cola de basura que
+//     libera collectGarbage() (mismo patron que Sampler::setSample). El hilo de audio nunca reserva ni libera memoria.
 //
 // Grabación: tick = tickPos(en el instante del golpe) - latComp, ver readme. El instante se
 // extrapola con el tempo actual desde la muestra en que se ejecuta el comando.
@@ -234,21 +238,34 @@ public:
     void setLatencyCompensationMs(double ms);
     void allNotesOff();
 
-    // --- Mezclador y FX (M6; por la cola de comandos, seguros desde cualquier hilo de control) ---
-    // unit: 0 = FX A, 1 = FX B (envios), 2 = FX MASTER (insert). Los parametros se limitan a su rango.
-    void setFx(int unit, const FxParams& params);
-    FxParams fx(int unit) const;  // copia del lado de control (lo ultimo pedido con setFx)
-    // Retorno del bus 0 (A) o 1 (B) en dB (-60..+6; -60 = silencio).
-    void setBusReturnDb(int bus, float db);
-    float busReturnDb(int bus) const;
+    // --- Mezclador y FX (M6.1; por la cola de comandos, seguros desde cualquier hilo de control) ---
+    // Cadenas: pad 0..127 (2 slots), programa 128..135 (2), AUX 136..139 (3), MASTER 140 (4); ver fx.hpp (kChain*).
+    // setFx: false si la direccion no es valida, si el tipo pasa de OFF a otro y ya hay kFxPool slots ocupados, o si la
+    // cola de comandos/basura esta llena (en todos esos casos no cambia nada). Los parametros se limitan a su rango.
+    // Un cambio de tipo crea el efecto aqui (reserva memoria); un cambio solo de parametros o de mix no reserva.
+    bool setFx(int chain, int slot, const FxParams& params);
+    FxParams fx(int chain, int slot) const;  // copia del lado de control (lo ultimo pedido con setFx)
+    // Reordena dos slots de la cadena sin cortes audibles (la parte humeda de ambos baja 4 ms y vuelve 4 ms). false si
+    // la direccion no es valida o los slots coinciden.
+    bool swapFx(int chain, int slotA, int slotB);
+    int fxUsed() const;  // slots ocupados (tipo != OFF), 0..kFxPool
+    // Retorno del AUX (0..3) en dB (-60..+6; -60 = silencio) y vol del programa (banco 0..7) en dB (-60..+6).
+    void setAuxReturnDb(int aux, float db);
+    float auxReturnDb(int aux) const;
+    void setProgramVolDb(int bank, float db);
+    float programVolDb(int bank) const;
+    // Libera, en el hilo que llama, los efectos que el hilo de audio ya solto (cola de basura de setFx/swap).
+    void collectGarbage();
     // Medidores (lineales, legibles desde cualquier hilo, caida de ~20 dB/s, actualizados una vez por callback).
-    // slotMeter: pico post-fader del pad. fxMeter: salida de A y B (tras el retorno) y de MASTER (salida final tras
-    // el vol master y el soft-clip); ch 0 = L, 1 = R.
+    // slotMeter: pico post-fader del pad. auxMeter: salida del AUX tras el retorno. programMeter: salida del programa
+    // tras su vol (con el programa en suma directa es el maximo de los slotMeter de sus 16 pads, igual en L y R).
+    // masterMeter: salida final tras vol master y soft-clip. ch 0 = L, 1 = R.
     float slotMeter(int slot) const { return sampler_.slotMeter(slot); }
-    float fxMeter(int unit, int ch) const {
-        if (unit < 0 || unit >= kFxUnits || ch < 0 || ch > 1) return 0.0f;
-        return sFxMeter_[static_cast<size_t>(unit * 2 + ch)].load(std::memory_order_relaxed);
-    }
+    float auxMeter(int aux, int ch) const;
+    float programMeter(int bank, int ch) const;
+    float masterMeter(int ch) const;
+    // Fraccion del tiempo del callback (frames / frecuencia) que usa process(), suavizada (1 = tiempo real justo).
+    float cpuLoad() const { return sCpu_.load(std::memory_order_relaxed); }
 
     // Mute por slot (tiempo real, por la cola de comandos): un slot silenciado no suena ni en vivo,
     // ni desde la secuencia, ni con repeat, y sus golpes en vivo no se graban.
@@ -341,7 +358,7 @@ private:
         PadDown, PadUp, PadPressure, Play, PlayFromStart, Stop, StopRewind, Arm, Tempo, Length,
         Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
         SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
-        EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxSet, BusRet
+        EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -355,7 +372,8 @@ private:
         uint32_t u = 0, u2 = 0;
         int64_t t = 0;   // timestamp (pads)
         double d = 0.0;
-        FxParams fx;     // FxSet
+        FxParams fx;     // FxInstall, FxUpdate (i = cadena, i2 = slot; FxSwap: i2/i3 = slots; AuxRet/PgmVol: i = indice, d = dB)
+        FxEffect* eff = nullptr;  // FxInstall: efecto nuevo ya creado (lo posee el comando; nullptr = OFF)
     };
     struct BlockCmd {
         Cmd c;
@@ -396,6 +414,12 @@ private:
     void renderSegment(float* out, int n);
     void renderChunk(float* out, int n, double lfoTick);
     void prepareFx();
+    void drainRetired(FxUnit& u);
+    void wakeChain(int chain) {  // un cambio en la cadena despierta su AUX / programa dormido
+        if (chain >= kChainAux0 && chain < kChainMaster) auxIdle_[chain - kChainAux0] = 0;
+        else if (chain >= kChainPgm0 && chain < kChainAux0) pgmIdle_[chain - kChainPgm0] = 0;
+    }
+    void drainFxGarbageLocked();
     bool recordEvent(int slot, uint8_t vel, const HitMods& mods, uint32_t tick, uint32_t dur, int* idxOut);
     uint32_t quantizeTick(double rawTick) const;
     void snapshotUndo();  // guarda la secuencia actual en la pila de undo y vacia la de redo
@@ -461,8 +485,12 @@ private:
     // Control
     mutable std::mutex ctlMutex_;
     SpscQueue<Cmd, kCmdCap> cmdQ_;
-    FxParams fxCtl_[kFxUnits];      // copia del lado de control (protegida por ctlMutex_)
-    float retDbCtl_[2] = {0.0f, 0.0f};
+    static constexpr size_t kFxGarbageCap = 512;
+    FxParams fxCtl_[kChains][kFxMaxSlots];  // copia del lado de control (protegida por ctlMutex_)
+    int fxUsedCtl_ = 0;
+    size_t fxGarbagePending_ = 0;    // efectos que acabaran en la cola de basura (protegido por ctlMutex_)
+    float auxRetDbCtl_[kAux] = {};
+    float pgmVolDbCtl_[kBanks] = {};
     int64_t tapLastNs_ = 0;  // estado de tapTempo, protegido por ctlMutex_
     bool tapHasLast_ = false;
     int64_t tapIntervals_[4] = {};
@@ -583,16 +611,23 @@ private:
     std::array<std::atomic<uint64_t>, 2> sMute_{};
 
     // Mezclador y FX (hilo de audio)
-    static constexpr int kMixChunk = 1024;  // frames por pasada de FX (buses preasignados)
-    FxUnit fx_[kFxUnits];
-    std::unique_ptr<float[]> mixBuf_;       // 4 buses estereo: sendA, sendB, retA, retB
-    float retCur_[2] = {1.0f, 1.0f}, retTgt_[2] = {1.0f, 1.0f};
+    static constexpr int kMixChunk = kMixFrames;  // frames por pasada de FX (buses preasignados)
+    std::unique_ptr<FxChain[]> chains_;     // kChains cadenas (pads, programas, AUX, MASTER)
+    SpscQueue<std::unique_ptr<FxEffect>, kFxGarbageCap> fxGarbage_;  // audio -> control
+    std::unique_ptr<float[]> mixBuf_;       // 4 buses AUX + 8 buses de programa (estereo intercalado)
+    float auxCur_[kAux], auxTgt_[kAux];     // retornos AUX (lineal)
+    float pgmCur_[kBanks], pgmTgt_[kBanks]; // vol de los programas (lineal)
     float retStep_ = 1.0f / 240.0f;
-    int busIdle_[2] = {0, 0};               // muestras seguidas sin envio y con salida < -90 dB
+    int auxIdle_[kAux] = {};                // muestras seguidas sin envio y con salida < -90 dB
+    int pgmIdle_[kBanks] = {};
     double fxFreeTick_ = 0.0;               // reloj del LFO con el transporte parado
-    float fxPk_[kFxUnits * 2] = {};         // picos del callback actual
-    float fxMeterVal_[kFxUnits * 2] = {};
-    std::array<std::atomic<float>, kFxUnits * 2> sFxMeter_{};
+    static constexpr int kMeters = kAux * 2 + kBanks * 2 + 2;  // AUX L/R, PGM L/R, MASTER L/R
+    float mtrPk_[kMeters] = {};             // picos del callback actual
+    float mtrVal_[kMeters] = {};
+    std::array<std::atomic<float>, kMeters> sMeter_{};
+    std::array<std::atomic<bool>, kBanks> sPgmDirect_{};
+    std::atomic<float> sCpu_{0.0f};
+    float cpuSmooth_ = 0.0f;
 
     Hook hook_ = nullptr;
     void* hookCtx_ = nullptr;

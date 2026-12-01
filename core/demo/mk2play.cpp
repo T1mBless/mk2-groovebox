@@ -338,6 +338,7 @@ int main(int argc, char** argv) {
     gb.detachController();
     transport.close();
     gb.engine().sampler().collectGarbage();
+    gb.engine().collectGarbage();
     g_done = true;
     return 0;
 }
