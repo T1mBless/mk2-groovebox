@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -24,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -65,18 +67,29 @@ import kotlin.math.roundToInt
  * Gestos: la rejilla es un único `pointerInput` multitáctil; cada dedo manda `beatFxPad(pad, true)` al bajar y
  * `beatFxPad(pad, false)` al subir (con cuenta por pad: dos dedos en el mismo pad solo mandan un down y un up). Al salir de la
  * pantalla o cancelarse el gesto se sueltan los pads que queden pulsados. La tira manda `beatFxSetCtl(x, true)` cada
- * ~15 ms mientras se toca y `beatFxSetCtl(x, false)` al soltar. Los índices de `active`, `pending` y `held` son de pad (0..15).
+ * ~15 ms mientras se toca y `beatFxSetCtl(x, false)` al soltar.
+ *
+ * Páginas (M8): los chips P1/P2 eligen la rejilla mostrada; la página 2 manda `beatFxPad2` (pad 1 OFF, pad 2 DJFX LOOPER, el
+ * resto vacíos). Con SHIFT mantenido en el MK2 el núcleo informa `page = 2` y la pantalla la sigue. Un pad se suelta en la
+ * página en que se pulsó. `active` y `pending` son ids de efecto (0..16; en la página 1 id = pad, 16 = LOOPER); `held` usa
+ * 0..15 para la página 1 y 16..31 (pad + 16) para la 2. Con el LOOPER activo aparecen los chips de longitud (1/16 … BAR) y la
+ * tira se llama SPEED, con marcas −2 / 0 / 1× / +2.
  */
 @Composable
 fun BeatFxScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
     val fx = ui.core.beatFx
+    val userPage = remember { mutableIntStateOf(1) }
+    val page = if (fx.page == 2) 2 else userPage.intValue // SHIFT en el MK2 manda
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-        BeatPadGrid(ui, fx, Modifier.weight(1f).fillMaxHeight())
-        SidePanel(ui, fx, Modifier.width(400.dp).fillMaxHeight())
+        BeatPadGrid(ui, fx, page, Modifier.weight(1f).fillMaxHeight())
+        SidePanel(ui, fx, page, { userPage.intValue = it }, Modifier.width(400.dp).fillMaxHeight())
     }
 }
 
-/** Color de cada familia (`fam` 0..7): OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI. Saturados, sobre pad oscuro. */
+/**
+ * Color de cada familia (`fam` 0..8): OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI, LOOP (página 2). Saturados, sobre
+ * pad oscuro.
+ */
 internal val BeatFxFamilyColors = listOf(
     Color(0xFFC9CDD2), // 0 OFF: gris claro
     Color(0xFFFF6B4A), // 1 REPEAT: coral
@@ -86,9 +99,10 @@ internal val BeatFxFamilyColors = listOf(
     Color(0xFF9B8CFF), // 5 FILTRO: violeta
     Color(0xFFE873C4), // 6 ECHO: magenta
     Color(0xFFF08A3A), // 7 LO-FI: naranja
+    Color(0xFFB6E34A), // 8 LOOP: lima
 )
 
-fun beatFxFamilyColor(fam: Int): Color = BeatFxFamilyColors[fam.coerceIn(0, 7)]
+fun beatFxFamilyColor(fam: Int): Color = BeatFxFamilyColors[fam.coerceIn(0, 8)]
 
 // ---------------------------------------------------------------------------------------------
 // Rejilla de pads
@@ -97,8 +111,9 @@ fun beatFxFamilyColor(fam: Int): Color = BeatFxFamilyColors[fam.coerceIn(0, 7)]
 private val GridGap = 14.dp
 
 @Composable
-private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
-    val pressed = remember { mutableIntStateOf(0) } // máscara de pads con algún dedo (se lee al dibujar)
+private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, page: Int, modifier: Modifier) {
+    val pressed = remember { mutableIntStateOf(0) } // máscara de pads con algún dedo: bit pad (página 1) o pad + 16 (página 2)
+    val pageNow = rememberUpdatedState(page)
     val blink = remember { mutableStateOf(false) }
     val hasPending = fx.pending >= 0
     LaunchedEffect(hasPending) {
@@ -120,18 +135,18 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
             }
             .padding(16.dp)
             .pointerInput(Unit) {
-                val owner = HashMap<PointerId, Int>()
-                val counts = IntArray(16)
-                fun press(pad: Int) {
-                    if (counts[pad]++ == 0) {
-                        pressed.intValue = pressed.intValue or (1 shl pad)
-                        ui.cmd { beatFxPad(pad, true) }
+                val owner = HashMap<PointerId, Int>() // código de pad: 0..15 página 1, 16..31 página 2
+                val counts = IntArray(32)
+                fun press(code: Int) {
+                    if (counts[code]++ == 0) {
+                        pressed.intValue = pressed.intValue or (1 shl code)
+                        if (code >= 16) ui.cmd { beatFxPad2(code - 16, true) } else ui.cmd { beatFxPad(code, true) }
                     }
                 }
-                fun release(pad: Int) {
-                    if (counts[pad] > 0 && --counts[pad] == 0) {
-                        pressed.intValue = pressed.intValue and (1 shl pad).inv()
-                        ui.cmd { beatFxPad(pad, false) }
+                fun release(code: Int) {
+                    if (counts[code] > 0 && --counts[code] == 0) {
+                        pressed.intValue = pressed.intValue and (1 shl code).inv()
+                        if (code >= 16) ui.cmd { beatFxPad2(code - 16, false) } else ui.cmd { beatFxPad(code, false) }
                     }
                 }
                 try {
@@ -142,7 +157,7 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                                 if (ch.changedToDown() && ch.id !in owner) {
                                     val col = (ch.position.x / size.width * 4f).toInt().coerceIn(0, 3)
                                     val row = (ch.position.y / size.height * 4f).toInt().coerceIn(0, 3)
-                                    val pad = (3 - row) * 4 + col // fila de abajo = pads 1..4
+                                    val pad = (3 - row) * 4 + col + (if (pageNow.value == 2) 16 else 0) // fila de abajo = pads 1..4
                                     owner[ch.id] = pad
                                     ch.consume()
                                     press(pad)
@@ -154,7 +169,7 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                     }
                 } finally {
                     // Salir de la pantalla o gesto cancelado: suelta lo que quede pulsado.
-                    for (pad in owner.values.toList()) release(pad)
+                    for (code in owner.values.toList()) release(code)
                     owner.clear()
                 }
             },
@@ -165,7 +180,7 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                     for (c in 0 until 4) {
                         val idx = (3 - r) * 4 + c
                         BeatPadCell(
-                            idx, fx, pressed, blink,
+                            idx, fx, page, pressed, blink,
                             Modifier.weight(1f).fillMaxHeight(),
                         )
                     }
@@ -177,19 +192,24 @@ private fun BeatPadGrid(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
 
 /** Un pad: activo = relleno del color de la familia (invertido), pendiente = parpadea, mantenido = borde ámbar y "HELD". */
 @Composable
-private fun BeatPadCell(idx: Int, fx: BeatFxInfo, pressed: State<Int>, blink: State<Boolean>, modifier: Modifier) {
-    val pad = fx.pad(idx)
-    val color = beatFxFamilyColor(pad.fam)
-    val isActive = fx.active == idx
-    val isPending = fx.pending == idx
-    val isHeld = idx in fx.held
+private fun BeatPadCell(idx: Int, fx: BeatFxInfo, page: Int, pressed: State<Int>, blink: State<Boolean>, modifier: Modifier) {
+    val p2 = page == 2
+    val pad = if (p2) fx.pad2(idx) else fx.pad(idx)
+    val empty = p2 && pad.id == "none"
+    val color = if (empty) Mk2Colors.KeyBorder else beatFxFamilyColor(pad.fam)
+    // Página 1: el id de efecto es el pad. Página 2: solo el pad 2 (índice 1) tiene efecto, el LOOPER (id 16).
+    val effectId = if (p2) (if (idx == 1) BeatFxDefaults.LOOPER_ID else -2) else idx
+    val isActive = fx.active == effectId
+    val isPending = fx.pending == effectId
+    val code = if (p2) idx + 16 else idx
+    val isHeld = code in fx.held
     val inverted = isActive || (isPending && blink.value)
     val textColor = if (inverted) Mk2Colors.PadLabelText else color
     val idColor = if (inverted) Mk2Colors.PadLabelText.copy(alpha = 0.7f) else Mk2Colors.PadId
     Box(
         modifier.drawBehind {
             val corner = CornerRadius(6.dp.toPx())
-            val hit = (pressed.value shr idx) and 1 == 1
+            val hit = (pressed.value shr code) and 1 == 1
             if (!hit) drawRoundRect(Mk2Colors.KeyBorder, Offset(0f, 3.dp.toPx()), size, corner)
             val brush = when {
                 inverted -> Brush.verticalGradient(listOf(color, color.copy(alpha = 0.82f)))
@@ -204,7 +224,7 @@ private fun BeatPadCell(idx: Int, fx: BeatFxInfo, pressed: State<Int>, blink: St
                     Offset.Zero, Size(size.width, 12.dp.toPx()), corner,
                 )
             }
-            if (!inverted) {
+            if (!inverted && !empty) {
                 // Franja de la familia abajo: identifica el color también con el pad apagado.
                 drawRoundRect(color, Offset(10.dp.toPx(), size.height - 9.dp.toPx()), Size(size.width - 20.dp.toPx(), 4.dp.toPx()), CornerRadius(2.dp.toPx()))
             }
@@ -224,7 +244,7 @@ private fun BeatPadCell(idx: Int, fx: BeatFxInfo, pressed: State<Int>, blink: St
             )
         }
         Text(
-            pad.name, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+            pad.name, color = if (empty) Mk2Colors.PadId else textColor, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
             modifier = Modifier.align(Alignment.Center).fillMaxWidth(), style = chassisStyle(24.sp, spacing = 0.6.sp),
         )
     }
@@ -235,26 +255,53 @@ private fun BeatPadCell(idx: Int, fx: BeatFxInfo, pressed: State<Int>, blink: St
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun SidePanel(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
+private fun SidePanel(ui: Mk2Ui, fx: BeatFxInfo, page: Int, onPage: (Int) -> Unit, modifier: Modifier) {
     Lcd(ui.lcdTheme.palette, modifier, onBounds = ui::reportLcdBounds) {
         Column(Modifier.fillMaxSize()) {
-            LcdTitleBar("== BEAT FX ==", fx.activeName)
+            LcdTitleBar("== BEAT FX P$page ==", fx.activeName)
             Column(
                 Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PageChips(page, fx.page == 2, onPage)
                         QuantChips(ui, fx)
                         LatchSwitch(ui, fx)
+                        if (fx.looperOn) LenChips(ui, fx)
                         StatusLines(fx)
                     }
                     WetFader(ui, fx, Modifier.width(96.dp).fillMaxHeight())
                 }
-                CtlStrip(ui, fx, Modifier.fillMaxWidth().height(190.dp))
+                CtlStrip(ui, fx, Modifier.fillMaxWidth().height(if (fx.looperOn) 214.dp else 190.dp))
             }
         }
         LcdConfirmBand(ui)
+    }
+}
+
+/** Conmutador de página P1 / P2 (la rejilla mostrada). Con SHIFT mantenido en el MK2 manda la página 2 ([forced]). */
+@Composable
+private fun PageChips(page: Int, forced: Boolean, onPage: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        LcdText("PAGE", size = 26.sp, modifier = Modifier.weight(1f))
+        LcdChoice("P1", page == 1, { if (!forced) onPage(1) }, Modifier.width(72.dp), size = 22.sp)
+        LcdChoice("P2", page == 2, { onPage(2) }, Modifier.width(72.dp), size = 22.sp)
+    }
+}
+
+/** Longitud del LOOPER (1/16 … BAR); se aplica en vivo (recaptura con crossfade). */
+@Composable
+private fun LenChips(ui: Mk2Ui, fx: BeatFxInfo) {
+    var pending by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(fx.len) { pending = null }
+    LaunchedEffect(pending) { if (pending != null) { delay(800); pending = null } }
+    val shown = pending ?: fx.len
+    LcdText("LEN", size = 26.sp)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        fx.lenLabels.forEachIndexed { i, label ->
+            LcdChoice(label, shown == i, { pending = i; ui.cmd { beatFxSetLen(i) } }, Modifier.weight(1f), size = 22.sp)
+        }
     }
 }
 
@@ -288,7 +335,7 @@ private fun LatchSwitch(ui: Mk2Ui, fx: BeatFxInfo) {
 @Composable
 private fun StatusLines(fx: BeatFxInfo) {
     LcdText("FX: ${fx.activeName}", size = 24.sp, overflow = TextOverflow.Ellipsis)
-    if (fx.pending >= 0) LcdText("SIGUE: ${fx.pad(fx.pending).name}", size = 24.sp, overflow = TextOverflow.Ellipsis)
+    if (fx.pending >= 0) LcdText("SIGUE: ${fx.effectName(fx.pending)}", size = 24.sp, overflow = TextOverflow.Ellipsis)
 }
 
 /** Fader vertical de WET (0..1), absoluto, con el patrón de valor local de [DragControl]. */
@@ -322,17 +369,23 @@ private fun WetFader(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
 
 /**
  * Tira táctil horizontal grande. Manda `beatFxSetCtl(x, true)` al tocar y cada ~15 ms al mover, y `beatFxSetCtl(x, false)`
- * al soltar o al cancelarse el gesto. [BeatFxInfo.ctlLabel] dice qué controla con el efecto activo.
+ * al soltar o al cancelarse el gesto. [BeatFxInfo.ctlLabel] dice qué controla con el efecto activo. Con el LOOPER activo
+ * (SPEED) la tira lleva marcas −2 / 0 / 1× / +2 (x = 0, 0,25, 0,5, 1) y muestra la velocidad en lugar del porcentaje.
  */
 @Composable
 private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
     val p = LocalLcdPalette.current
     val x = remember { mutableFloatStateOf(0.5f) }
     val touching = remember { mutableStateOf(false) }
+    val speed = fx.looperOn
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            LcdText("STRIP: ${fx.ctlLabel}", size = 26.sp, overflow = TextOverflow.Ellipsis)
-            LcdText(String.format(Locale.US, "%d%%", (x.floatValue * 100f).roundToInt()), size = 26.sp)
+            LcdText("STRIP: ${if (speed) "SPEED" else fx.ctlLabel}", size = 26.sp, overflow = TextOverflow.Ellipsis)
+            LcdText(
+                if (speed) String.format(Locale.US, "%+.2fx", BeatFxDefaults.looperSpeed(x.floatValue))
+                else String.format(Locale.US, "%d%%", (x.floatValue * 100f).roundToInt()),
+                size = 26.sp,
+            )
         }
         Box(
             Modifier
@@ -348,6 +401,12 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                         val len = if (i == 5) 18.dp.toPx() else 9.dp.toPx()
                         drawLine(p.ink.copy(alpha = 0.6f), Offset(gx, bw), Offset(gx, bw + len), strokeWidth = 1.dp.toPx())
                         drawLine(p.ink.copy(alpha = 0.6f), Offset(gx, size.height - bw), Offset(gx, size.height - bw - len), strokeWidth = 1.dp.toPx())
+                    }
+                    if (speed) { // marcas de −2, 0, 1× y +2 (los puntos fijos de la curva de velocidad)
+                        for (mk in floatArrayOf(0f, 0.25f, 0.5f, 1f)) {
+                            val gx = (size.width * mk).coerceIn(bw, size.width - bw)
+                            drawLine(p.lit, Offset(gx, bw), Offset(gx, size.height - bw), strokeWidth = 2.dp.toPx())
+                        }
                     }
                     val mx = size.width * x.floatValue.coerceIn(0f, 1f)
                     drawLine(p.ink, Offset(mx, bw), Offset(mx, size.height - bw), strokeWidth = if (on) 8.dp.toPx() else 4.dp.toPx())
@@ -386,6 +445,13 @@ private fun CtlStrip(ui: Mk2Ui, fx: BeatFxInfo, modifier: Modifier) {
                     }
                 },
         )
+        if (speed) { // etiquetas bajo las marcas, a su x (el sesgo del alineamiento reparte de 0 a 1 el ancho)
+            Box(Modifier.fillMaxWidth().height(24.dp)) {
+                for ((label, mk) in listOf("-2" to 0f, "0" to 0.25f, "1x" to 0.5f, "+2" to 1f)) {
+                    LcdText(label, modifier = Modifier.align(BiasAlignment(2f * mk - 1f, 0f)), size = 22.sp)
+                }
+            }
+        }
     }
 }
 

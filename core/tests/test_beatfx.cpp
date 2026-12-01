@@ -161,7 +161,7 @@ int firstDiff(const std::vector<float>& a, const std::vector<float>& b, float th
 
 // Accion del guion de una prueba directa: en la muestra `at`, antes de procesarla.
 struct Act {
-    enum Kind { Start, Stop, Wet, Ctl } k = Start;
+    enum Kind { Start, Stop, Wet, Ctl, Len } k = Start;
     int at = 0;
     BeatFxId fx = BeatFxId::Off;
     float a = 0.0f;
@@ -171,6 +171,7 @@ Act actStart(int at, BeatFxId fx) { Act a; a.k = Act::Start; a.at = at; a.fx = f
 Act actStop(int at) { Act a; a.k = Act::Stop; a.at = at; return a; }
 Act actWet(int at, float w) { Act a; a.k = Act::Wet; a.at = at; a.a = w; return a; }
 Act actCtl(int at, float x, bool touching) { Act a; a.k = Act::Ctl; a.at = at; a.a = x; a.b = touching; return a; }
+Act actLen(int at, int idx) { Act a; a.k = Act::Len; a.at = at; a.a = static_cast<float>(idx); return a; }
 
 // BeatFx directo con transporte simulado (el cabezal avanza siempre, como el reloj interno).
 struct Dut {
@@ -189,6 +190,7 @@ struct Dut {
                 if (a.k == Act::Start) fx.start(a.fx);
                 else if (a.k == Act::Stop) fx.stop();
                 else if (a.k == Act::Wet) fx.setWet(a.a);
+                else if (a.k == Act::Len) fx.setLen(static_cast<int>(a.a));
                 else fx.setCtl(a.a, a.b);
             }
             int n = std::min(block, frames - pos);
@@ -260,6 +262,15 @@ TEST(table_ids_names_and_pads) {
     }
     CHECK(beatFxForPad(-1) == BeatFxId::Off);
     CHECK(beatFxForPad(16) == BeatFxId::Off);
+    // Pagina 2: pad 1 = OFF, pad 2 = LOOPER, el resto vacio
+    CHECK(kBeatFxCount == 17);
+    CHECK(std::string(beatFxId(BeatFxId::Looper)) == "looper");
+    CHECK(std::string(beatFxName(BeatFxId::Looper)) == "LOOPER");
+    CHECK(beatFxForPad2(1) == BeatFxId::Looper);
+    CHECK(beatFxForPad2(0) == BeatFxId::Off && beatFxPad2Used(0) && beatFxPad2Used(1));
+    for (int i = 2; i < 16; ++i) CHECK(beatFxForPad2(i) == BeatFxId::Off && !beatFxPad2Used(i));
+    CHECK(std::string(beatFxLenName(0)) == "1/16" && std::string(beatFxLenName(4)) == "BAR");
+    CHECK(beatFxLenTicks(2) == 960 && beatFxLenTicks(4) == 3840);
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +588,172 @@ TEST(output_does_not_depend_on_the_callback_size) {
 }
 
 // ---------------------------------------------------------------------------
+// DJFX LOOPER (pagina 2). A 120 bpm y 1/4 (por defecto): L = 960 ticks * 25 muestras/tick = 24000 muestras. La fase 0 del bucle es
+// la muestra `start - L - 2` de la entrada (el bucle acaba 2 muestras antes de la ultima escrita); la costura ocupa los ultimos
+// looperSeamFrames() de la fase.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr int kLoopL = 24000;
+constexpr int kLoopStart = 100000;
+inline float loopIn(const std::vector<float>& in, int start, int L, double p) { return in[ix(start - L - 2 + static_cast<int>(p))]; }
+}  // namespace
+
+TEST(looper_speed_curve_is_continuous_monotone_with_1x_in_the_center) {
+    CHECK_NEAR(looperSpeed(0.0f), -2.0, 1e-9);
+    CHECK_NEAR(looperSpeed(0.5f), 1.0, 1e-9);
+    CHECK_NEAR(looperSpeed(1.0f), 2.0, 1e-9);
+    CHECK_NEAR(looperSpeed(0.25f), 0.0, 1e-9);
+    CHECK_NEAR(looperSpeed(0.12f), -1.0, 1e-6);
+    CHECK_NEAR(looperSpeed(0.38f), 0.5, 1e-6);
+    double prev = looperSpeed(0.0f);
+    for (int i = 1; i <= 10000; ++i) {
+        const double v = looperSpeed(static_cast<float>(i) / 10000.0f);
+        CHECK(v >= prev - 1e-12);          // monotona
+        CHECK(v - prev < 0.002);           // continua (pendiente maxima 8 por unidad de x)
+        prev = v;
+    }
+    CHECK_NEAR(looperSpeed(-3.0f), -2.0, 1e-9);
+    CHECK_NEAR(looperSpeed(3.0f), 2.0, 1e-9);
+}
+
+TEST(looper_at_speed_1_repeats_exactly_the_captured_loop) {
+    const std::vector<float> in = mkNoise(4 * kSr, 0.5f, 61);
+    Dut d;
+    const std::vector<float> out = d.run(in, {actStart(kLoopStart, BeatFxId::Looper)}, 480);
+    const int X = d.fx.looperSeamFrames();
+    CHECK(X > 100 && X < 200);  // ~3 ms
+    int tested = 0;
+    for (int n = 400; n < 2 * kLoopL + 1000; ++n) {
+        const int ph = n % kLoopL;
+        if (ph >= kLoopL - X) continue;  // la costura mezcla con la pre-roll
+        CHECK_NEAR(out[ix(kLoopStart + n)], loopIn(in, kLoopStart, kLoopL, ph), 1e-6);
+        CHECK_NEAR(out[ix(kLoopStart + n, 1)], in[ix(kLoopStart - kLoopL - 2 + ph, 1)], 1e-6);
+        ++tested;
+    }
+    CHECK(tested > 40000);
+    // La costura incluida: periodica exacta (a v = 1 la fase avanza de 1 en 1)
+    for (int n = 400; n < kLoopL + 2000; ++n) CHECK(out[ix(kLoopStart + n)] == out[ix(kLoopStart + n + kLoopL)]);
+    // Entre el fin y el principio no hay salto mayor que la propia senal (crossfade de potencia constante)
+    CHECK(finiteBelow(out, 4.0f));
+}
+
+TEST(looper_at_speed_minus_1_plays_the_loop_reversed) {
+    const std::vector<float> in = mkNoise(4 * kSr, 0.5f, 62);
+    Dut d;
+    const std::vector<float> out = d.run(in, {actCtl(kLoopStart - 100, 0.12f, true), actStart(kLoopStart, BeatFxId::Looper)}, 480);
+    const int X = d.fx.looperSeamFrames();
+    int tested = 0;
+    for (int n = 400; n < kLoopL - 10; ++n) {
+        const int ph = (kLoopL - n % kLoopL) % kLoopL;  // fase decreciente desde 0 (que envuelve a L)
+        if (ph >= kLoopL - X) continue;
+        CHECK_NEAR(out[ix(kLoopStart + n)], loopIn(in, kLoopStart, kLoopL, ph), 5e-3);
+        ++tested;
+    }
+    CHECK(tested > 20000);
+}
+
+TEST(looper_at_speed_half_drops_one_octave) {
+    const std::vector<float> in = mkSine(4 * kSr, 1000.0, 0.5f);
+    Dut d;
+    const std::vector<float> out = d.run(in, {actCtl(kLoopStart - 100, 0.38f, true), actStart(kLoopStart, BeatFxId::Looper)}, 480);
+    const int from = kLoopStart + 1000, to = from + 12000;  // 0,25 s dentro de la primera vuelta
+    CHECK_NEAR(upCross(out, from, to), 125.0, 2.0);        // 1000 Hz -> 500 Hz
+    CHECK(rmsRange(out, from, to) > 0.3);
+    Dut d2;
+    const std::vector<float> out2 = d2.run(in, {actCtl(kLoopStart - 100, 0.75f, true), actStart(kLoopStart, BeatFxId::Looper)}, 480);
+    CHECK_NEAR(upCross(out2, from, from + 6000), 187.5, 3.0);  // x = 0,75 -> 1,5x: 1500 Hz en 0,125 s
+}
+
+TEST(looper_speed_changes_and_seams_have_no_clicks) {
+    const float ref = 0.5f * static_cast<float>(2.0 * kPi * 220.0 / kSr);
+    const std::vector<float> in = mkSine(6 * kSr, 220.0, 0.5f);
+    Dut d;
+    std::vector<Act> acts = {actStart(kLoopStart, BeatFxId::Looper)};
+    // Barridos bruscos del strip: 1x -> +2 -> -2 -> parado -> 1x (la tira suelta se queda en el ultimo valor)
+    const float xs[] = {0.5f, 1.0f, 0.0f, 0.25f, 0.5f, 0.9f, 0.1f, 0.5f};
+    for (int i = 0; i < 8; ++i) acts.push_back(actCtl(kLoopStart + 15000 + i * 17011, xs[i], true));
+    acts.push_back(actCtl(kLoopStart + 15000 + 8 * 17011, 0.1f, false));
+    const std::vector<float> out = d.run(in, acts, 333);
+    CHECK(finiteBelow(out, 4.0f));
+    CHECK(maxStep(out, kLoopStart + 300, kLoopStart + 190000) <= 4.0f * ref);  // incluye costuras a cualquier velocidad
+    // Al soltar el strip se queda la ultima velocidad (-1,... x = 0,1 -> v = -1,17): nada vuelve a 1x ni silencia
+    const int last = kLoopStart + 15000 + 8 * 17011;
+    CHECK(rmsRange(out, last + 3000, last + 20000) > 0.1);
+    // Parado (x = 0,25): silencio sin continua
+    const int stopAt = kLoopStart + 15000 + 3 * 17011;
+    CHECK(peakRange(out, stopAt + 12000, stopAt + 17000) < 1e-3f);
+}
+
+TEST(looper_length_change_recaptures_live_with_a_crossfade) {
+    const std::vector<float> in = mkNoise(4 * kSr, 0.5f, 63);
+    Dut d;
+    const int change = kLoopStart + 30000;
+    const std::vector<float> out = d.run(in, {actStart(kLoopStart, BeatFxId::Looper), actLen(change, 0)}, 480);
+    CHECK(d.fx.len() == 0);
+    const int L2 = 6000;  // 1/16 = 240 ticks * 25
+    const int X = d.fx.looperSeamFrames();
+    int tested = 0;
+    for (int n = 400; n < 3 * L2; ++n) {  // 5 ms de crossfade con el bucle viejo y luego el nuevo, periodico
+        const int ph = n % L2;
+        if (ph >= L2 - X) continue;
+        CHECK_NEAR(out[ix(change + n)], loopIn(in, change, L2, ph), 1e-6);
+        ++tested;
+    }
+    CHECK(tested > 10000);
+    // Antes del cambio seguia el bucle largo
+    CHECK_NEAR(out[ix(kLoopStart + 5000)], loopIn(in, kLoopStart, kLoopL, 5000), 1e-6);
+    // Sin salto: con una senal tonal el cambio es un crossfade de 5 ms
+    const float ref = 0.5f * static_cast<float>(2.0 * kPi * 220.0 / kSr);
+    Dut e;
+    const std::vector<float> sine = mkSine(4 * kSr, 220.0, 0.5f);
+    const std::vector<float> o2 = e.run(sine, {actStart(kLoopStart, BeatFxId::Looper), actLen(change, 1), actLen(change + 20000, 4),
+                                               actLen(change + 40000, 3)}, 480);
+    CHECK(maxStep(o2, kLoopStart + 300, kLoopStart + 100000) <= 4.0f * ref);
+    // Sin el efecto activo, la longitud vale para el siguiente arranque
+    Dut f;
+    f.fx.setLen(0);
+    const std::vector<float> o3 = f.run(in, {actStart(kLoopStart, BeatFxId::Looper)}, 480);
+    CHECK_NEAR(o3[ix(kLoopStart + 700)], loopIn(in, kLoopStart, L2, 700), 1e-6);
+    CHECK_NEAR(o3[ix(kLoopStart + 700 + L2)], o3[ix(kLoopStart + 700)], 1e-6);
+}
+
+TEST(looper_is_finite_chunk_independent_and_a_new_press_after_release_restarts_at_1x) {
+    const std::vector<float> in = mkNoise(5 * kSr, 0.5f, 64);
+    std::vector<Act> acts = {actCtl(900, 0.1f, true), actStart(1000, BeatFxId::Looper), actLen(40000, 4), actCtl(60000, 0.95f, true),
+                             actLen(90000, 1), actCtl(120000, 0.3f, false), actLen(130000, 3), actStart(150000, BeatFxId::Rev),
+                             actStart(170000, BeatFxId::Looper), actLen(180000, 0), actStop(200000)};
+    Dut ref;
+    const std::vector<float> a = ref.run(in, acts, 480);
+    CHECK(finiteBelow(a, 4.0f));
+    const int sizes[] = {1, 7, 64, 333, 1000, 4096};
+    for (int bs : sizes) {
+        Dut d;
+        const float df = maxDiff(a, d.run(in, acts, bs));
+        if (df > 1e-6f) std::fprintf(stderr, "  looper con bloque %d: dif max %g\n", bs, static_cast<double>(df));
+        CHECK(df <= 1e-6f);
+    }
+    // Un bucle nuevo arranca en 1x aunque el anterior acabara con otra velocidad (el strip solo manda mientras se toca)
+    Dut d1;
+    const std::vector<float> o = d1.run(in, {actCtl(900, 0.12f, true), actStart(1000, BeatFxId::Looper), actCtl(20000, 0.12f, false),
+                                             actStop(30000), actStart(100000, BeatFxId::Looper)}, 480);
+    CHECK_NEAR(o[ix(100000 + 1000)], loopIn(in, 100000, kLoopL, 1000), 1e-6);
+}
+
+TEST(looper_survives_extreme_tempos_and_long_runs) {
+    // 30 bpm: el BAR (8 s) no cabe en el historial: se acota; 300 bpm: 1/16 muy corto. Sin NaN y acotado.
+    const std::vector<float> in = mkNoise(12 * kSr, 0.5f, 65);
+    for (double bpm : {30.0, 300.0}) {
+        for (int len = 0; len < 5; ++len) {
+            Dut d(bpm);
+            d.fx.setLen(len);
+            const std::vector<float> out = d.run(in, {actCtl(100, 0.9f, true), actStart(10 * kSr / 4, BeatFxId::Looper)}, 480);
+            CHECK(finiteBelow(out, 4.0f));
+            CHECK(peakRange(out, 6 * kSr, 12 * kSr) > 0.01f);  // 9 s despues (mas que el historial) el bucle sigue sonando
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 namespace {
@@ -716,12 +893,13 @@ TEST(no_allocations_in_process_with_effect_changes) {
     std::vector<float> buf(2 * 256, 0.0f);
     long allocs = 0;
     for (int k = 0; k < 800; ++k) {
-        switch (r.u() % 6u) {
-            case 0: g.eng.beatFxStart(static_cast<BeatFxId>(r.u() % 16u), (r.u() & 1u) ? 240 : 0); break;
+        switch (r.u() % 7u) {
+            case 0: g.eng.beatFxStart(static_cast<BeatFxId>(r.u() % 17u), (r.u() & 1u) ? 240 : 0); break;
             case 1: g.eng.beatFxStop(); break;
             case 2: g.eng.setBeatFxWet(r.f()); break;
             case 3: g.eng.setBeatFxCtl(r.f(), (r.u() & 1u) != 0); break;
-            case 4: g.eng.beatFxStart(BeatFxId::EchoOut, 960); break;
+            case 4: g.eng.beatFxStart((r.u() & 1u) ? BeatFxId::EchoOut : BeatFxId::Looper, 960); break;
+            case 5: g.eng.setBeatFxLen(static_cast<int>(r.u() % 5u)); break;
             default: break;
         }
         g_allocCount.store(0);

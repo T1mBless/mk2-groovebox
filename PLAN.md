@@ -137,7 +137,7 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
 - **Logo "TIMBLESS" en pixel art**: un bitmap propio, el mismo en la tablet y en el LCD del MK2.
 - **Ventana ACERCA DE en la tablet**, en estilo C:
   - El logo animado: se enciende píxel a píxel y luego le pasa un barrido de brillo.
-  - "Hecho por Timbless", Instagram @timbless98, el GitHub (falta el usuario) y la versión.
+  - "Hecho por Timbless" (Yimer Sanabria), Instagram @timbless98 (https://www.instagram.com/timbless98/), GitHub T1mBless (https://github.com/T1mBless) y la versión.
   - Los enlaces se abren con un Intent.
 - **Salvapantallas estilo DVD** tras 5 minutos sin tocar la tablet ni el MK2:
   - El logo rebota y cambia de paleta en cada rebote. El audio sigue sonando.

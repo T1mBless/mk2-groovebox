@@ -100,8 +100,10 @@ struct Model {
     std::vector<std::string> fxChain;                      // FX: la cadena (2 a 4 cajitas); "-" = vacio
     int fxAct = 0;                                         // FX: slot activo (0-based)
     int fxUsed = 0, fxMax = 24;                            // FX: slots ocupados / reserva ("7/24")
-    // Pagina BEAT FX (M7): pad (0..15) del efecto que suena / espera (-1 = ninguno) y fase del parpadeo del pendiente
+    // Pagina BEAT FX (M7): id de efecto (0..16; 16 = LOOPER) que suena / espera (-1 = ninguno), pagina mostrada (1 / 2 con SHIFT)
+    // y fase del parpadeo del pendiente
     int bfActive = -1, bfPending = -1;
+    int bfPage = 1;
     bool bfBlink = false;
 
     bool operator==(const Model& o) const {
@@ -128,7 +130,7 @@ struct Model {
                sgPlay == o.sgPlay && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
                mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
                fxUsed == o.fxUsed && fxMax == o.fxMax && bfActive == o.bfActive && bfPending == o.bfPending &&
-               bfBlink == o.bfBlink;
+               bfPage == o.bfPage && bfBlink == o.bfBlink;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -771,24 +773,38 @@ inline const char* beatFxLcdName(int pad) {
     return pad >= 0 && pad < 16 ? n[pad] : "";
 }
 
-// Pagina BEAT FX (M7 §4): titulo con el efecto activo (o "-"), rejilla 4x4 con el pad 1 abajo a la izquierda (el activo en
-// inverso y el pendiente alternando con el parpadeo) y una linea con quant, latch y wet (el campo con foco, en inverso).
+// Pagina 2 de BEAT FX (SHIFT): pad 1 = OFF, pad 2 = LOOPER, el resto vacios ("-").
+inline const char* beatFxLcdName2(int pad) {
+    if (pad == 0) return "OFF";
+    if (pad == 1) return "LOOPER";
+    return pad >= 0 && pad < 16 ? "-" : "";
+}
+
+// Pagina BEAT FX (M7 §4): titulo "BEAT FX P1|P2" con el efecto activo (o "-"), rejilla 4x4 con el pad 1 abajo a la izquierda (el
+// activo en inverso y el pendiente alternando con el parpadeo; con SHIFT se dibuja la pagina 2) y una linea con quant, latch y
+// wet (el campo con foco, en inverso). Con el LOOPER activo o pendiente la linea pasa a ser compacta y anade la longitud (L...).
 inline void drawBeatFx(Ctx& c, const Model& m) {
-    bar(c, "BEAT FX", m.titleRight.empty() ? std::string("-") : m.titleRight);
+    const bool p2 = m.bfPage == 2;
+    bar(c, p2 ? "BEAT FX P2" : "BEAT FX P1", m.titleRight.empty() ? std::string("-") : m.titleRight);
+    constexpr int kLooperId = 16;
     for (int r = 0; r < 4; ++r)
         for (int col = 0; col < 4; ++col) {
             const int pad = (3 - r) * 4 + col;
             const int x = col * 40, y = 12 + r * 12;
-            const bool filled = pad == m.bfActive || (pad == m.bfPending && m.bfBlink);
+            // En la pagina 1 el id de efecto es el pad; en la 2 solo el pad 2 (indice 1) tiene efecto: el LOOPER.
+            const int id = p2 ? (pad == 1 ? kLooperId : -2) : pad;
+            const bool filled = id == m.bfActive || (id == m.bfPending && m.bfBlink);
             c.fb.drawRect(x, y, 41, 13, c.ink);
             if (filled) c.fb.fillRect(x, y, 41, 13, c.ink);
-            const std::string t = beatFxLcdName(pad);
+            const std::string t = p2 ? beatFxLcdName2(pad) : beatFxLcdName(pad);
             c.fb.drawText(x + (41 - Framebuffer::textWidth(t, 1)) / 2, y + 3, t, filled ? c.bg : c.ink, 1);
         }
     int x = 2;
+    const bool looper = m.bfActive == kLooperId || m.bfPending == kLooperId;
     x += seg(c, x, 63, "Q" + val(m, "quant"), focused(m, "quant"));  // la caja inversa ocupa las filas 62..70
-    x += seg(c, x, 63, "LATCH " + val(m, "latch"), focused(m, "latch"));
-    seg(c, x, 63, "W" + val(m, "wet"), focused(m, "wet"));
+    x += seg(c, x, 63, (looper ? "LT " : "LATCH ") + val(m, "latch"), focused(m, "latch"));
+    x += seg(c, x, 63, "W" + val(m, "wet"), focused(m, "wet"));
+    if (looper) seg(c, x, 63, "L" + val(m, "len"), focused(m, "len"));
 }
 
 inline void drawStub(Ctx& c, const Model& m) {

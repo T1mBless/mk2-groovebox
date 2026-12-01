@@ -548,7 +548,10 @@ private fun parseMixer(o: JSONObject?): MixerInfo {
     )
 }
 
-/** Un pad de BEAT FX: [id] ("rep8"), [name] corto del LCD ("RPT 1/8") y [fam] 0..7 (OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO, ECHO, LO-FI). */
+/**
+ * Un pad de BEAT FX: [id] ("rep8"), [name] corto del LCD ("RPT 1/8") y [fam] 0..8 (OFF, REPEAT, TIEMPO, GATE, CHOP, FILTRO,
+ * ECHO, LO-FI, LOOP). Los pads vacíos de la página 2 llegan como id "none", name "-".
+ */
 @androidx.compose.runtime.Immutable
 data class BeatFxPad(val id: String, val name: String, val fam: Int)
 
@@ -562,12 +565,43 @@ object BeatFxDefaults {
         BeatFxPad("chop", "CHOP", 4), BeatFxPad("djflt", "DJ FILT", 5), BeatFxPad("echo", "ECHOOUT", 6),
         BeatFxPad("crush", "LO-FI", 7),
     )
+
+    /** Página 2 (SHIFT en el MK2): OFF, LOOPER (familia 8) y 14 pads vacíos. */
+    val pads2: List<BeatFxPad> = List(16) { i ->
+        when (i) {
+            0 -> BeatFxPad("off", "OFF", 0)
+            1 -> BeatFxPad("looper", "LOOPER", 8)
+            else -> BeatFxPad("none", "-", 0)
+        }
+    }
     val QUANT_LABELS = listOf("OFF", "1/16", "1/8", "1/4", "BAR")
+
+    /** Longitud del LOOPER (índice 0..4). */
+    val LEN_LABELS = listOf("1/16", "1/8", "1/4", "1/2", "BAR")
+
+    /** Id de efecto del LOOPER en `active` / `pending`. */
+    const val LOOPER_ID = 16
+
+    /**
+     * Velocidad del LOOPER (-2..+2) para la posición x (0..1) de la tira; misma curva que `looperSpeed` del núcleo:
+     * x <= 0,24: -2 + 2x/0,24; 0,24..0,26: 0; 0,26..0,5: (x-0,26)/0,24 (1x en el centro); > 0,5: 1 + 2(x-0,5).
+     */
+    fun looperSpeed(x: Float): Float {
+        val t = x.coerceIn(0f, 1f)
+        return when {
+            t <= 0.24f -> -2f + 2f * t / 0.24f
+            t < 0.26f -> 0f
+            t <= 0.5f -> (t - 0.26f) / 0.24f
+            else -> 1f + 2f * (t - 0.5f)
+        }
+    }
 }
 
 /**
- * Bloque `beatfx` de statusJson. [active] y [pending] son índices de pad 0..15 (-1 = ninguno); [held] los pads
- * mantenidos; [quant] 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR; [wet] 0..1; [ctlLabel] lo que controla la tira.
+ * Bloque `beatfx` de statusJson. [active] y [pending] son ids de efecto 0..16 (-1 = ninguno; en la página 1 el id es el
+ * pad; 16 = LOOPER); [held] los pads mantenidos (0..15 página 1, 16..31 página 2 = pad + 16); [quant] 0 OFF, 1 1/16, 2 1/8,
+ * 3 1/4, 4 BAR; [wet] 0..1; [ctlLabel] lo que controla la tira; [page] la página que muestra el MK2 (2 con SHIFT); [len] y
+ * [lenLabels] la longitud del LOOPER; [pads2] los pads de la página 2.
  */
 @androidx.compose.runtime.Immutable
 data class BeatFxInfo(
@@ -579,11 +613,26 @@ data class BeatFxInfo(
     val wet: Float = 1f,
     val pads: List<BeatFxPad> = BeatFxDefaults.pads,
     val ctlLabel: String = "WET",
+    val page: Int = 1,
+    val len: Int = 2,
+    val lenLabels: List<String> = BeatFxDefaults.LEN_LABELS,
+    val pads2: List<BeatFxPad> = BeatFxDefaults.pads2,
 ) {
     fun pad(i: Int): BeatFxPad = pads.getOrElse(i) { BeatFxDefaults.pads[i.coerceIn(0, 15)] }
+    fun pad2(i: Int): BeatFxPad = pads2.getOrElse(i) { BeatFxDefaults.pads2[i.coerceIn(0, 15)] }
+
+    /** Nombre del efecto de id [id] (0..16) o "-". */
+    fun effectName(id: Int): String = when (id) {
+        in 0..15 -> pad(id).name
+        BeatFxDefaults.LOOPER_ID -> pads2[1].name
+        else -> "-"
+    }
 
     /** Nombre del efecto activo o "-". */
-    val activeName: String get() = if (active in 0..15) pad(active).name else "-"
+    val activeName: String get() = effectName(active)
+
+    /** El LOOPER suena o espera su arranque: se muestran la longitud y la tira SPEED. */
+    val looperOn: Boolean get() = active == BeatFxDefaults.LOOPER_ID || pending == BeatFxDefaults.LOOPER_ID
 }
 
 private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
@@ -595,20 +644,36 @@ private fun parseBeatFx(o: JSONObject?): BeatFxInfo {
         if (p == null) d else BeatFxPad(
             id = p.optString("id", d.id).ifEmpty { d.id },
             name = p.optString("name", d.name).ifEmpty { d.name },
-            fam = p.optInt("fam", d.fam).coerceIn(0, 7),
+            fam = p.optInt("fam", d.fam).coerceIn(0, 8),
         )
     }
+    val arr2 = o.optJSONArray("pads2")
+    val pads2 = List(16) { i ->
+        val d = BeatFxDefaults.pads2[i]
+        val p = arr2?.optJSONObject(i)
+        if (p == null) d else BeatFxPad(
+            id = p.optString("id", d.id).ifEmpty { d.id },
+            name = p.optString("name", d.name).ifEmpty { d.name },
+            fam = p.optInt("fam", d.fam).coerceIn(0, 8),
+        )
+    }
+    val lA = o.optJSONArray("lenLabels")
+    val lenLabels = if (lA == null || lA.length() == 0) BeatFxDefaults.LEN_LABELS else List(lA.length()) { lA.optString(it) }
     val hA = o.optJSONArray("held")
     val wet = o.optDouble("wet", 1.0).let { if (it.isNaN()) 1.0 else if (it > 1.5) it / 100.0 else it }
     return BeatFxInfo(
-        active = o.optInt("active", -1).let { if (it in 0..15) it else -1 },
-        pending = o.optInt("pending", -1).let { if (it in 0..15) it else -1 },
-        held = if (hA == null) emptySet() else (0 until hA.length()).map { hA.optInt(it, -1) }.filter { it in 0..15 }.toSet(),
+        active = o.optInt("active", -1).let { if (it in 0..16) it else -1 },
+        pending = o.optInt("pending", -1).let { if (it in 0..16) it else -1 },
+        held = if (hA == null) emptySet() else (0 until hA.length()).map { hA.optInt(it, -1) }.filter { it in 0..31 }.toSet(),
         quant = o.optInt("quant", 1).coerceIn(0, 4),
         latch = o.optBoolean("latch"),
         wet = wet.toFloat().coerceIn(0f, 1f),
         pads = pads,
         ctlLabel = o.optString("ctlLabel", "WET").ifEmpty { "WET" },
+        page = o.optInt("page", 1).let { if (it == 2) 2 else 1 },
+        len = o.optInt("len", 2).coerceIn(0, lenLabels.size - 1),
+        lenLabels = lenLabels,
+        pads2 = pads2,
     )
 }
 

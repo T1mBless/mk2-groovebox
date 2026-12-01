@@ -57,8 +57,11 @@ const char* stripModeId(StripMode m);  // "tune", "vol", "focus", "filter", "pit
 
 // BEAT FX (M7): familia de color del pad 0..15 (0 OFF, 1 REPEAT, 2 TIEMPO, 3 GATE, 4 CHOP, 5 FILTRO, 6 ECHO, 7 LO-FI) y
 // etiqueta de lo que controla el strip con ese efecto activo ("WET", "DURATION"...).
+// Pagina 2 (SHIFT): pad 0 = OFF (fam 0), pad 1 = LOOPER (fam 8 "LOOP"), el resto vacios (fam 0).
 int beatFxFamily(int pad);
+int beatFxFamily2(int pad);
 const char* beatFxCtlLabel(int pad);
+const char* beatFxCtlLabelId(int effectId);  // por id de efecto (0..16): el LOOPER dice "SPEED"
 // Ticks (960 PPQ) de la rejilla de quant: 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR.
 int beatFxQuantTicks(int quantIndex);
 const char* beatFxQuantName(int quantIndex);  // "OFF", "1/16", "1/8", "1/4", "BAR"
@@ -273,11 +276,14 @@ struct MixerStatus {
     std::vector<FxParams> selSlots;    // TODOS los slots de la cadena (tambien los vacios)
 };
 
-// Estado del modo BEAT FX (statusJson "beatfx"). Los indices son de pad 0..15 (-1 = ninguno).
+// Estado del modo BEAT FX (statusJson "beatfx"). active y pending son ids de efecto (0..16: en la pagina 1 el id es el pad;
+// 16 = LOOPER, pad 2 de la pagina 2); -1 = ninguno. held: pila de pads mantenidos, 0..15 = pagina 1 y 16..31 = pagina 2 (pad + 16).
 struct BeatFxStatus {
     int active = -1;           // lo que suena de verdad (Engine), -1 = nada
     int pending = -1;          // arranque esperando su rejilla
     std::vector<int> held;     // pads mantenidos (la pila, el ultimo manda)
+    int page = 1;              // pagina que se esta mostrando: 2 con SHIFT mantenido en el MK2
+    int len = 2;               // longitud del LOOPER: 0..4 = 1/16, 1/8, 1/4, 1/2, BAR
     int quant = 1;             // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     bool latch = false;
     float wet = 1.0f;          // 0..1
@@ -476,11 +482,19 @@ public:
     // --- BEAT FX (M7 §4; la tablet y el MK2 comparten la misma logica; cualquier hilo salvo el de audio) ---
     // beatFxPad: pulsar / soltar el pad 0..15 como en el modo BEAT FX del MK2 (pila de mantenidos o latch).
     void beatFxPad(int pad, bool down);
+    void beatFxPad2(int pad, bool down);                     // pagina 2 (pad 0 OFF, pad 1 LOOPER, el resto vacio)
+    void beatFxSetLen(int index);                            // longitud del LOOPER 0..4 (1/16, 1/8, 1/4, 1/2, BAR)
     void beatFxSetQuant(int index);                          // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     void beatFxSetLatch(bool on);                            // cambiar de modo suelta el efecto
     void beatFxSetWet(float wet);                            // 0..1
     // Strip de la tablet: siempre a ctl del Engine y, con un efecto cuyo strip es el wet, tambien al wet.
     void beatFxSetCtl(float x, bool touching);
+
+    // --- Probador de LEDs de los botones de banco (DIAG) ---
+    // Mientras esta activo, BANK_AE..BANK_DH muestran `value` (0..127); con staircase, el boton i muestra value + i. clearLedProbe
+    // devuelve los LEDs de banco normales. La tablet lo apaga al salir de DIAG.
+    void setLedProbe(int value, bool staircase = false);
+    void clearLedProbe();
 
     // --- Touch strip asignable y THROW (M7 §4b) ---
     void setStripSpring(bool on);

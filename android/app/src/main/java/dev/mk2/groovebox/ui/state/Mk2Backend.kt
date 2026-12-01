@@ -123,6 +123,8 @@ interface Mk2Backend {
 
     // BEAT FX (M7). [pad] 0..15; quant: 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR.
     fun beatFxPad(pad: Int, down: Boolean)
+    fun beatFxPad2(pad: Int, down: Boolean)
+    fun beatFxSetLen(index: Int)
     fun beatFxSetQuant(index: Int)
     fun beatFxSetLatch(on: Boolean)
     fun beatFxSetWet(wet: Float)
@@ -226,6 +228,8 @@ object NativeBackend : Mk2Backend {
     override fun fxSelect(chain: Int, slot: Int) { NativeBridge.fxSelect(chain, slot) }
     override fun mixerMeters(bank: Int): FloatArray = NativeBridge.mixerMeters(bank)
     override fun beatFxPad(pad: Int, down: Boolean) { NativeBridge.beatFxPad(pad, down) }
+    override fun beatFxPad2(pad: Int, down: Boolean) { NativeBridge.beatFxPad2(pad, down) }
+    override fun beatFxSetLen(index: Int) { NativeBridge.beatFxSetLen(index) }
     override fun beatFxSetQuant(index: Int) { NativeBridge.beatFxSetQuant(index) }
     override fun beatFxSetLatch(on: Boolean) { NativeBridge.beatFxSetLatch(on) }
     override fun beatFxSetWet(wet: Float) { NativeBridge.beatFxSetWet(wet) }
@@ -329,6 +333,8 @@ object FakeBackend : Mk2Backend {
     override fun fxSelect(chain: Int, slot: Int) {}
     override fun mixerMeters(bank: Int): FloatArray = FakeData.meters(System.nanoTime() / 1_000_000L)
     override fun beatFxPad(pad: Int, down: Boolean) {}
+    override fun beatFxPad2(pad: Int, down: Boolean) {}
+    override fun beatFxSetLen(index: Int) {}
     override fun beatFxSetQuant(index: Int) {}
     override fun beatFxSetLatch(on: Boolean) {}
     override fun beatFxSetWet(wet: Float) {}
@@ -666,15 +672,21 @@ object FakeData {
      * statusJson en BEAT FX (M7): un efecto activo ([active], índice de pad 0..15; por defecto 6 = REVERSE, mantenido) y
      * otro pendiente ([pending], por defecto 11 = GATE16 esperando su límite de rejilla). -1 = ninguno.
      */
-    fun beatFxStatusJson(active: Int = 6, pending: Int = 11, held: List<Int> = listOf(6), quant: Int = 1, latch: Boolean = false, wet: Double = 0.8): String {
+    fun beatFxStatusJson(
+        active: Int = 6, pending: Int = 11, held: List<Int> = listOf(6), quant: Int = 1, latch: Boolean = false, wet: Double = 0.8,
+        page: Int = 1, len: Int = 2,
+    ): String {
         val pads = BeatFxDefaults.pads.joinToString(",") { "{\"id\":\"${it.id}\",\"name\":\"${it.name}\",\"fam\":${it.fam}}" }
+        val pads2 = BeatFxDefaults.pads2.joinToString(",") { "{\"id\":\"${it.id}\",\"name\":\"${it.name}\",\"fam\":${it.fam}}" }
+        val lenLabels = BeatFxDefaults.LEN_LABELS.joinToString(",") { "\"$it\"" }
         return """
         {"initialized":true,"transport":"playing","bpm":92.0,"bar":2,"beat":3,"loopBars":4,"bank":0,
          "page":{"mode":"beatfx","title":"BEAT FX","focus":0,"modeMenu":false,"fields":[]},
          "selectedSlot":5,"padMutes":[false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
          "stripMode":"focus","levels16":false,"lcdPalette":0,
          "beatfx":{"active":$active,"pending":$pending,"held":${held.joinToString(",", "[", "]")},"quant":$quant,"latch":$latch,"wet":$wet,
-           "pads":[$pads],"ctlLabel":"WET"}}
+           "pads":[$pads],"pads2":[$pads2],"page":$page,"len":$len,"lenLabels":[$lenLabels],
+           "ctlLabel":"${if (active == 16) "SPEED" else "WET"}"}}
         """.trimIndent()
     }
 

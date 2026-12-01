@@ -7920,16 +7920,286 @@ TEST(m7_bank_button_leds_only_light_the_current_bank_with_two_colors) {
     CHECK_EQ(led(Button::BANK_BF), 2);
     CHECK_EQ(led(Button::BANK_CG), 0);
     CHECK_EQ(led(Button::BANK_DH), 0);
-    r.down(Button::SHIFT);  // banco F: segundo color
+    r.down(Button::SHIFT);  // banco F: mismo valor 2, parpadeando lento (~1 Hz), para distinguirlo de A-D
     r.press(Button::BANK_BF);
     r.up(Button::SHIFT);
     CHECK_EQ(r.gb.status().bank, 5);
+    bool sawOn = false, sawOff = false, sawOther = false;
+    for (int k = 0; k < 24; ++k) {  // 2,4 s en pasos de 100 ms
+        r.advanceMs(100);
+        r.gb.pumpUi();
+        const int v = led(Button::BANK_BF);
+        sawOn = sawOn || v == 2;
+        sawOff = sawOff || v == 0;
+        sawOther = sawOther || (v != 0 && v != 2);
+        CHECK_EQ(led(Button::BANK_AE), 0);
+        CHECK_EQ(led(Button::BANK_CG), 0);
+        CHECK_EQ(led(Button::BANK_DH), 0);
+    }
+    CHECK(sawOn && sawOff && !sawOther);
+    // A-D: fijo, sin parpadeo
+    r.press(Button::BANK_CG);
+    for (int k = 0; k < 15; ++k) {
+        r.advanceMs(100);
+        r.gb.pumpUi();
+        CHECK_EQ(led(Button::BANK_CG), 2);
+    }
+}
+
+TEST(m8_led_probe_shows_the_same_value_or_a_staircase_on_the_bank_buttons_and_clears) {
+    Rig r;
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
     r.gb.pumpUi();
-    CHECK_EQ(led(Button::BANK_AE), 0);
+    CHECK_EQ(led(Button::BANK_AE), 2);
+    r.gb.setLedProbe(5);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 5);
+    CHECK_EQ(led(Button::BANK_BF), 5);
+    CHECK_EQ(led(Button::BANK_CG), 5);
+    CHECK_EQ(led(Button::BANK_DH), 5);
+    r.gb.setLedProbe(0);  // 0 apaga los cuatro (el banco normal queda ignorado)
+    r.gb.pumpUi();
+    for (Button b : {Button::BANK_AE, Button::BANK_BF, Button::BANK_CG, Button::BANK_DH}) CHECK_EQ(led(b), 0);
+    r.gb.setLedProbe(3, true);  // escalera: AE = v, BF = v + 1, CG = v + 2, DH = v + 3
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 3);
     CHECK_EQ(led(Button::BANK_BF), 4);
+    CHECK_EQ(led(Button::BANK_CG), 5);
+    CHECK_EQ(led(Button::BANK_DH), 6);
+    r.gb.setLedProbe(126, true);  // 127 maximo
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 126);
+    CHECK_EQ(led(Button::BANK_DH), 127);
+    r.gb.setLedProbe(500);  // se acota
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 127);
+    r.gb.clearLedProbe();  // vuelve la logica normal: banco A encendido, el resto apagado
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_AE), 2);
+    CHECK_EQ(led(Button::BANK_BF), 0);
     CHECK_EQ(led(Button::BANK_CG), 0);
     CHECK_EQ(led(Button::BANK_DH), 0);
 }
+
+// ---------------------------------------------------------------------------
+// M8: BEAT FX pagina 2 (SHIFT) y DJFX LOOPER
+// ---------------------------------------------------------------------------
+TEST(m8_beat_fx_shift_pad_2_starts_the_looper_and_the_page_follows_shift) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    enterBeatFx(r);
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    CHECK_EQ(r.gb.status().beatFx.len, 2);
+    CHECK_EQ(fieldValue(r, "len"), std::string("1/4"));
+    r.down(Button::SHIFT);
+    CHECK_EQ(r.gb.status().beatFx.page, 2);  // con SHIFT se muestra la pagina 2
+    bfPadDown(r, 1);                         // SHIFT + pad 2
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    CHECK_EQ(r.gb.status().beatFx.active, 16);
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(1));
+    CHECK_EQ(r.gb.status().beatFx.held[0], 17);  // pagina 2: pad + 16
+    CHECK_EQ(r.gb.status().beatFx.ctlLabel, std::string("SPEED"));
+    CHECK(r.hits.empty() || countNoteOn(r) == 0);  // no suena ningun sample
+    bfPadUp(r, 1);
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    CHECK(r.gb.status().beatFx.held.empty());
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().beatFx.page, 1);
+    // sin SHIFT el pad 2 es la pagina 1 (RPT 1/4)
+    bfPadDown(r, 1);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 1);
+    bfPadUp(r, 1);
+    r.render(6);
+}
+
+TEST(m8_beat_fx_page2_pad_keeps_going_when_shift_is_released_and_releases_on_its_own_page) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.down(Button::SHIFT);
+    bfPadDown(r, 1);
+    r.up(Button::SHIFT);  // SHIFT suelto con el pad aun mantenido: el LOOPER sigue
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    // otro pad de la pagina 1 (sin SHIFT) manda encima; al soltarlo vuelve el LOOPER
+    bfPadDown(r, 3);
+    r.render(3);
+    CHECK_EQ(bfActiveIdx(r), 3);
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(2));
+    bfPadUp(r, 3);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    bfPadUp(r, 1);  // el pad 2 se suelta como pad de la pagina 2 aunque SHIFT ya no este
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    CHECK(r.gb.status().beatFx.held.empty());
+    // pad pulsado sin SHIFT y SHIFT pulsado antes de soltarlo: se suelta en su pagina (la 1)
+    bfPadDown(r, 6);
+    r.down(Button::SHIFT);
+    bfPadUp(r, 6);
+    r.up(Button::SHIFT);
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    CHECK(r.gb.status().beatFx.held.empty());
+}
+
+TEST(m8_beat_fx_page2_empty_pads_do_nothing_pad_1_is_off_and_latch_works) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    r.down(Button::SHIFT);
+    for (int p = 2; p < 16; ++p) {
+        bfPadDown(r, p);
+        r.render(2);
+        CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+        CHECK(r.gb.status().beatFx.held.empty());
+        bfPadUp(r, p);
+    }
+    bfPadDown(r, 1);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    bfPadDown(r, 0);  // pad 1 de la pagina 2 = OFF
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    bfPadUp(r, 0);
+    bfPadUp(r, 1);
+    r.up(Button::SHIFT);
+    // latch: SHIFT + pad 2 lo engancha; otra vez lo suelta
+    r.gb.beatFxSetLatch(true);
+    r.down(Button::SHIFT);
+    bfPadDown(r, 1);
+    bfPadUp(r, 1);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    bfPadDown(r, 1);
+    bfPadUp(r, 1);
+    r.up(Button::SHIFT);
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+}
+
+TEST(m8_beat_fx_jog_changes_the_looper_length_and_the_tablet_api_matches) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    // sin LOOPER el jog sigue ajustando el campo con foco (quant)
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/16"));
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/8"));
+    r.jog(-1);
+    CHECK_EQ(r.gb.status().beatFx.len, 2);
+    r.down(Button::SHIFT);
+    bfPadDown(r, 1);
+    r.up(Button::SHIFT);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    r.jog(1);  // LOOPER activo: el jog cambia la longitud
+    CHECK_EQ(r.gb.status().beatFx.len, 3);
+    CHECK_EQ(fieldValue(r, "len"), std::string("1/2"));
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/16"));  // el campo con foco no se toca
+    r.jog(1);
+    r.jog(1);  // tope en BAR
+    CHECK_EQ(r.gb.status().beatFx.len, 4);
+    CHECK_EQ(fieldValue(r, "len"), std::string("BAR"));
+    r.jog(-1);
+    r.jog(-1);
+    r.jog(-1);
+    r.jog(-1);
+    r.jog(-1);  // tope en 1/16
+    CHECK_EQ(r.gb.status().beatFx.len, 0);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);  // cambiar la longitud no corta el efecto
+    bfPadUp(r, 1);
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    r.jog(1);  // parado: vuelve a ser el campo con foco
+    CHECK_EQ(fieldValue(r, "quant"), std::string("1/8"));
+    // tablet: pagina 2, longitud
+    r.gb.beatFxSetLen(3);
+    CHECK_EQ(r.gb.status().beatFx.len, 3);
+    r.gb.beatFxSetLen(99);
+    CHECK_EQ(r.gb.status().beatFx.len, 4);
+    r.gb.beatFxPad2(1, true);
+    r.render(3);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Looper);
+    CHECK_EQ(r.gb.status().beatFx.held[0], 17);
+    r.gb.beatFxPad2(5, true);  // vacio
+    CHECK_EQ(r.gb.status().beatFx.held.size(), static_cast<size_t>(1));
+    r.gb.beatFxPad2(1, false);
+    r.render(6);
+    CHECK(r.gb.engine().beatFxActive() == BeatFxId::Off);
+    CHECK_EQ(std::string(app::beatFxCtlLabelId(16)), std::string("SPEED"));
+    CHECK_EQ(std::string(app::beatFxCtlLabelId(6)), std::string("WET"));
+    CHECK_EQ(app::beatFxFamily2(1), 8);
+    CHECK_EQ(app::beatFxFamily2(0), 0);
+}
+
+TEST(m8_beat_fx_page2_pad_leds_looper_has_its_own_family_color) {
+    Rig r;
+    CHECK(r.attach());
+    enterBeatFx(r);
+    auto lastPads = [&]() -> const std::vector<std::uint8_t>* {
+        for (auto it = r.t.sysex.rbegin(); it != r.t.sysex.rend(); ++it)
+            if (it->size() == 5 + 2 + 64 + 1 && (*it)[1] == 0x47 && (*it)[3] == 0x4A && (*it)[4] == 0x65) return &*it;
+        return nullptr;
+    };
+    auto rgb = [&](const std::vector<std::uint8_t>& m, int pad, int c) { return static_cast<int>(m[7 + static_cast<size_t>(pad) * 4 + 1 + static_cast<size_t>(c)]); };
+    r.down(Button::SHIFT);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const auto* a = lastPads();
+    CHECK(a != nullptr);
+    if (a) {
+        CHECK(rgb(*a, 0, 0) > 0 && rgb(*a, 0, 0) < 40);                     // pad 1 (OFF): blanco tenue
+        CHECK(rgb(*a, 1, 0) + rgb(*a, 1, 1) + rgb(*a, 1, 2) > 0);           // pad 2 (LOOPER): tenue
+        for (int p = 2; p < 16; ++p) CHECK_EQ(rgb(*a, p, 0) + rgb(*a, p, 1) + rgb(*a, p, 2), 0);  // vacios apagados
+    }
+    bfPadDown(r, 1);
+    r.render(3);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    const auto* b = lastPads();
+    CHECK(b != nullptr);
+    if (b) {
+        CHECK_EQ(std::max({rgb(*b, 1, 0), rgb(*b, 1, 1), rgb(*b, 1, 2)}), 127);  // activo al maximo
+        // familia 8 distinta de las 0..7 de la pagina 1 (p. ej. del pad 3 de la pagina 1)
+        const int lr = rgb(*b, 1, 0), lg = rgb(*b, 1, 1), lb = rgb(*b, 1, 2);
+        CHECK(lg > lr && lg > lb);  // verde lima: dominante en G
+    }
+    bfPadUp(r, 1);
+    r.up(Button::SHIFT);
+    r.render(6);
+}
+
+TEST(m8_beat_fx_lcd_page_indicator_looper_line_and_page2_grid) {
+    CHECK(Framebuffer::textWidth("LOOPER", 1) <= 38);
+    CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(0)), std::string("OFF"));
+    CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(1)), std::string("LOOPER"));
+    CHECK_EQ(std::string(app::lcdc::detail::beatFxLcdName2(7)), std::string("-"));
+    CHECK(Framebuffer::textWidth("Q1/16", 1) + 6 + Framebuffer::textWidth("LT OFF", 1) + 6 + Framebuffer::textWidth("W100%", 1) + 6 +
+              Framebuffer::textWidth("L1/16", 1) <= 156);
+    app::lcdc::Model m;
+    m.mode = Mode::BeatFx;
+    m.fields = {{"quant", "Quant", "1/16", true}, {"latch", "Latch", "OFF", true}, {"wet", "Wet", "100%", true}, {"len", "Len", "1/16", true}};
+    m.titleRight = "LOOPER";
+    m.bfActive = 16;
+    Framebuffer p1, p2;
+    m.bfPage = 1;
+    app::lcdc::draw(p1, m);
+    m.bfPage = 2;
+    app::lcdc::draw(p2, m);
+    CHECK(std::memcmp(p1.data(), p2.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);  // la rejilla cambia con la pagina
+    app::lcdc::Model a = m, b = m;
+    b.bfPage = 1;
+    CHECK(!(a == b));  // el cambio de pagina fuerza el redibujado
+    CHECK_EQ(p2.toLcdMessages().size(), static_cast<size_t>(6));
+}
+
 
 // ---------------------------------------------------------------------------
 int main() {

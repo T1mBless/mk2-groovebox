@@ -336,6 +336,13 @@ void Engine::setBeatFxWet(float wet) {
     push(c);
 }
 
+void Engine::setBeatFxLen(int index) {
+    Cmd c;
+    c.type = CmdType::BfxLen;
+    c.i = index < 0 ? 0 : (index >= kLooperLenCount ? kLooperLenCount - 1 : index);
+    push(c);
+}
+
 void Engine::setBeatFxCtl(float x, bool touching) {
     Cmd c;
     c.type = CmdType::BfxCtl;
@@ -1812,6 +1819,7 @@ void Engine::exec(const BlockCmd& bc) {
             break;
         case CmdType::BfxWet: beatFx_.setWet(static_cast<float>(c.d)); break;
         case CmdType::BfxCtl: beatFx_.setCtl(static_cast<float>(c.d), c.b); break;
+        case CmdType::BfxLen: beatFx_.setLen(c.i); break;
         case CmdType::Quantize:
             quantOn_ = c.b;
             quantGrid_ = c.g;

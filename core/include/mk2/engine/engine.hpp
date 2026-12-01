@@ -268,6 +268,8 @@ public:
     void beatFxStop();
     void setBeatFxWet(float wet);
     void setBeatFxCtl(float x, bool touching);
+    // Longitud del LOOPER 0..4 (1/16, 1/8, 1/4, 1/2, BAR). Con el LOOPER sonando recaptura en vivo (crossfade de 5 ms).
+    void setBeatFxLen(int index);
     // Publicados por el hilo de audio al final de cada process(): lo que suena y si hay un arranque esperando su rejilla.
     BeatFxId beatFxActive() const { return static_cast<BeatFxId>(sBfxActive_.load(std::memory_order_relaxed)); }
     bool beatFxPending() const { return sBfxPending_.load(std::memory_order_relaxed); }
@@ -374,7 +376,7 @@ private:
         Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
         SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
         EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol,
-        BfxStart, BfxStop, BfxWet, BfxCtl
+        BfxStart, BfxStop, BfxWet, BfxCtl, BfxLen
     };
     struct Cmd {
         CmdType type = CmdType::Stop;

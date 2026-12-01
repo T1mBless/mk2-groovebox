@@ -240,6 +240,14 @@ object NativeBridge {
     // BEAT FX (M7): implementado en jni_bridge.cpp (M7-B).
     /** Pulsar o soltar el pad [pad] (0..15) en modo BEAT FX, igual que un pad del MK2. */
     external fun beatFxPad(pad: Int, down: Boolean)
+    /** Página 2 (SHIFT en el MK2): pad 0 = OFF, pad 1 = LOOPER, el resto vacíos. */
+    external fun beatFxPad2(pad: Int, down: Boolean)
+    /** Longitud del LOOPER: 0 1/16, 1 1/8, 2 1/4, 3 1/2, 4 BAR. */
+    external fun beatFxSetLen(index: Int)
+    /** Probador de LEDs (DIAG): los 4 botones de banco del MK2 muestran [value] (0..127); con [staircase], value + i. */
+    external fun ledProbe(value: Int, staircase: Boolean)
+    /** Apaga el probador: vuelven los LEDs de banco normales. */
+    external fun ledProbeOff()
     /** 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR. */
     external fun beatFxSetQuant(index: Int)
     external fun beatFxSetLatch(on: Boolean)

@@ -953,6 +953,25 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxPad(JNIEnv*, jo
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->beatFxPad(pad, down == JNI_TRUE);
 }
+// Pagina 2 de BEAT FX: pad 0 = OFF, pad 1 = LOOPER, el resto vacios (no hacen nada).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxPad2(JNIEnv*, jobject, jint pad, jboolean down) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxPad2(pad, down == JNI_TRUE);
+}
+// Longitud del LOOPER: 0 1/16, 1 1/8, 2 1/4, 3 1/2, 4 BAR
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetLen(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->beatFxSetLen(index);
+}
+// Probador de LEDs de los botones de banco (DIAG): los 4 muestran `value` (0..127); con staircase, value + i.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbe(JNIEnv*, jobject, jint value, jboolean staircase) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setLedProbe(value, staircase == JNI_TRUE);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbeOff(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->clearLedProbe();
+}
 // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetQuant(JNIEnv*, jobject, jint index) {
     std::lock_guard<std::mutex> lk(g.mu);
@@ -1088,7 +1107,8 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += std::string(",\"spring\":") + jsonBool(s.stripSpring);
     j += ",\"throwAux\":" + std::to_string(s.throwAux);
     {
-        // BEAT FX (M7 §4): indices de pad 0..15 (-1 = ninguno), wet 0..1
+        // BEAT FX (M7 §4): active / pending = id de efecto (0..16, -1 = ninguno); held = pads 0..15 (pagina 1) o 16..31 (pagina 2);
+        // page = pagina mostrada (1 | 2); len = longitud del LOOPER (indice en lenLabels); wet 0..1
         const mk2::app::BeatFxStatus& b = s.beatFx;
         j += ",\"beatfx\":{\"active\":" + std::to_string(b.active);
         j += ",\"pending\":" + std::to_string(b.pending);
@@ -1099,11 +1119,25 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
         j += std::string(",\"latch\":") + jsonBool(b.latch);
         j += ",\"wet\":" + jsonNum(b.wet);
         j += ",\"pads\":[";
-        for (int i = 0; i < mk2::kBeatFxCount; ++i) {
+        for (int i = 0; i < 16; ++i) {
             const mk2::BeatFxId id = mk2::beatFxForPad(i);
             j += std::string(i ? "," : "") + "{\"id\":" + jsonStr(mk2::beatFxId(id)) +
                  ",\"name\":" + jsonStr(mk2::beatFxName(id)) + ",\"fam\":" + std::to_string(mk2::app::beatFxFamily(i)) + "}";
         }
+        j += "],\"pads2\":[";  // pagina 2: OFF, LOOPER y 14 vacios ("none", "-")
+        for (int i = 0; i < 16; ++i) {
+            const mk2::BeatFxId id = mk2::beatFxForPad2(i);
+            if (i) j += ",";
+            if (mk2::beatFxPad2Used(i))
+                j += "{\"id\":" + jsonStr(mk2::beatFxId(id)) + ",\"name\":" + jsonStr(mk2::beatFxName(id)) +
+                     ",\"fam\":" + std::to_string(mk2::app::beatFxFamily2(i)) + "}";
+            else
+                j += "{\"id\":\"none\",\"name\":\"-\",\"fam\":0}";
+        }
+        j += "],\"page\":" + std::to_string(b.page);
+        j += ",\"len\":" + std::to_string(b.len);
+        j += ",\"lenLabels\":[";
+        for (int i = 0; i < mk2::kLooperLenCount; ++i) j += std::string(i ? "," : "") + jsonStr(mk2::beatFxLenName(i));
         j += "],\"ctlLabel\":" + jsonStr(b.ctlLabel) + "}";
     }
     {

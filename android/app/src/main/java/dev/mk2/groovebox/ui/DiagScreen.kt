@@ -27,9 +27,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,6 +144,11 @@ fun DiagScreen() {
     val kitPath = remember { GrooveboxService.kitDir(ctx).absolutePath }
     val midi by AppState.midi.collectAsState()
 
+    // El probador de LEDs de banco se apaga solo al salir de DIAG (vuelven los LEDs normales).
+    DisposableEffect(Unit) {
+        onDispose { Thread { NativeBridge.ledProbeOff() }.start() }
+    }
+
     // Refresco cada 100 ms fuera del hilo principal (statusJson toma el mutex nativo).
     LaunchedEffect(Unit) {
         while (true) {
@@ -160,6 +167,7 @@ fun DiagScreen() {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Mk2Card(status, midi)
                 AudioCard(status)
+                LedProbeCard(status.initialized, ::nativeCall)
             }
         }
         val right: @Composable () -> Unit = {
@@ -401,6 +409,85 @@ private fun PadsCard(s: Status, call: (() -> Unit) -> Unit) {
         Line("Voces", s.voices.toString())
         Line("CPU", "${s.cpuPercent} %", if (s.cpuPercent >= 80) Warn else Color.Unspecified)
         if (s.message.isNotEmpty()) Text(s.message, color = Accent, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+/**
+ * Probador de LEDs de los botones de banco del MK2 (BANK_AE..BANK_DH): para descubrir el color real de cada valor del bicolor.
+ * Cada cambio se envía al momento; ESCALERA muestra v, v+1, v+2, v+3 en AE, BF, CG, DH. Se apaga al salir de DIAG.
+ */
+@Composable
+private fun LedProbeCard(enabled: Boolean, call: (() -> Unit) -> Unit) {
+    var value by remember { mutableIntStateOf(2) }
+    var stair by remember { mutableStateOf(false) }
+    var on by remember { mutableStateOf(false) }
+    fun send(v: Int, s: Boolean) {
+        val nv = v.coerceIn(0, 127)
+        value = nv
+        stair = s
+        on = true
+        call { NativeBridge.ledProbe(nv, s) }
+    }
+    SectionCard("PROBAR LEDS DE BANCO") {
+        Text(
+            "Mira los 4 botones de banco del MK2 y anota el color de cada valor.",
+            fontSize = 14.sp, fontWeight = FontWeight.Medium,
+        )
+        Text(
+            "Cada valor (0..127) se envía como CC a los 4 botones A-E, B-F, C-G y D-H. Con ESCALERA, el botón i muestra valor + i " +
+                "(A-E = v, B-F = v+1, C-G = v+2, D-H = v+3), para comparar cuatro valores a la vez.",
+            color = Muted, fontSize = 12.sp,
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            StepButton("−", { send(value - 1, stair) }, { send(value - 10, stair) })
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(value.toString(), fontSize = 34.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                Text(if (on) "valor enviado (pulsación larga ±10)" else "sin enviar (pulsa un valor)", color = Muted, fontSize = 11.sp)
+            }
+            StepButton("+", { send(value + 1, stair) }, { send(value + 10, stair) })
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (i in 0..8) {
+                val sel = on && value == i
+                Button(
+                    onClick = { send(i, stair) },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (sel) Color.Black else Color.White,
+                    ),
+                ) { Text(i.toString(), fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = { send(value, !stair) },
+                enabled = enabled,
+                modifier = Modifier.weight(1f).height(48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (stair) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (stair) Color.Black else Color.White,
+                ),
+            ) { Text(if (stair) "ESCALERA: SÍ" else "ESCALERA: NO", fontWeight = FontWeight.Bold) }
+            OutlinedButton(
+                onClick = { on = false; call { NativeBridge.ledProbeOff() } },
+                enabled = enabled && on,
+                modifier = Modifier.weight(1f).height(48.dp),
+            ) { Text("APAGAR PROBADOR") }
+        }
+        if (on) {
+            Text(
+                if (stair) "AE=$value  BF=${(value + 1).coerceAtMost(127)}  CG=${(value + 2).coerceAtMost(127)}  DH=${(value + 3).coerceAtMost(127)}"
+                else "Los 4 botones de banco muestran $value",
+                color = Accent, fontSize = 14.sp, fontFamily = FontFamily.Monospace,
+            )
+        }
     }
 }
 

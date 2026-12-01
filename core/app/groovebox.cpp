@@ -116,8 +116,11 @@ int beatFxFamily(int pad) {
     static const int fam[16] = {0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7};
     return pad >= 0 && pad < 16 ? fam[pad] : 0;
 }
-const char* beatFxCtlLabel(int pad) {
-    switch (beatFxForPad(pad)) {
+int beatFxFamily2(int pad) { return pad == 1 ? 8 : 0; }
+const char* beatFxCtlLabel(int pad) { return beatFxCtlLabelId(pad >= 0 && pad < 16 ? pad : 0); }
+const char* beatFxCtlLabelId(int effectId) {
+    switch (effectId >= 0 && effectId < kBeatFxCount ? static_cast<BeatFxId>(effectId) : BeatFxId::Off) {
+        case BeatFxId::Looper: return "SPEED";
         case BeatFxId::TapeStop: return "DURATION";
         case BeatFxId::Scratch: return "POSITION";
         case BeatFxId::Gate8:
@@ -364,8 +367,12 @@ constexpr std::int64_t kAutosaveNs = 60 * kSec;
 constexpr std::int64_t kConfirmNs = 10 * kSec;
 // LEDs bicolor de los botones de banco: banco A-D = primer color (blanco esperado), E-H = segundo (rojo esperado).
 // Pendiente de confirmar en hardware: si los colores salen al reves, intercambiar.
+// Los valores 2 y 4 dan "rojo claro" y "rojo oscuro" en el MK2 real (observado; no son blanco/rojo): hasta confirmar los colores
+// con el probador de DIAG (docs/hardware-reference.md), solucion provisional distinguible: A-D = valor 2 fijo, E-H = valor 2
+// parpadeando lento (~1 Hz).
 constexpr int kBankLedLow = 2;
-constexpr int kBankLedHigh = 4;
+constexpr int kBankLedHigh = 2;
+constexpr std::int64_t kBankLedBlinkHalfMs = 500;  // E-H: 500 ms encendido, 500 ms apagado
 
 std::string upperAscii(std::string s) {
     for (char& c : s)
@@ -665,10 +672,13 @@ struct Ctl {
     int bfQuant = 1;            // 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR
     bool bfLatch = false;
     float bfWet = 1.0f;         // 0..1
-    std::vector<int> bfHeld;    // pila de pads (1..15) mantenidos; el ultimo manda
+    // Los pads de BEAT FX se codifican 0..15 = pagina 1 y 16..31 = pagina 2 (pad + 16; 0 y 16 son OFF).
+    std::vector<int> bfHeld;    // pila de pads mantenidos; el ultimo manda
     int bfLatched = -1;         // pad enganchado (latch)
     int bfReq = -1;             // ultimo pad pedido al Engine (para el "pendiente" de la UI)
     float bfCtlX = 0.5f;
+    int bfLen = 2;              // longitud del LOOPER: 0..4 = 1/16, 1/8, 1/4, 1/2, BAR
+    std::array<int, 16> bfDownEnc{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};  // codigo de pad con el que se pulso cada pad fisico (-1 = ninguno): el pad se suelta en su pagina
     // Touch strip FX / THROW (M7 §4b)
     StripTgt stripTarget;
     bool stripSpring = false;
@@ -733,7 +743,8 @@ struct PageSnap {
     PadParams selParams;
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
-    int bfActive = -1, bfPending = -1;  // BEAT FX: pads (0..15) que suena / espera
+    int bfActive = -1, bfPending = -1;  // BEAT FX: id de efecto (0..16) que suena / espera
+    int bfPage = 1;                     // BEAT FX: pagina mostrada (2 con SHIFT)
     bool stripFxValid = false;          // modo FX con destino: los LEDs del strip muestran su valor
     double stripFxNorm = 0.0;
     Rgb stepHue;          // color del pad en edicion de STEP
@@ -1523,17 +1534,20 @@ struct Groovebox::Impl {
             default: return false;
         }
     }
+    static BeatFxId bfIdOf(int enc) { return enc >= 16 ? beatFxForPad2(enc - 16) : beatFxForPad(enc); }
+    bool bfLooperOnLocked() const { return ctl.bfReq >= 0 && bfIdOf(ctl.bfReq) == BeatFxId::Looper; }
     void bfStartLocked(int pad) {
         ctl.bfReq = pad;
-        engine.beatFxStart(beatFxForPad(pad), beatFxQuantTicks(ctl.bfQuant));
+        engine.beatFxStart(bfIdOf(pad), beatFxQuantTicks(ctl.bfQuant));
     }
     void bfStopLocked() {
         ctl.bfReq = -1;
         engine.beatFxStop();
     }
     void bfPadDownLocked(int pad) {
-        if (pad < 0 || pad > 15) return;
-        if (pad == 0) {  // OFF: suelta todo (mantenidos y enganchado)
+        if (pad < 0 || pad > 31) return;
+        if (pad >= 16 && !beatFxPad2Used(pad - 16)) return;  // pagina 2: los pads vacios no hacen nada
+        if (pad == 0 || pad == 16) {  // OFF: suelta todo (mantenidos y enganchado)
             ctl.bfHeld.clear();
             ctl.bfLatched = -1;
             bfStopLocked();
@@ -1562,6 +1576,10 @@ struct Groovebox::Impl {
         else bfStopLocked();
     }
     void bfSetQuantLocked(int i) { ctl.bfQuant = std::min(std::max(i, 0), 4); }
+    void bfSetLenLocked(int i) {
+        ctl.bfLen = std::min(std::max(i, 0), kLooperLenCount - 1);
+        engine.setBeatFxLen(ctl.bfLen);
+    }
     void bfSetLatchLocked(bool on) {
         if (on == ctl.bfLatch) return;
         if (!ctl.bfHeld.empty() || ctl.bfLatched >= 0) bfStopLocked();  // cambiar de modo suelta el efecto
@@ -1578,12 +1596,13 @@ struct Groovebox::Impl {
         x = !(x > 0.0f) ? 0.0f : (x > 1.0f ? 1.0f : x);
         ctl.bfCtlX = x;
         engine.setBeatFxCtl(x, touching);
-        if (touching && ctl.bfReq >= 0 && bfCtlIsWet(beatFxForPad(ctl.bfReq))) bfSetWetLocked(x);
+        if (touching && ctl.bfReq >= 0 && bfCtlIsWet(bfIdOf(ctl.bfReq))) bfSetWetLocked(x);
     }
     // Salir del modo: lo enganchado sigue sonando; lo mantenido se para (los pads soltados despues ya no cuentan).
     void bfLeaveLocked() {
         const bool held = !ctl.bfHeld.empty();
         ctl.bfHeld.clear();
+        ctl.bfDownEnc.fill(-1);
         if (held && ctl.bfLatched < 0) bfStopLocked();
     }
     // Proyecto nuevo / cargado: BEAT FX parado y sin pads mantenidos.
@@ -1616,6 +1635,13 @@ struct Groovebox::Impl {
             };
             x.setDefault = [this] { bfSetWetLocked(1.0f); };
             x.norm = [this](double v) { bfSetWetLocked(static_cast<float>(std::round(v * 100.0) / 100.0)); };
+            f.push_back(std::move(x));
+        }
+        {  // longitud del LOOPER (con el LOOPER activo el jog la cambia directamente, tenga el foco que tenga)
+            Field x = mk("len", "Len", beatFxLenName(ctl.bfLen));
+            x.adjust = [this](int d, Gran g) { bfSetLenLocked(ctl.bfLen + enumStep(d, g)); };
+            x.setDefault = [this] { bfSetLenLocked(2); };
+            x.norm = [this](double v) { bfSetLenLocked(std::min(kLooperLenCount - 1, static_cast<int>(v * kLooperLenCount))); };
             f.push_back(std::move(x));
         }
     }
@@ -4723,8 +4749,10 @@ struct Groovebox::Impl {
             if (lcdc::modeFromPad(p, m)) setModeLocked(m);
             return false;
         }
-        if (ctl.mode == Mode::BeatFx) {  // BEAT FX: los pads disparan efectos, no samples
-            bfPadDownLocked(p);
+        if (ctl.mode == Mode::BeatFx) {  // BEAT FX: los pads disparan efectos, no samples; con SHIFT, los de la pagina 2
+            const int enc = shift.load() ? p + 16 : p;
+            ctl.bfDownEnc[static_cast<size_t>(p)] = enc;  // se suelta en la pagina en que se pulso, aunque SHIFT cambie
+            bfPadDownLocked(enc);
             return false;
         }
         if (ctl.copyHeld) {
@@ -4790,7 +4818,11 @@ struct Groovebox::Impl {
                 {
                     const int slot = padSlot[static_cast<size_t>(e.pad)].exchange(-1);
                     if (slot < 0) {
-                        if (ctl.mode == Mode::BeatFx) bfPadUpLocked(e.pad);
+                        if (ctl.mode == Mode::BeatFx) {
+                            int& enc = ctl.bfDownEnc[static_cast<size_t>(e.pad)];
+                            if (enc >= 0) bfPadUpLocked(enc);
+                            enc = -1;
+                        }
                         return false;
                     }
                     engine.padUp(slot, clock());
@@ -4830,6 +4862,8 @@ struct Groovebox::Impl {
                     tuneJog(e.delta, g);
                 } else if (ctl.mode == Mode::Browse && !ctl.modeHeld) {
                     brJogLocked(e.delta, sh || ctl.jogHeld);  // SHIFT o jog pulsado: de 8 en 8
+                } else if (ctl.mode == Mode::BeatFx && !ctl.modeHeld && bfLooperOnLocked()) {
+                    bfSetLenLocked(ctl.bfLen + (e.delta > 0 ? 1 : (e.delta < 0 ? -1 : 0)));  // LOOPER activo: el jog cambia la longitud
                 } else {
                     adjustFocus(e.delta, g, fast);
                 }
@@ -5342,7 +5376,8 @@ struct Groovebox::Impl {
         if (ctl.mode == Mode::BeatFx) {
             const BeatFxId a = engine.beatFxActive();
             ps.bfActive = a == BeatFxId::Off ? -1 : static_cast<int>(a);
-            ps.bfPending = engine.beatFxPending() ? ctl.bfReq : -1;
+            ps.bfPending = engine.beatFxPending() && ctl.bfReq >= 0 ? static_cast<int>(bfIdOf(ctl.bfReq)) : -1;
+            ps.bfPage = shift.load() ? 2 : 1;
             ps.blink = (clock() / (125 * kMs)) % 2 == 0;
         }
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
@@ -5375,9 +5410,17 @@ struct Groovebox::Impl {
         }
         const PadVis& v = rt.vis[static_cast<size_t>(p)];
         if (ps.view.mode == Mode::BeatFx) {  // un color por familia; activo al maximo, pendiente parpadeando, el resto tenue
-            static const Rgb fam[8] = {mkRgb(127, 127, 127), mkRgb(127, 20, 0), mkRgb(0, 90, 127), mkRgb(127, 100, 0),
-                                       mkRgb(100, 0, 127), mkRgb(0, 127, 40), mkRgb(0, 110, 110), mkRgb(127, 0, 60)};
-            const Rgb base = fam[std::min(std::max(beatFxFamily(p), 0), 7)];
+            static const Rgb fam[9] = {mkRgb(127, 127, 127), mkRgb(127, 20, 0), mkRgb(0, 90, 127), mkRgb(127, 100, 0),
+                                       mkRgb(100, 0, 127), mkRgb(0, 127, 40), mkRgb(0, 110, 110), mkRgb(127, 0, 60),
+                                       mkRgb(90, 127, 0)};  // 8 = LOOP (pagina 2)
+            if (ps.bfPage == 2) {  // pagina 2 (SHIFT): OFF y LOOPER; los demas pads vacios, apagados
+                if (!beatFxPad2Used(p)) return Rgb{};
+                const Rgb b2 = fam[std::min(std::max(beatFxFamily2(p), 0), 8)];
+                if (p == 1 && ps.bfActive == static_cast<int>(BeatFxId::Looper)) return b2;
+                if (p == 1 && ps.bfPending == static_cast<int>(BeatFxId::Looper)) return ps.blink ? b2 : scaled(b2, 0.12f);
+                return scaled(b2, p == 0 ? 0.10f : 0.20f);
+            }
+            const Rgb base = fam[std::min(std::max(beatFxFamily(p), 0), 8)];
             if (p == ps.bfActive) return base;
             if (p == ps.bfPending) return ps.blink ? base : scaled(base, 0.12f);
             return scaled(base, p == 0 ? 0.10f : 0.20f);
@@ -5494,8 +5537,17 @@ struct Groovebox::Impl {
         // LEDs de botones.
         {
             static const Button bankBtn[4] = {Button::BANK_AE, Button::BANK_BF, Button::BANK_CG, Button::BANK_DH};
-            // Solo el boton del banco actual se enciende: A-D con el primer color, E-H con el segundo del bicolor.
-            for (int i = 0; i < 4; ++i) setLed(bankBtn[i], i == curBank % 4 ? (curBank < 4 ? kBankLedLow : kBankLedHigh) : 0);
+            // Solo el boton del banco actual se enciende: A-D fijo, E-H parpadeando lento (ver kBankLedLow / kBankLedHigh).
+            // El probador de DIAG manda sobre esa logica: los 4 botones muestran el mismo valor (o value + i en escalera).
+            const int probe = ledProbeValue.load();
+            const bool stair = ledProbeStair.load();
+            const bool bankOn = curBank < 4 || (now / kMs / kBankLedBlinkHalfMs) % 2 == 0;
+            for (int i = 0; i < 4; ++i) {
+                int v;
+                if (probe >= 0) v = std::min(127, probe + (stair ? i : 0));
+                else v = i == curBank % 4 ? (curBank < 4 ? kBankLedLow : (bankOn ? kBankLedHigh : 0)) : 0;
+                setLed(bankBtn[i], v);
+            }
             setLed(Button::SHIFT, shift.load() ? 2 : 0);
             setLed(Button::FULL_LEVEL, fullLevel.load() ? 2 : 0);
             setLed(Button::PLAY, est.transport == Transport::Stopped ? 0 : 2);
@@ -5681,7 +5733,8 @@ struct Groovebox::Impl {
             m.sgPlay = ps.sm.sgPlay;
         } else if (m.mode == Mode::BeatFx) {
             m.titleLeft = "BEAT FX";
-            m.titleRight = ps.bfActive >= 0 ? std::string(beatFxName(beatFxForPad(ps.bfActive))) : std::string("-");
+            m.titleRight = ps.bfActive >= 0 ? std::string(beatFxName(static_cast<BeatFxId>(ps.bfActive))) : std::string("-");
+            m.bfPage = ps.bfPage;
             m.bfActive = ps.bfActive;
             m.bfPending = ps.bfPending;
             m.bfBlink = ps.blink;
@@ -5831,12 +5884,14 @@ struct Groovebox::Impl {
                 BeatFxStatus& b = s.beatFx;
                 const BeatFxId a = engine.beatFxActive();
                 b.active = a == BeatFxId::Off ? -1 : static_cast<int>(a);
-                b.pending = engine.beatFxPending() ? ctl.bfReq : -1;
+                b.pending = engine.beatFxPending() && ctl.bfReq >= 0 ? static_cast<int>(bfIdOf(ctl.bfReq)) : -1;
+                b.page = shift.load() ? 2 : 1;
+                b.len = ctl.bfLen;
                 b.held = ctl.bfHeld;
                 b.quant = ctl.bfQuant;
                 b.latch = ctl.bfLatch;
                 b.wet = ctl.bfWet;
-                b.ctlLabel = beatFxCtlLabel(b.active >= 0 ? b.active : (ctl.bfReq >= 0 ? ctl.bfReq : 0));
+                b.ctlLabel = beatFxCtlLabelId(b.active >= 0 ? b.active : (ctl.bfReq >= 0 ? static_cast<int>(bfIdOf(ctl.bfReq)) : 0));
             }
             {
                 const MachineParams& m = ctl.mach;
@@ -7212,6 +7267,8 @@ struct Groovebox::Impl {
     // Compartido entre hilos MIDI / UI / audio / anfitrión
     std::atomic<int> bank{0};
     std::atomic<bool> shift{false};
+    std::atomic<int> ledProbeValue{-1};  // probador de LEDs de banco (DIAG): -1 = apagado
+    std::atomic<bool> ledProbeStair{false};
     std::atomic<bool> fullLevel{false};
     std::atomic<bool> quantHeld{false};   // QUANTIZE mantenido (LEDs del grid)
     std::atomic<bool> repeatHeld{false};  // NOTE REPEAT mantenido
@@ -7343,6 +7400,21 @@ void Groovebox::beatFxPad(int pad, bool down) {
     if (down) p_->bfPadDownLocked(pad);
     else p_->bfPadUpLocked(pad);
 }
+void Groovebox::beatFxPad2(int pad, bool down) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (pad < 0 || pad > 15) return;
+    if (down) p_->bfPadDownLocked(pad + 16);
+    else p_->bfPadUpLocked(pad + 16);
+}
+void Groovebox::beatFxSetLen(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->bfSetLenLocked(index);
+}
+void Groovebox::setLedProbe(int value, bool staircase) {
+    p_->ledProbeStair.store(staircase);
+    p_->ledProbeValue.store(std::min(std::max(value, 0), 127));
+}
+void Groovebox::clearLedProbe() { p_->ledProbeValue.store(-1); }
 void Groovebox::beatFxSetQuant(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->bfSetQuantLocked(index);

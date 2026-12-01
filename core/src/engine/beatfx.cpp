@@ -21,7 +21,11 @@ constexpr Info kInfo[kBeatFxCount] = {
     {"rep32", "RPT 1/32"}, {"rep16t", "RPT 16T"}, {"rev", "REVERSE"},    {"tstop", "TAPESTP"},
     {"half", "HALF"},     {"scr", "SCRATCH"},     {"gate8", "GATE 8"},   {"gate16", "GATE16"},
     {"chop", "CHOP"},     {"djflt", "DJ FILT"},   {"echo", "ECHOOUT"},   {"crush", "LO-FI"},
+    {"looper", "LOOPER"},
 };
+constexpr int kPage1Pads = 16;
+constexpr int kLenTicks[kLooperLenCount] = {240, 480, 960, 1920, 3840};
+constexpr const char* kLenNames[kLooperLenCount] = {"1/16", "1/8", "1/4", "1/2", "BAR"};
 
 // Suave por encima de 1 (asintota en 2): acota la realimentacion del echo.
 inline float softLimit(float x) {
@@ -32,7 +36,7 @@ inline float softLimit(float x) {
     return x < 0.0f ? -y : y;
 }
 
-inline int clampPad(int pad) { return pad < 0 ? 0 : (pad >= kBeatFxCount ? kBeatFxCount - 1 : pad); }
+inline int clampPad(int pad) { return pad < 0 ? 0 : (pad >= kPage1Pads ? kPage1Pads - 1 : pad); }
 
 }  // namespace
 
@@ -47,8 +51,21 @@ const char* beatFxName(BeatFxId fx) {
 }
 
 BeatFxId beatFxForPad(int pad) {
-    if (pad < 0 || pad >= kBeatFxCount) return BeatFxId::Off;
+    if (pad < 0 || pad >= kPage1Pads) return BeatFxId::Off;
     return static_cast<BeatFxId>(clampPad(pad));
+}
+
+BeatFxId beatFxForPad2(int pad) { return pad == 1 ? BeatFxId::Looper : BeatFxId::Off; }
+bool beatFxPad2Used(int pad) { return pad == 0 || pad == 1; }
+const char* beatFxLenName(int index) { return kLenNames[index < 0 ? 0 : (index >= kLooperLenCount ? kLooperLenCount - 1 : index)]; }
+int beatFxLenTicks(int index) { return kLenTicks[index < 0 ? 0 : (index >= kLooperLenCount ? kLooperLenCount - 1 : index)]; }
+
+double looperSpeed(float x) {
+    const double t = !(x > 0.0f) ? 0.0 : (x > 1.0f ? 1.0 : static_cast<double>(x));
+    if (t <= 0.24) return -2.0 + 2.0 * t / 0.24;
+    if (t < 0.26) return 0.0;
+    if (t <= 0.5) return (t - 0.26) / 0.24;
+    return 1.0 + 2.0 * (t - 0.5);
 }
 
 BeatFx::BeatFx() = default;
@@ -65,6 +82,10 @@ void BeatFx::prepare(int sampleRate) {
         ne_ = ne;
         echo_.assign(ne_ * 2, 0.0f);
     }
+    if (lb_[0].size() != n_ * 2) {
+        lb_[0].assign(n_ * 2, 0.0f);
+        lb_[1].assign(n_ * 2, 0.0f);
+    }
     const double sr = static_cast<double>(rate_);
     envIn_ = static_cast<float>(1.0 / std::max(1.0, 0.005 * sr));
     envOut_ = envIn_;
@@ -74,6 +95,8 @@ void BeatFx::prepare(int sampleRate) {
     kRate_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.002 * sr)));
     kScr_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.003 * sr)));
     xf10_ = std::max(1, static_cast<int>(0.010 * sr));
+    xL_ = std::max(1, static_cast<int>(0.003 * sr));
+    kLv_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.020 * sr)));
     lagLimit_ = static_cast<double>(n_) - 4.0 - 2.0 * xf10_ - 64.0;
     reset();
 }
@@ -90,6 +113,7 @@ void BeatFx::reset() {
     wetTgt_ = wetCur_ = 1.0f;
     ctlX_ = 0.5f;
     ctlTouch_ = false;
+    lenIdx_ = 2;
 }
 
 bool BeatFx::idle() const {
@@ -133,10 +157,12 @@ void BeatFx::stop() {
     want_ = BeatFxId::Off;
 }
 
-void BeatFx::start(BeatFxId fx) {
+void BeatFx::start(BeatFxId fx) { startVoice(fx); }
+
+BeatFx::Voice* BeatFx::startVoice(BeatFxId fx) {
     if (fx == BeatFxId::Off || static_cast<int>(fx) >= kBeatFxCount || hist_.empty()) {
         stop();
-        return;
+        return nullptr;
     }
     bool echoAlive = false;
     for (Voice& v : v_) {
@@ -167,7 +193,31 @@ void BeatFx::start(BeatFxId fx) {
         std::fill(echo_.begin(), echo_.end(), 0.0f);
         ew_ = 0;
     }
+    if (fx == BeatFxId::Looper) {  // banco de bucle que no use otra voz viva (la que se desvanece conserva el suyo)
+        bool taken[2] = {false, false};
+        for (const Voice& o : v_)
+            if (&o != slot && o.used && o.id == BeatFxId::Looper) taken[o.lbuf & 1] = true;
+        slot->lbuf = !taken[0] ? 0 : (!taken[1] ? 1 : 0);
+    }
     want_ = fx;
+    return slot;
+}
+
+void BeatFx::setLen(int index) {
+    const int idx = index < 0 ? 0 : (index >= kLooperLenCount ? kLooperLenCount - 1 : index);
+    if (idx == lenIdx_) return;
+    lenIdx_ = idx;
+    const Voice* cur = nullptr;
+    for (const Voice& v : v_)
+        if (v.used && !v.leaving && !v.fresh && v.id == BeatFxId::Looper) cur = &v;
+    if (!cur) return;
+    const Voice old = *cur;  // start() puede retirar o robar el slot
+    Voice* s = startVoice(BeatFxId::Looper);
+    if (!s) return;
+    s->inherit = true;
+    s->cs = old.cs;
+    s->ctlUsed = old.ctlUsed;
+    s->lv = old.lv;
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +300,40 @@ void BeatFx::jumpHeads(Voice& v, double to, int xfadeSamples) const {
     v.xfing = true;
 }
 
+// Lectura del bucle del LOOPER en la fase p (0 <= p < L), Hermite de 4 puntos. El banco guarda las muestras q = -xL_-2 .. L+2 en
+// los indices q + xL_ + 2. Costura: en los ultimos xL_ de la fase se mezcla (potencia constante) con q - L, las muestras que
+// precedian al bucle; asi el final enlaza con el principio en cualquier direccion y velocidad.
+void BeatFx::readLoop(const float* b, double p, int64_t L, float& l, float& r) const {
+    auto at = [&](double q, float& ol, float& orr) {
+        const double fl = std::floor(q);
+        const int64_t j = static_cast<int64_t>(fl) + xL_ + 2;
+        const float f = static_cast<float>(q - fl);
+        const float* h = b + 2 * (j - 1);  // j - 1 .. j + 2
+        if (f == 0.0f) {
+            ol = h[2];
+            orr = h[3];
+            return;
+        }
+        for (int ch = 0; ch < 2; ++ch) {
+            const float y0 = h[ch], y1 = h[2 + ch], y2 = h[4 + ch], y3 = h[6 + ch];
+            const float c1 = 0.5f * (y2 - y0);
+            const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+            const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+            (ch == 0 ? ol : orr) = ((c3 * f + c2) * f + c1) * f + y1;
+        }
+    };
+    at(p, l, r);
+    const double seam = static_cast<double>(L - xL_);
+    if (p >= seam) {
+        const float a = static_cast<float>((p - seam) / static_cast<double>(xL_));
+        float l2, r2;
+        at(p - static_cast<double>(L), l2, r2);
+        const float ga = std::cos(a * 1.57079633f), gb = std::sin(a * 1.57079633f);  // potencia constante, sin picos de pendiente
+        l = l * ga + l2 * gb;
+        r = r * ga + r2 * gb;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Efectos
 // ---------------------------------------------------------------------------
@@ -257,8 +341,10 @@ void BeatFx::initVoice(Voice& v, double tps) {
     v.fresh = false;
     v.n = 0;
     v.s0 = static_cast<double>(wc_ - 1);  // primera muestra del efecto = la que acaba de entrar
-    v.ctlUsed = ctlTouch_;
-    v.cs = v.ctlUsed ? ctlX_ : ctlDefault(v.id);
+    if (!v.inherit) {
+        v.ctlUsed = ctlTouch_;
+        v.cs = v.ctlUsed ? ctlX_ : ctlDefault(v.id);
+    }
     v.cnt = 0;
     const double spt = 1.0 / tps;
     switch (v.id) {
@@ -299,6 +385,29 @@ void BeatFx::initVoice(Voice& v, double tps) {
             edly_ = std::min(static_cast<double>(ne_) - 8.0, 360.0 * spt);
             break;
         case BeatFxId::Crush: v.ph = 1.0; break;
+        case BeatFxId::Looper: {
+            // Captura del bucle: las L muestras que acaban 2 antes de la ultima escrita, mas la pre-roll de la costura y 3 de
+            // guarda a cada lado; copia a un banco propio porque el historial (8 s) se sobrescribe mientras el bucle suena.
+            const int64_t X = xL_;
+            int64_t L = std::llround(static_cast<double>(kLenTicks[lenIdx_]) * spt);
+            L = std::max<int64_t>(4 * X, std::min<int64_t>(L, static_cast<int64_t>(n_) - X - 128));
+            v.len = L;
+            const int64_t M = L + X + 5;
+            const int64_t first = static_cast<int64_t>(v.s0) - L - X - 4;  // indice absoluto de la primera muestra
+            size_t src = static_cast<size_t>(first % static_cast<int64_t>(n_));
+            float* dst = lb_[v.lbuf & 1].data();
+            int64_t rem = M;
+            while (rem > 0) {
+                const size_t c = std::min(static_cast<size_t>(rem), n_ - src);
+                std::memcpy(dst, hist_.data() + 2 * src, c * 2 * sizeof(float));
+                dst += 2 * c;
+                rem -= static_cast<int64_t>(c);
+                src = 0;
+            }
+            v.lph = 0.0;
+            if (!v.inherit) v.lv = looperSpeed(v.cs);
+            break;
+        }
         default: break;
     }
 }
@@ -405,6 +514,19 @@ void BeatFx::voiceSample(Voice& v, float xl, float xr, double tick, double tps, 
             yr *= a * b;
             v.slicePos += 1.0;
             ++v.sliceN;
+            break;
+        }
+        case BeatFxId::Looper: {
+            v.lv += (looperSpeed(v.cs) - v.lv) * static_cast<double>(kLv_);
+            readLoop(lb_[v.lbuf & 1].data(), v.lph, v.len, yl, yr);
+            const float g = static_cast<float>(std::min(1.0, std::fabs(v.lv) * 8.0));  // parado = silencio, sin continua
+            yl *= g;
+            yr *= g;
+            v.lph += v.lv;
+            const double Ld = static_cast<double>(v.len);
+            if (v.lph >= Ld) v.lph -= Ld;
+            else if (v.lph < 0.0) v.lph += Ld;
+            if (v.lph >= Ld || v.lph < 0.0) v.lph = 0.0;  // nunca por velocidades extremas
             break;
         }
         case BeatFxId::DjFilter: {
