@@ -487,15 +487,17 @@ struct SeState {
     bool chopBusy = false;  // analisis de transitorios en curso
     std::uint32_t gen = 0;  // generacion: invalida analisis viejos
     SeApplyUndo applyUndo;
-    // LIVE CHOP: `slices` sigue ordenado en el tiempo y su primer elemento es start (corte sin pad, -1); slicePad es
-    // paralelo a slices (pad 0..15 del banco; solo con chop == Live).
+    // LIVE CHOP: `slices` sigue ordenado en el tiempo y su primer elemento es start; slicePad es paralelo a slices (pad
+    // 0..15 del banco, solo con chop == Live): el de start vale -1 hasta que el primer pad golpeado reclama esa region.
     std::vector<int> slicePad;
     bool snap = true;              // ajuste de cada golpe al transitorio / cruce por cero
     bool liveOn = false;           // la preescucha de la region completa la lanzo LIVE y sigue sonando
     std::uint32_t liveStarts = 0;  // previewStartCount() al lanzarla (para saber si el audio ya la arranco)
     struct LiveHit {
         int pad = 0;
-        std::int64_t prev = -1;  // posicion anterior del marcador de ese pad (-1 = no tenia)
+        std::int64_t prev = -1;   // posicion anterior del marcador de ese pad (-1 = no tenia)
+        int kind = 0;             // 0 = marcador LIVE, 1 = el primer pad reclama la region de start, 2 = corte MANUAL
+        std::int64_t frame = -1;  // kind 2: frame del corte anadido
     };
     std::int64_t follow = -1;       // con LIVE sonando: la vista (zoom) sigue al cabezal en vez de al cursor
     std::vector<LiveHit> liveHist;  // historial de golpes (para UNDO), acotado
@@ -3739,6 +3741,7 @@ struct Groovebox::Impl {
             case SeChop::Live: {  // conserva los marcadores (con su pad) que sigan dentro de la region
                 std::vector<std::uint32_t> v(1, st);
                 std::vector<int> vp(1, -1);
+                if (!fresh && se.slicePad.size() == se.slices.size() && !se.slices.empty()) vp[0] = se.slicePad[0];
                 if (!fresh && se.slicePad.size() == se.slices.size())
                     for (size_t i = 1; i < se.slices.size(); ++i) {
                         const std::uint32_t p = se.slices[i];
@@ -3817,7 +3820,7 @@ struct Groovebox::Impl {
         if (seFreeFormLocked()) {
             const bool live = se.chop == SeChop::Live && se.slicePad.size() == se.slices.size();
             std::vector<std::uint32_t> v(1, static_cast<std::uint32_t>(f));
-            std::vector<int> vp(1, -1);
+            std::vector<int> vp(1, live ? se.slicePad[0] : -1);
             for (size_t i = 1; i < se.slices.size(); ++i)
                 if (se.slices[i] > v.back()) {
                     v.push_back(se.slices[i]);
@@ -3887,19 +3890,24 @@ struct Groovebox::Impl {
         it = se.slices.insert(it, p);
         se.sel = static_cast<int>(it - se.slices.begin());
     }
-    // ---- LIVE CHOP: marcadores asignados a pads ----
-    int seLivePadAtLocked(int pad) const {  // indice del marcador del pad (>= 1) o -1
+    // ---- LIVE CHOP / corte secuencial: marcadores asignados a pads ----
+    int seLivePadAtLocked(int pad) const {  // indice del corte del pad (0 = la region de start) o -1
         if (se.slicePad.size() != se.slices.size()) return -1;
-        for (size_t i = 1; i < se.slicePad.size(); ++i)
+        for (size_t i = 0; i < se.slicePad.size(); ++i)
             if (se.slicePad[i] == pad) return static_cast<int>(i);
         return -1;
     }
-    int seLiveFreePadLocked() const {  // primer pad 0..15 sin marcador (-1 si estan los 16)
+    int seLiveFreePadLocked() const {  // primer pad 0..15 sin region (-1 si estan los 16)
         for (int p = 0; p < kPadsPerBank; ++p)
             if (seLivePadAtLocked(p) < 0) return p;
         return -1;
     }
-    int seLiveCountLocked() const { return se.chop == SeChop::Live && !se.slices.empty() ? static_cast<int>(se.slices.size()) - 1 : 0; }
+    int seLiveCountLocked() const {  // regiones con pad (LIVE)
+        if (se.chop != SeChop::Live || se.slicePad.size() != se.slices.size()) return 0;
+        int n = 0;
+        for (int p : se.slicePad) n += p >= 0 ? 1 : 0;
+        return n;
+    }
     // Inserta el marcador de `pad` en `f` manteniendo el orden temporal (si ya hay uno en ese frame, desplaza al
     // siguiente libre). Devuelve su indice.
     int seLiveInsertLocked(std::uint32_t f, int pad) {
@@ -3919,8 +3927,8 @@ struct Groovebox::Impl {
         se.liveOn = false;
         engine.previewStop();
     }
-    // Cabezal de la preescucha LIVE en frames del sample, o -1 si no suena. Justo tras lanzarla (el audio aun no la
-    // ha arrancado) vale start; si acabo sola (llego al final) la deja parada.
+    // Cabezal de la preescucha (PLAY de la pagina SAMPLE, en cualquier troceo) en frames del sample, o -1 si no suena.
+    // Justo tras lanzarla (el audio aun no la ha arrancado) vale start; si acabo sola (llego al final) la deja parada.
     std::int64_t seLivePlayheadLocked() {
         const std::int64_t h = seLivePlayheadRawLocked();
         se.follow = h;
@@ -3945,18 +3953,17 @@ struct Groovebox::Impl {
         return (rate.load() > 0 ? 1000.0 * bufFrames.load() / rate.load() : 0.0) + 10.0;  // sin dato: 1 bloque + 10 ms
     }
     bool seLivePlayingLocked() { return seLivePlayheadLocked() >= 0; }
-    // En la pagina SAMPLE (sin MODE pulsado) con troceo LIVE: los botones de transporte actuan sobre la preescucha
+    // En la pagina SAMPLE (sin MODE pulsado): PLAY / STOP / UNDO actuan sobre la preescucha, no sobre el transporte
     bool seLiveHereLocked() {
         if (ctl.mode != Mode::SampleEdit || ctl.modeHeld) return false;
         seSyncLocked();
-        return se.chop == SeChop::Live;
+        return true;
     }
     void seLiveToggleLocked() {
         seSyncLocked();
-        if (se.chop != SeChop::Live) return;
         if (seLivePlayingLocked()) {
             seLiveStopLocked();
-            say("LIVE STOP");
+            say("PLAY STOP");
             return;
         }
         if (!se.smp) {
@@ -3967,51 +3974,123 @@ struct Groovebox::Impl {
         se.liveStarts = engine.previewStartCount();
         se.liveOn = true;
         engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(se.start), se.end >= fr ? 0u : static_cast<std::uint32_t>(se.end));
-        say("LIVE PLAY");
+        say("PLAY");
     }
-    // Golpe de un pad (0..15; -1 = el primer pad libre) mientras suena la preescucha: marcador en el cabezal.
-    // Devuelve false si no suena (el llamador audiciona el pad).
-    bool seLiveHitLocked(int pad) {
-        const std::int64_t head = seLivePlayheadLocked();
-        if (head < 0 || !se.smp) return false;
-        if (pad < 0) pad = seLiveFreePadLocked();
-        if (pad < 0) {
-            say("NO FREE PAD");
-            return true;
-        }
+    void seLivePushHistLocked(const SeState::LiveHit& h) {
+        se.liveHist.push_back(h);
+        if (static_cast<int>(se.liveHist.size()) > kLiveHistMax) se.liveHist.erase(se.liveHist.begin());
+    }
+    // Frame del golpe: el cabezal OIDO, recortado a (start, end) y ajustado (snap) al ataque / cruce por cero.
+    // Devuelve -1 si la region es demasiado pequena.
+    std::int64_t seHitFrameLocked(std::int64_t head) const {
         const std::int64_t lo = se.start + 1, hi = se.end - 1;
-        if (hi < lo) return true;
+        if (hi < lo) return -1;
         std::int64_t f = std::min(std::max(head, lo), hi);
         if (se.snap) {
             const std::uint32_t r = snapLiveHit(*se.smp, static_cast<std::uint32_t>(f), static_cast<std::uint32_t>(lo), static_cast<std::uint32_t>(hi));
             f = std::min(std::max<std::int64_t>(r, lo), hi);
         }
+        return f;
+    }
+    // MANUAL secuencial (como MPC): cada golpe (cualquier pad) con la preescucha sonando anade un corte en el cabezal.
+    // Los cortes siguen en orden temporal, asi que insertar en medio renumera los pads siguientes.
+    bool seManualChopLocked(std::int64_t head) {
+        const std::int64_t f0 = seHitFrameLocked(head);
+        if (f0 < 0) return true;
+        if (static_cast<int>(se.slices.size()) >= kMaxSlices) {
+            say("MAX SLICES");
+            return true;
+        }
+        auto f = static_cast<std::uint32_t>(f0);
+        auto it = std::lower_bound(se.slices.begin(), se.slices.end(), f);
+        while (it != se.slices.end() && *it == f) {
+            ++f;
+            it = std::lower_bound(se.slices.begin(), se.slices.end(), f);
+        }
+        if (static_cast<std::int64_t>(f) >= se.end) return true;
+        const auto idx = it - se.slices.begin();
+        se.slices.insert(it, f);
+        se.sel = static_cast<int>(idx);
+        se.cursor = f;
+        SeState::LiveHit h;
+        h.kind = 2;
+        h.frame = f;
+        seLivePushHistLocked(h);
+        return true;
+    }
+    // Golpe de un pad (0..15; -1 = el primer pad libre en LIVE) mientras suena la preescucha.
+    //  MANUAL: corte nuevo en el cabezal, sea cual sea el pad.
+    //  LIVE: el PRIMER pad reclama la region que empieza en start (sin corte); los siguientes ponen un corte en el
+    //        cabezal para su pad; volver a golpear uno ya asignado lo mueve (el primero pasa del inicio al cabezal).
+    // Devuelve false si no suena o el troceo no es MANUAL / LIVE (el llamador audiciona el pad).
+    bool seLiveHitLocked(int pad) {
+        if (se.chop != SeChop::Live && se.chop != SeChop::Manual) return false;
+        const std::int64_t head = seLivePlayheadLocked();
+        if (head < 0 || !se.smp) return false;
+        if (se.chop == SeChop::Manual) return seManualChopLocked(head);
+        if (se.slicePad.size() != se.slices.size()) se.slicePad.assign(se.slices.size(), -1);
+        if (pad < 0) pad = seLiveFreePadLocked();
+        if (pad < 0) {
+            say("NO FREE PAD");
+            return true;
+        }
         SeState::LiveHit h;
         h.pad = pad;
+        if (seLiveCountLocked() == 0 && !se.slices.empty()) {  // primer pad: region de start
+            se.slicePad[0] = pad;
+            h.kind = 1;
+            se.sel = 0;
+            se.cursor = se.slices[0];
+            seLivePushHistLocked(h);
+            return true;
+        }
+        const std::int64_t f = seHitFrameLocked(head);
+        if (f < 0) return true;
         const int old = seLivePadAtLocked(pad);
-        if (old >= 0) {  // pad ya asignado: el marcador se mueve
+        if (old == 0) {  // el primer pad vuelve a golpearse: su region pasa a empezar en el cabezal
+            h.prev = se.start;
+            se.slicePad[0] = -1;
+        } else if (old > 0) {  // pad ya asignado: el marcador se mueve
             h.prev = se.slices[static_cast<size_t>(old)];
             se.slices.erase(se.slices.begin() + old);
             se.slicePad.erase(se.slicePad.begin() + old);
         }
         se.sel = seLiveInsertLocked(static_cast<std::uint32_t>(f), pad);
         se.cursor = se.slices[static_cast<size_t>(se.sel)];
-        se.liveHist.push_back(h);
-        if (static_cast<int>(se.liveHist.size()) > kLiveHistMax) se.liveHist.erase(se.liveHist.begin());
+        seLivePushHistLocked(h);
         return true;
     }
-    // UNDO: quita el ultimo marcador colocado (o devuelve el del pad a su sitio anterior si fue un reemplazo).
+    // UNDO: deshace el ultimo golpe (corte MANUAL, marcador LIVE, reclamo del primer pad o un reemplazo).
     bool seLiveUndoLocked() {
         seSyncLocked();
-        if (se.chop != SeChop::Live) return false;
+        if (se.chop != SeChop::Live && se.chop != SeChop::Manual) return false;
         while (!se.liveHist.empty()) {
             const SeState::LiveHit h = se.liveHist.back();
             se.liveHist.pop_back();
+            if (h.kind == 2) {
+                if (se.chop != SeChop::Manual) continue;
+                int i = -1;
+                for (size_t k = 1; k < se.slices.size(); ++k)
+                    if (static_cast<std::int64_t>(se.slices[k]) == h.frame) i = static_cast<int>(k);
+                if (i < 0) continue;  // ya lo quitaron a mano
+                se.slices.erase(se.slices.begin() + i);
+                se.sel = std::min(se.sel, static_cast<int>(se.slices.size()) - 1);
+                say("CHOP UNDONE");
+                return true;
+            }
+            if (se.chop != SeChop::Live || se.slicePad.size() != se.slices.size()) continue;
+            if (h.kind == 1) {
+                if (se.slicePad[0] != h.pad) continue;
+                se.slicePad[0] = -1;
+                say("MARKER UNDONE");
+                return true;
+            }
             const int i = seLivePadAtLocked(h.pad);
-            if (i < 0) continue;  // ya lo quitaron a mano
+            if (i <= 0) continue;  // ya lo quitaron a mano
             se.slices.erase(se.slices.begin() + i);
             se.slicePad.erase(se.slicePad.begin() + i);
-            if (h.prev > se.start && h.prev < se.end) seLiveInsertLocked(static_cast<std::uint32_t>(h.prev), h.pad);
+            if (h.prev == se.start) se.slicePad[0] = h.pad;
+            else if (h.prev > se.start && h.prev < se.end) seLiveInsertLocked(static_cast<std::uint32_t>(h.prev), h.pad);
             se.sel = std::min(se.sel, static_cast<int>(se.slices.size()) - 1);
             say("MARKER UNDONE");
             return true;
@@ -4075,6 +4154,7 @@ struct Groovebox::Impl {
         const bool wasLive = se.chop == SeChop::Live;
         se.chop = c;
         if (wasLive && changed) seLiveStopLocked();
+        if (changed) se.liveHist.clear();
         // Entrar en LIVE empieza sin marcadores; salir de LIVE a MANUAL conserva los cortes (sin pads)
         seRecomputeLocked(changed && c == SeChop::Live);
     }
@@ -4095,8 +4175,8 @@ struct Groovebox::Impl {
             say("EMPTY PAD");
             return;
         }
-        if (se.chop == SeChop::Live && index >= 0) {  // LIVE: el indice es un pad del banco; sonando = marca, parado = audiciona
-            if (seLiveHitLocked(index)) return;
+        if (index >= 0 && seLiveHitLocked(index)) return;  // MANUAL / LIVE con la preescucha sonando: el golpe corta
+        if (se.chop == SeChop::Live && index >= 0) {  // LIVE: el indice es un pad del banco; parado = audiciona su region
             const int i = seLivePadAtLocked(index);
             if (i < 0) {
                 say("NO SLICE " + std::to_string(index + 1));
@@ -4122,7 +4202,7 @@ struct Groovebox::Impl {
 
     // ---- Apply / crop / undo ----
     bool seUndoAvailableLocked() {
-        if (se.chop == SeChop::Live && !se.liveHist.empty()) return true;
+        if (!se.liveHist.empty()) return true;
         if (se.applyUndo.valid) return true;
         std::lock_guard<std::mutex> lk(smpMu);
         return ctl.selectedSlot >= 0 && cropUndo[static_cast<size_t>(ctl.selectedSlot)].valid;
@@ -4145,15 +4225,16 @@ struct Groovebox::Impl {
         j.dest = seDestLocked();
         j.amodeNew = newMode;
         if (se.chop == SeChop::Live) {  // cada marcador va a SU pad del banco de destino; el tramo start..1er marcador no se usa
-            if (se.slices.size() < 2 || se.slicePad.size() != se.slices.size()) {
+            if (seLiveCountLocked() == 0) {
                 say("NO MARKERS");
                 return;
             }
             seLiveStopLocked();
             se.liveHist.clear();  // desde aqui UNDO deshace el apply
             j.dest = seDestLocked() / kPadsPerBank * kPadsPerBank;
-            j.pts.assign(se.slices.begin() + 1, se.slices.end());
-            j.padOff.assign(se.slicePad.begin() + 1, se.slicePad.end());
+            const std::ptrdiff_t from = se.slicePad[0] >= 0 ? 0 : 1;  // la region de start solo si un pad la reclamo
+            j.pts.assign(se.slices.begin() + from, se.slices.end());
+            j.padOff.assign(se.slicePad.begin() + from, se.slicePad.end());
         } else {
             j.pts = se.slices;
         }
@@ -4477,7 +4558,7 @@ struct Groovebox::Impl {
             x.norm = [this](double v) { seSetChopLocked(static_cast<SeChop>(std::min(4, static_cast<int>(v * 5))), se.count, se.sens, se.bars); };
             f.push_back(std::move(x));
         }
-        if (se.chop == SeChop::Live) {  // solo visible en LIVE: ajuste de cada golpe al transitorio
+        if (se.chop == SeChop::Live || se.chop == SeChop::Manual) {  // solo en LIVE / MANUAL: ajuste de cada golpe al transitorio
             Field x = mk("snap", "Snap", se.snap ? "ON" : "OFF");
             x.adjust = [this](int d, Gran) { se.snap = d > 0; };
             x.setDefault = [this] { se.snap = true; };
@@ -4580,12 +4661,12 @@ struct Groovebox::Impl {
         o.busy = seBusyLocked();
         o.applyUndo = se.applyUndo.valid;
         o.snap = se.snap;
+        o.playhead = seLivePlayheadLocked();  // PLAY de la pagina SAMPLE: vale en cualquier troceo
+        o.livePlaying = o.playhead >= 0;
+        o.liveUndo = !se.liveHist.empty();
         if (se.chop == SeChop::Live) {
             o.slicePad = se.slicePad;
             o.liveCount = seLiveCountLocked();
-            o.playhead = seLivePlayheadLocked();
-            o.livePlaying = o.playhead >= 0;
-            o.liveUndo = !se.liveHist.empty();
         }
         std::lock_guard<std::mutex> lk(smpMu);
         o.cropUndo = cropUndo[static_cast<size_t>(se.slot)].valid;
@@ -4620,13 +4701,13 @@ struct Groovebox::Impl {
         m.seLive = s.live;
         const bool padsOk = s.live && s.slicePad.size() == s.slices.size();
         for (size_t i = 0; i < s.slices.size(); ++i) {
-            if (padsOk && i > 0) ++m.seLiveCount;
+            if (padsOk && s.slicePad[i] >= 0) ++m.seLiveCount;
             if (!inView(s.slices[i])) continue;
-            if (padsOk && i == 0) continue;  // LIVE: el corte 0 es start (ya lo dibujan los corchetes), no un marcador
+            if (padsOk && s.slicePad[i] < 0) continue;  // LIVE: start sin pad no es un marcador (lo dibujan los corchetes)
             m.seMarkPx.push_back(col(s.slices[i]));
             m.seMarkNo.push_back(padsOk ? s.slicePad[i] + 1 : static_cast<int>(i) + 1);
         }
-        if (s.live && s.playhead >= 0 && inView(s.playhead)) m.sePlayPx = std::min(col(s.playhead), lcdc::kSeCols - 1);
+        if (s.playhead >= 0 && inView(s.playhead)) m.sePlayPx = std::min(col(s.playhead), lcdc::kSeCols - 1);
         if (!s.slices.empty() && s.sel >= 0 && s.sel < static_cast<int>(s.slices.size())) {
             const std::int64_t a = s.slices[static_cast<size_t>(s.sel)];
             const std::int64_t b = s.sel + 1 < static_cast<int>(s.slices.size()) ? static_cast<std::int64_t>(s.slices[static_cast<size_t>(s.sel) + 1]) : s.end;
@@ -6066,7 +6147,7 @@ struct Groovebox::Impl {
             seSyncLocked();
             ps.se.valid = se.smp != nullptr;
             ps.se.smp = se.smp;
-            ps.se.playhead = se.chop == SeChop::Live ? seLivePlayheadLocked() : -1;  // antes de la vista: la vista sigue al cabezal
+            ps.se.playhead = seLivePlayheadLocked();  // antes de la vista: la vista sigue al cabezal
             seView(ps.se.vs, ps.se.vl);
             ps.se.start = se.start;
             ps.se.end = se.end;
@@ -6121,7 +6202,7 @@ struct Groovebox::Impl {
             // preescucha parada, mas brillante); los pads libres, muy tenues
             const Rgb liveHue = ps.se.hue.r + ps.se.hue.g + ps.se.hue.b > 0 ? ps.se.hue : hueColor(0, 16);
             int idx = -1;
-            for (size_t i = 1; i < ps.se.slicePad.size(); ++i)
+            for (size_t i = 0; i < ps.se.slicePad.size(); ++i)
                 if (ps.se.slicePad[i] == p) idx = static_cast<int>(i);
             if (idx < 0) return scaled(liveHue, 0.05f);
             bool bright = false;
@@ -6282,7 +6363,7 @@ struct Groovebox::Impl {
             lit(Button::SHIFT, shift.load());
             lit(Button::FULL_LEVEL, fullLevel.load());
             // SAMPLE + LIVE: PLAY pleno mientras suena la preescucha (tenue parado); el transporte no cuenta
-            const bool livePlay = md == Mode::SampleEdit && !ps.view.modeMenu && ps.se.live;
+            const bool livePlay = md == Mode::SampleEdit && !ps.view.modeMenu;
             lit(Button::PLAY, livePlay ? ps.se.playhead >= 0 : est.transport != Transport::Stopped);
             lit(Button::STOP, false);
             lit(Button::PLAY_START, false);
@@ -8955,8 +9036,7 @@ void Groovebox::sampleLiveToggle() {
 void Groovebox::sampleLiveHit(int pad) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->seSyncLocked();
-    if (p_->se.chop != SeChop::Live) return;
-    if (pad < 0) {
+    if (pad < 0) {  // CHOP de la tablet: MANUAL = corte en el cabezal, LIVE = siguiente pad libre
         if (!p_->seLiveHitLocked(-1)) p_->say("PLAY FIRST");
         return;
     }

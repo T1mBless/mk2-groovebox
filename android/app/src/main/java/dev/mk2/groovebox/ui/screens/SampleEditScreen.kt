@@ -176,7 +176,7 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                 LcdChoice(label, info.chop == id, { chop(mode = id) }, Modifier.weight(1f))
             }
         }
-        Row(Modifier.fillMaxWidth().height(if (info.isLive) 52.dp else 44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(if (info.isLive || info.isManual) 52.dp else 44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (info.isLive) {
                 // LIVE CHOP: PLAY lanza la región start..end por la preescucha; tocar la onda (o los pads) mientras suena
                 // pone un marcador en el cabezal. El núcleo asigna el siguiente pad libre al tocar la onda.
@@ -187,8 +187,16 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                 LcdChoice(if (info.snap) "SNAP ON" else "SNAP OFF", info.snap, { ui.cmd { sampleSetSnap(!info.snap) } }, Modifier.width(150.dp))
                 LcdButton("DESHACER", { ui.cmd { sampleLiveUndo() } }, Modifier.width(150.dp), enabled = info.liveUndo, size = 24.sp)
                 LcdText("MARC ${info.liveCount}/16  TOCA LA ONDA", Modifier.padding(start = 6.dp), size = 22.sp)
-            } else if (info.chop == "manual") {
-                LcdText("MANUAL: DOBLE TOQUE = SLICE · PULSACIÓN LARGA = QUITAR", size = 22.sp)
+            } else if (info.isManual) {
+                // MANUAL secuencial (MPC): con PLAY sonando, cada CHOP (o toque en la onda, o pad) añade un corte en el cabezal
+                LcdButton(
+                    if (info.livePlaying) "■ STOP" else "PLAY", { ui.cmd { sampleLiveToggle() } },
+                    Modifier.width(150.dp), inverse = info.livePlaying, size = 34.sp,
+                )
+                LcdButton("CHOP", { ui.cmd { sampleLiveHit(-1) } }, Modifier.width(150.dp), enabled = info.livePlaying, size = 34.sp)
+                LcdChoice(if (info.snap) "SNAP ON" else "SNAP OFF", info.snap, { ui.cmd { sampleSetSnap(!info.snap) } }, Modifier.width(140.dp))
+                LcdButton("DESHACER", { ui.cmd { sampleLiveUndo() } }, Modifier.width(140.dp), enabled = info.liveUndo, size = 24.sp)
+                LcdText("CORTES ${info.slices.size}", Modifier.padding(start = 6.dp), size = 22.sp)
             } else {
                 LcdChoice("−", false, { chop(count = (info.count - 1).coerceAtLeast(1)) }, Modifier.width(48.dp), size = 28.sp)
                 Box(Modifier.width(52.dp), contentAlignment = Alignment.Center) { LcdText("${info.count}", size = 30.sp) }
@@ -346,7 +354,7 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
 
     // LIVE sonando con zoom: la vista sigue al cabezal (se recoloca al acercarse a un borde)
     LaunchedEffect(info.playhead, info.livePlaying) {
-        if (info.isLive && info.livePlaying && info.playhead >= 0 && view.span < 1f) {
+        if (info.livePlaying && info.playhead >= 0 && view.span < 1f) {
             val c = info.playhead.toFloat() / frames
             if (c < view.vs + view.span * 0.1f || c > view.vs + view.span * 0.8f) view.centerOn((c + view.span * 0.3f).coerceAtMost(1f))
         }
@@ -480,8 +488,8 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                         }
                         else -> {
                             // Toque: sobre un marcador no hace nada; si no, selecciona y escucha el slice o (doble toque) añade uno.
-                            if (inf0.isLive && inf0.livePlaying) {
-                                // LIVE sonando: cualquier toque marca el cabezal en el siguiente pad libre (1..16)
+                            if ((inf0.isLive || inf0.isManual) && inf0.livePlaying) {
+                                // LIVE / MANUAL sonando: cualquier toque marca el cabezal (LIVE: siguiente pad libre; MANUAL: nuevo corte)
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 ui.cmd { sampleLiveHit(-1) }
                             } else if (target == null) {
@@ -592,7 +600,7 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
         handle(xOf(endF), false, "E")
 
         // Cabezal de LIVE: línea gruesa con triángulo arriba, se mueve con cada sondeo.
-        if (info.isLive && info.livePlaying && info.playhead >= 0) {
+        if (info.livePlaying && info.playhead >= 0) {
             val px = xOf(info.playhead)
             if (px in 0f..w) {
                 drawLine(p.lit, Offset(px, 0f), Offset(px, h), strokeWidth = 6.dp.toPx())
@@ -702,9 +710,9 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
         listOf(
             FKey("◄ SLICE", enabled = has && n > 0, onPress = { go(-1) }),
             FKey("SLICE ►", enabled = has && n > 0, onPress = { go(1) }),
-            FKey(if (auditioning) "■ PARAR" else "ESCUCHAR", enabled = has, active = auditioning, onPress = {
-                if (auditioning) { setAuditioning(false); ui.cmd { sampleAudition(-2) } }
-                else { setAuditioning(true); ui.cmd { sampleAudition(-1) } }
+            // PLAY de la página: región start..end por la preescucha con el cabezal (cualquier troceo; no toca el transporte)
+            FKey(if (info?.livePlaying == true) "■ PARAR" else "PLAY", enabled = has, active = info?.livePlaying == true, onPress = {
+                ui.cmd { sampleLiveToggle() }
             }),
             FKey("APLICAR → PADS", enabled = has && n > 0, onPress = { ui.openMenu(UiMenu.SAMPLE_APPLY) }),
             if (info?.cropUndo == true) {

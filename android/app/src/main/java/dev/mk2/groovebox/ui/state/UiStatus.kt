@@ -136,9 +136,10 @@ data class SampleEditInfo(
     val liveUndo: Boolean = false,
 ) {
     val isLive: Boolean get() = chop == "live"
+    val isManual: Boolean get() = chop == "manual"
 
     /** Indice en [slices] del marcador del pad [pad] (0..15) o -1. */
-    fun markerOfPad(pad: Int): Int = (1 until slicePad.size).firstOrNull { slicePad[it] == pad } ?: -1
+    fun markerOfPad(pad: Int): Int = (0 until slicePad.size).firstOrNull { slicePad[it] == pad } ?: -1
 
     val hasSample: Boolean get() = frames > 0
     val durationSec: Double get() = if (rate > 0) frames.toDouble() / rate else 0.0
