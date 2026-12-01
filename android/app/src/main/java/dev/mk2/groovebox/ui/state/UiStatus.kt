@@ -38,6 +38,10 @@ data class UiStatus(
     val nativeSelectedSlot: Int = -1,
     /** Mute de los 16 pads del banco actual (vacío si no se informa). */
     val padMutes: List<Boolean> = emptyList(),
+    /** Índices de slot (0..127) silenciados, de todos los bancos. Vacío si el núcleo no lo informa. */
+    val mutedSlots: Set<Int> = emptySet(),
+    /** true si el JSON traía `mutedSlots` (para distinguir "ninguno" de "no informado"). */
+    val mutedSlotsKnown: Boolean = false,
     /** "tune", "vol", "focus" o "" si no se informa. */
     val stripMode: String = "",
     val levels16: Boolean = false,
@@ -578,6 +582,8 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             page = parsePage(o.optJSONObject("page")),
             nativeSelectedSlot = o.optInt("selectedSlot", -1),
             padMutes = parseBooleans(o.optJSONArray("padMutes")),
+            mutedSlots = o.optJSONArray("mutedSlots")?.let { a -> (0 until a.length()).map { a.optInt(it, -1) }.filter { it >= 0 }.toSet() } ?: emptySet(),
+            mutedSlotsKnown = o.has("mutedSlots"),
             stripMode = o.optString("stripMode"),
             levels16 = o.optBoolean("levels16"),
             levels16Type = o.optString("levels16Type", "vel").lowercase().ifEmpty { "vel" },

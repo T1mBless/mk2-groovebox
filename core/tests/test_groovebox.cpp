@@ -1171,6 +1171,21 @@ TEST(pad_mute_silences_live_and_sequence_and_leds_dim) {
     CHECK(countNoteOn(r, 0) > c0);
 }
 
+TEST(slot_mutes_cover_all_banks) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.toggleSlotMute(37);  // banco C, pad 6 (el banco visible es A)
+    const auto st = r.gb.status();
+    CHECK(st.slotMutes[37]);
+    CHECK(!st.slotMutes[36]);
+    CHECK(!st.padMutes[5]);  // padMutes sigue siendo solo el banco visible
+    r.gb.setBank(2);
+    CHECK(r.gb.status().padMutes[5]);
+    r.gb.toggleSlotMute(37);
+    CHECK(!r.gb.status().slotMutes[37]);
+}
+
 TEST(sixteen_levels_plays_last_pad_with_growing_velocity_and_records_it) {
     Rig r;
     r.gb.loadTestKit(0);
@@ -5012,6 +5027,30 @@ TEST(seq_page_fields_copy_clear_confirmations_and_view) {
     r.advanceMs(1200);
     r.gb.pumpUi();
     CHECK(!r.t.sysex.empty());
+}
+
+TEST(step_page_bank_change_moves_edited_pad_to_same_pad_of_new_bank) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.render(2);
+    // fuera de STEP: el cambio de banco no toca el pad en edicion
+    r.gb.setBank(1);
+    CHECK_EQ(r.gb.status().bank, 1);
+    r.gb.setBank(0);
+    modePad(r, 6);  // STEP
+    CHECK(r.gb.page().mode == Mode::StepSeq);
+    r.gb.adjustField(fieldIdx(r, "stepPad"), 5, false);
+    CHECK_EQ(r.gb.status().seq.stepPad, 5);
+    r.gb.setBank(2);  // API publica
+    CHECK_EQ(r.gb.status().seq.stepPad, 2 * 16 + 5);
+    r.press(Button::BANK_BF);  // botones BANK
+    CHECK_EQ(r.gb.status().seq.stepPad, 1 * 16 + 5);
+    r.press(Button::PAD_MUTE);  // sale de STEP
+    CHECK(r.gb.page().mode != Mode::StepSeq);
+    r.gb.setBank(3);
+    CHECK_EQ(r.gb.status().bank, 3);
+    CHECK_EQ(r.gb.status().seq.stepPad, 1 * 16 + 5);  // sin cambios fuera de STEP
 }
 
 TEST(step_page_pads_toggle_steps_without_sounding_or_recording_and_shift_accents) {

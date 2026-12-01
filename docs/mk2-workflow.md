@@ -31,6 +31,7 @@ Estado: **aprobado por el usuario** (2026-11-30). **M1 validado en hardware** (2
 | **ZOOM** | Zoom de la onda en SAMPLE EDIT y vista por compás en SEQ |
 | **TUNE** (mantener) + jog | Afinar el pad seleccionado. Con el strip, en continuo |
 | **COPY** (mantener) + pad A + pad B | Copiar el pad A (sample y parámetros) al B. En SEQ, copiar un compás |
+| **BANK A/E..D/H** (+SHIFT = E..H) | Cambia de banco. SEQ EDIT de la tablet tiene pestañas de banco A–H (16 filas por banco, como Koala) y una vista USADOS. En STEP, cambiar de banco lleva el pad en edición al mismo pad del banco nuevo |
 | **ERASE** (mantener) + pad | Borrar ese pad de la secuencia mientras suena. En parado, borra todos sus eventos |
 | **PAD MUTE** | Modo mute: los pads se silencian o activan y el LED lo refleja |
 | **16 LEVELS** | El último pad se reparte en los 16 pads. SHIFT+16 LEVELS recorre los tipos VEL / TUNE / FILTER / DECAY. En TUNE, los pads siguen una **escala** (15: cromática, mayor, menores, modos, pentatónicas, blues, hirajoshi, tonos enteros) con **root** y **octava** (campos `scale`, `root` y `oct` de MAIN); la tónica se ilumina en blanco |

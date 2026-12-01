@@ -26,7 +26,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -38,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -84,7 +85,10 @@ import kotlin.math.roundToInt
 /**
  * Pantalla SEQ EDIT (modo "seq"), estilo C: rejilla grande de pads x pasos en el LCD.
  *
- * Filas = pads con eventos en la secuencia activa + el pad seleccionado + los añadidos con "+ PISTA". Columnas = pasos
+ * Vista tipo Koala: pestañas de banco A–H en la barra (tocar = cambiar de banco en el núcleo y el MK2; "A*" = ese banco
+ * tiene eventos en la secuencia). Vista BANCO (por defecto): filas = los 16 pads de `ui.bank` en orden 01..16 (sin sample
+ * = atenuado y "--"). Vista USADOS: pads con eventos de cualquier banco + el seleccionado + los añadidos con "+ PISTA"
+ * (su diálogo tiene pestañas A–H propias, sin cambiar el banco del núcleo). Columnas = pasos
  * del compás visible (o del loop entero con LOOP) según la rejilla. La rejilla y el cabezal son dos Canvas
  * superpuestos: el de celdas solo se redibuja si cambian los eventos, los pendientes o la vista previa de un gesto, y
  * el cabezal (`ui.seqTick`) solo invalida su propio dibujo, así que el sondeo de 33 ms no recompone nada.
@@ -104,7 +108,8 @@ fun SequenceScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
     var bar by rememberSaveable { mutableIntStateOf(0) }
     var showAll by rememberSaveable { mutableStateOf(false) }
     var extra by remember { mutableStateOf<List<Int>>(emptyList()) }
-    val mutes by remember(ui) { derivedStateOf { ui.core.padMutes } }
+    var usedView by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) { ui.refreshAllNames() }
 
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Sin onLongPress en el LCD: la pulsación larga de las celdas (mover) no debe abrir el menú de paleta.
@@ -133,9 +138,10 @@ fun SequenceScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
                     SeqToolbar(
                         ui, seq, gridIdx, { gridIdx = it }, barIdx, { bar = it }, showAll, { showAll = it },
                         onDialog = { dialog = it },
+                        usedView = usedView, onUsedView = { usedView = it },
                     )
                     SeqGrid(
-                        ui, seq, mutes, extra, from, to, stepTicks, cols, showAll,
+                        ui, seq, usedView, extra, from, to, stepTicks, cols, showAll,
                         Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
@@ -170,7 +176,17 @@ private fun SeqToolbar(
     showAll: Boolean,
     onAll: (Boolean) -> Unit,
     onDialog: (SeqDialog) -> Unit,
+    usedView: Boolean,
+    onUsedView: (Boolean) -> Unit,
 ) {
+    // Bancos con eventos en la secuencia actual (bloques de 7: el índice 1 es el slot).
+    val events = ui.seqEvents
+    val bankHasEvents = remember(events) {
+        val a = BooleanArray(8)
+        var k = 1
+        while (k < events.size) { val b = events[k] / 16; if (b in 0..7) a[b] = true; k += 7 }
+        a
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // Seq 01..16: la actual marcada, la siguiente parpadeando.
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -186,13 +202,22 @@ private fun SeqToolbar(
             Box(Modifier.width(60.dp), contentAlignment = Alignment.Center) { LcdText(gridLabel(gridIdx), size = 26.sp) }
             LcdChoice(">", false, { onGrid((gridIdx + 1) % 8) }, Modifier.width(44.dp), size = 28.sp)
             Spacer(Modifier.width(4.dp))
-            LcdChoice("+ PISTA", false, { onDialog(SeqDialog.ADD_LANE) }, Modifier.weight(1f), size = 22.sp)
+            if (usedView) LcdChoice("+ PISTA", false, { onDialog(SeqDialog.ADD_LANE) }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("COPIAR A…", false, { onDialog(SeqDialog.COPY) }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("LIMPIAR", false, { onDialog(SeqDialog.CLEAR) }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("EXPORTAR", false, { onDialog(SeqDialog.EXPORT) }, Modifier.weight(1f), size = 22.sp)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            LcdText("COMPÁS", Modifier.padding(end = 4.dp), size = 22.sp)
+            LcdText("BANCO", Modifier.padding(end = 2.dp), size = 22.sp)
+            for (b in 0 until 8) {
+                LcdChoice(
+                    "${'A' + b}", !usedView && ui.bank == b,
+                    { onUsedView(false); ui.cmd { setBank(b) } },
+                    Modifier.width(52.dp), size = 22.sp, marked = bankHasEvents[b],
+                )
+            }
+            LcdChoice("USADOS", usedView, { onUsedView(true) }, Modifier.width(104.dp), size = 22.sp)
+            LcdText("COMPÁS", Modifier.padding(start = 8.dp, end = 4.dp), size = 22.sp)
             Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (b in 0 until seq.bars) {
                     LcdChoice("${b + 1}", !showAll && b == bar, { onAll(false); onBar(b) }, Modifier.width(52.dp))
@@ -205,17 +230,21 @@ private fun SeqToolbar(
 
 private const val MAX_BARS = 16
 
-/** Elegir un pad del banco visible para añadir como pista. */
+/** Elegir un pad de cualquier banco para añadir como pista (pestañas A–H locales; no cambia el banco del núcleo). */
 @Composable
 private fun AddLaneDialog(ui: Mk2Ui, extra: List<Int>, onAdd: (Int) -> Unit, onClose: () -> Unit) {
+    var tab by remember { mutableIntStateOf(ui.bank) }
     LcdModal(onClose) {
-        LcdText("+ PISTA: ELIGE UN PAD DEL BANCO ${'A' + ui.bank}", size = 26.sp)
+        LcdText("+ PISTA: ELIGE UN PAD", size = 26.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (b in 0 until 8) LcdChoice("${'A' + b}", tab == b, { tab = b }, Modifier.weight(1f), size = 22.sp)
+        }
         for (r in 0 until 4) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (c in 0 until 4) {
                     val n = r * 4 + c
-                    val slot = ui.bank * 16 + n
-                    val name = ui.names.getOrElse(n) { "" }
+                    val slot = tab * 16 + n
+                    val name = ui.nameOf(slot)
                     LcdChoice(
                         String.format(Locale.US, "%02d %s", n + 1, name.take(7)), slot in extra,
                         { onAdd(slot); ui.selectSlotSilently(slot); onClose() },
@@ -289,7 +318,7 @@ private fun pendingKey(slot: Int, absCol: Int): Long = (slot.toLong() shl 32) or
 private fun SeqGrid(
     ui: Mk2Ui,
     seq: SeqInfo,
-    mutes: List<Boolean>,
+    usedView: Boolean,
     extra: List<Int>,
     from: Int,
     to: Int,
@@ -301,18 +330,26 @@ private fun SeqGrid(
     val events = ui.seqEvents
     val selected = ui.effectiveSlot
     // Filas: pads con eventos (en todo el loop, para que no salten al cambiar de compás) + el seleccionado + los añadidos.
-    val lanes = remember(events, selected, extra) {
+    val withEvents = remember(events) {
         val s = HashSet<Int>()
         var k = 1
         while (k < events.size) { s += events[k]; k += 7 }
-        if (selected >= 0) s += selected
-        s.addAll(extra)
-        s.sorted()
+        s
+    }
+    val lanes = remember(withEvents, selected, extra, usedView, ui.bank) {
+        if (!usedView) {
+            List(16) { ui.bank * 16 + it }
+        } else {
+            val s = HashSet<Int>(withEvents)
+            if (selected >= 0) s += selected
+            s.addAll(extra)
+            s.sorted()
+        }
     }
     val model = remember(events, lanes, from, to, stepTicks, cols) {
         buildModel(events, lanes.withIndex().associate { it.value to it.index }, from, to, stepTicks, cols, lanes.size)
     }
-    val laneColors = remember(lanes, ui.names, ui.bank) { lanes.map { padFamilyColor(ui.nameOf(it)) } }
+    val laneColors = remember(lanes, ui.names, ui.allNames, ui.bank) { lanes.map { padFamilyColor(ui.nameOf(it)) } }
     val pending = remember { mutableStateMapOf<Long, Int>() }
     var preview by remember { mutableStateOf<CellPreview?>(null) }
     // Lo pendiente (pintado antes de que el núcleo confirme) se descarta al llegar los eventos nuevos o a los 1,2 s.
@@ -328,12 +365,25 @@ private fun SeqGrid(
     Column(modifier) {
         Ruler(ui, from, to, stepTicks, cols, beatSteps, barSteps, showAll)
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val laneH: Dp = (maxHeight / lanes.size).coerceIn(34.dp, 60.dp)
-            Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                LaneLabels(ui, lanes, mutes, laneH, Modifier.width(LabelW))
+            val laneH: Dp = (maxHeight / lanes.size).coerceIn(if (usedView) 34.dp else 40.dp, 60.dp)
+            val vScroll = rememberScrollState()
+            val density = LocalDensity.current
+            val viewportPx = with(density) { maxHeight.roundToPx() }
+            // Al cambiar de banco/vista el scroll vuelve arriba; si el pad seleccionado está en el banco, se deja visible.
+            LaunchedEffect(ui.bank, usedView) {
+                vScroll.scrollTo(0)
+                val row = selected - ui.bank * 16
+                if (!usedView && row in 0 until 16) {
+                    val bottom = with(density) { (laneH * (row + 1)).toPx() }.roundToInt()
+                    val target = bottom - viewportPx
+                    if (target > 0) vScroll.animateScrollTo(target)
+                }
+            }
+            Row(Modifier.fillMaxWidth().verticalScroll(vScroll)) {
+                LaneLabels(ui, lanes, withEvents, !usedView, laneH, Modifier.width(LabelW))
                 Box(Modifier.weight(1f).height(laneH * lanes.size)) {
                     CellsCanvas(
-                        lanes, laneColors, mutes, ui.bank, model, pending, { preview }, from, stepTicks, cols, beatSteps,
+                        lanes, laneColors, ui::isSlotMuted, model, pending, { preview }, from, stepTicks, cols, beatSteps,
                         Modifier.fillMaxSize().gridGestures(ctx, ui, pending, { preview = it }, haptic),
                     )
                     PlayheadCanvas(ui, from, to, stepTicks, cols, Modifier.fillMaxSize())
@@ -381,13 +431,15 @@ private fun Ruler(ui: Mk2Ui, from: Int, to: Int, stepTicks: Int, cols: Int, beat
 
 /** Nombre del pad de cada pista (tocar = seleccionarlo) y su mute (M). */
 @Composable
-private fun LaneLabels(ui: Mk2Ui, lanes: List<Int>, mutes: List<Boolean>, laneH: Dp, modifier: Modifier) {
+private fun LaneLabels(ui: Mk2Ui, lanes: List<Int>, withEvents: Set<Int>, bankView: Boolean, laneH: Dp, modifier: Modifier) {
     val p = LocalLcdPalette.current
     val selected = ui.effectiveSlot
     Column(modifier) {
         lanes.forEach { slot ->
             val on = slot == selected
-            val muted = slot / 16 == ui.bank && mutes.getOrElse(slot % 16) { false }
+            val muted = ui.isSlotMuted(slot)
+            val name = ui.nameOf(slot)
+            val dim = bankView && name.isEmpty() && slot !in withEvents
             Row(Modifier.fillMaxWidth().height(laneH), verticalAlignment = Alignment.CenterVertically) {
                 Row(
                     Modifier
@@ -398,7 +450,10 @@ private fun LaneLabels(ui: Mk2Ui, lanes: List<Int>, mutes: List<Boolean>, laneH:
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LcdText(slotLabel(slot) + " " + ui.nameOf(slot), inverse = on, size = 22.sp)
+                    LcdText(
+                        slotLabel(slot) + " " + (if (bankView && name.isEmpty()) "--" else name),
+                        Modifier.alpha(if (dim) 0.45f else 1f), inverse = on, size = 22.sp,
+                    )
                 }
                 Box(
                     Modifier
@@ -420,8 +475,7 @@ private fun LaneLabels(ui: Mk2Ui, lanes: List<Int>, mutes: List<Boolean>, laneH:
 private fun CellsCanvas(
     lanes: List<Int>,
     laneColors: List<Color>,
-    mutes: List<Boolean>,
-    bank: Int,
+    isMuted: (Int) -> Boolean,
     model: GridModel,
     pending: SnapshotStateMap<Long, Int>,
     preview: () -> CellPreview?,
@@ -442,7 +496,7 @@ private fun CellsCanvas(
         val hasPending = pending.isNotEmpty()
         for (li in lanes.indices) {
             val slot = lanes[li]
-            val muted = slot / 16 == bank && mutes.getOrElse(slot % 16) { false }
+            val muted = isMuted(slot)
             val y = li * lh
             for (col in 0 until cols) {
                 val x = col * cw

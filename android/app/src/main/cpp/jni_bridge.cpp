@@ -950,6 +950,16 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += ",\"padMutes\":[";
     for (size_t i = 0; i < s.padMutes.size(); ++i) j += std::string(i ? "," : "") + jsonBool(s.padMutes[i]);
     j += "]";
+    j += ",\"mutedSlots\":[";
+    {
+        bool first = true;
+        for (size_t i = 0; i < s.slotMutes.size(); ++i) {
+            if (!s.slotMutes[i]) continue;
+            j += (first ? "" : ",") + std::to_string(i);
+            first = false;
+        }
+    }
+    j += "]";
     j += ",\"stripMode\":" + jsonStr(mk2::app::stripModeId(s.stripMode));
     j += std::string(",\"levels16\":") + jsonBool(s.levels16);
     j += ",\"levels16Type\":" + jsonStr(mk2::app::levels16TypeId(s.levels16Type));

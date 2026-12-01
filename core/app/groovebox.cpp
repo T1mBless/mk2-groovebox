@@ -1535,6 +1535,13 @@ struct Groovebox::Impl {
     }
     int stepSlotLocked() const { return ctl.stepSlot >= 0 ? ctl.stepSlot : ctl.selectedSlot; }
 
+    // Cambia de banco (ctlMu tomado). En STEP el pad en edicion pasa al mismo pad del banco nuevo.
+    void setBankLocked(int nb) {
+        nb = std::min(std::max(nb, 0), kBanks - 1);
+        if (ctl.mode == Mode::StepSeq) ctl.stepSlot = nb * 16 + stepSlotLocked() % 16;
+        bank = nb;
+    }
+
     // Golpe de un pad en la pagina STEP: alterna el paso k de la pagina visible para el pad en edicion (o su acento).
     void stepHitLocked(int k, int hitVel, bool accent) {
         const EngineStatus st = engine.snapshotStatus();
@@ -4131,7 +4138,7 @@ struct Groovebox::Impl {
             case Button::BANK_CG:
             case Button::BANK_DH: {
                 const int idx = b == Button::BANK_AE ? 0 : b == Button::BANK_BF ? 1 : b == Button::BANK_CG ? 2 : 3;
-                bank = idx + (sh ? 4 : 0);
+                setBankLocked(idx + (sh ? 4 : 0));
                 break;
             }
             case Button::FULL_LEVEL:
@@ -4793,6 +4800,7 @@ struct Groovebox::Impl {
                 q.exportPath = ctl.exportPath;
             }
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
+            for (int i = 0; i < kSlots; ++i) s.slotMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(i)];
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
             s.project.dirty = dirtyLocked();
@@ -6209,7 +6217,10 @@ bool Groovebox::slotPeaks(int slot, int buckets, std::vector<float>& out) const 
 
 std::uint32_t Groovebox::triggerCount(int slot) const { return p_->engine.triggerCount(slot); }
 
-void Groovebox::setBank(int bank) { p_->bank = std::min(std::max(bank, 0), kBanks - 1); }
+void Groovebox::setBank(int bank) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setBankLocked(bank);
+}
 
 void Groovebox::setMediaLibrary(std::shared_ptr<MediaLibrary> lib) { p_->setMediaLibrary(std::move(lib)); }
 std::vector<std::string> Groovebox::browseRoots() const { return p_->browseRoots(); }

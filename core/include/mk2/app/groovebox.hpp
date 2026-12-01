@@ -287,6 +287,7 @@ struct GrooveboxStatus {
     std::vector<std::string> levels16Labels;
     int lcdPalette = 0;                  // 0 verde, 1 ambar, 2 azul
     std::array<bool, 16> padMutes{};      // pads silenciados del banco visible
+    std::array<bool, kSlots> slotMutes{}; // mutes de los 128 slots (todos los bancos)
     MachineStatus machine;
     SampleEditStatus sampleEdit;
     RecInStatus recIn;

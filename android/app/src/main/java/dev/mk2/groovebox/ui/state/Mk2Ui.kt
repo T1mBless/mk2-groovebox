@@ -117,12 +117,31 @@ class Mk2Ui(
     /** Slot que muestra el LCD: el seleccionado o, por defecto, el pad 1 del banco. */
     val effectiveSlot: Int get() = if (selectedSlot >= 0) selectedSlot else bank * 16
 
-    /** Nombre del pad de [slot]: del banco visible si está en él; si no, solo si es el último tocado. */
+    /** Caché de nombres de los 8 bancos (16 por banco); se refresca rotando un banco cada pocos ciclos de sondeo. */
+    var allNames by mutableStateOf(List(8) { List(16) { "" } })
+        private set
+
+    /** Nombre del pad de [slot]: del banco visible si está en él; si no, la caché de todos los bancos. */
     fun nameOf(slot: Int): String = when {
-        slot < 0 -> ""
+        slot < 0 || slot >= 128 -> ""
         slot / 16 == bank -> names.getOrElse(slot % 16) { "" }
-        slot == core.lastSlot -> core.lastName
-        else -> ""
+        else -> allNames[slot / 16].getOrElse(slot % 16) { "" }.ifEmpty { if (slot == core.lastSlot) core.lastName else "" }
+    }
+
+    /** true si el pad [slot] (cualquier banco) está silenciado. */
+    fun isSlotMuted(slot: Int): Boolean =
+        if (core.mutedSlotsKnown) slot in core.mutedSlots
+        else slot / 16 == bank && core.isMuted(slot % 16)
+
+    /** Pide los nombres de los 8 bancos de golpe (por el hilo de órdenes). */
+    fun refreshAllNames() {
+        cmd {
+            val res = List(8) { b ->
+                try { bankNames(b).toList().let { l -> List(16) { l.getOrElse(it) { "" } } } } catch (e: Throwable) { null }
+            }
+            val cur = allNames
+            allNames = List(8) { res[it] ?: cur[it] }
+        }
     }
 
     // Todas las órdenes al motor salen por un único hilo en orden (setBpm en ráfaga no se reordena).
@@ -528,7 +547,10 @@ class Mk2Ui(
 
     // ---- lectura periódica ------------------------------------------------------------------
 
-    private class Snap(val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?)
+    private class Snap(
+        val parsed: ParsedStatus, val counts: IntArray, val countsBank: Int, val names: List<String>?,
+        val rotBank: Int = -1, val rotNames: List<String>? = null,
+    )
 
     @Volatile private var polledBank = 0
     @Volatile private var namesBank = -1
@@ -544,7 +566,14 @@ class Mk2Ui(
             nm = try { backend.bankNames(b).toList().let { l -> List(16) { l.getOrElse(it) { "" } } } } catch (e: Throwable) { null }
             if (nm != null) namesBank = b
         }
-        return Snap(parsed, counts, cb, nm)
+        // Un banco por rotación cada 10 ciclos (los 8 en ~3 s) para la caché de nombres de SEQ EDIT.
+        var rb = -1
+        var rn: List<String>? = null
+        if (tick % 10 == 5) {
+            rb = (tick / 10) % 8
+            rn = try { backend.bankNames(rb).toList().let { l -> List(16) { l.getOrElse(it) { "" } } } } catch (e: Throwable) { null }
+        }
+        return Snap(parsed, counts, cb, nm, rb, rn)
     }
 
     /**
@@ -594,6 +623,9 @@ class Mk2Ui(
                         for (i in 0 until 16) if (n[i] != names[i]) waveCache.remove(st.bank * 16 + i)
                         names = n
                     }
+                }
+                if (snap.rotNames != null && snap.rotBank in 0..7 && allNames[snap.rotBank] != snap.rotNames) {
+                    allNames = allNames.toMutableList().also { it[snap.rotBank] = snap.rotNames }
                 }
                 if (st.nativeSelectedSlot >= 0) {
                     // El núcleo informa el slot seleccionado: se sigue solo cuando cambia (así un toque local no parpadea).
