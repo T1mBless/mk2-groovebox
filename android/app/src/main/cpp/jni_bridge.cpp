@@ -1006,10 +1006,16 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_beatFxSetLen(JNIEnv*,
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->beatFxSetLen(index);
 }
-// Probador de LEDs de los botones de banco (DIAG): los 4 muestran `value` (0..127); con staircase, value + i.
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbe(JNIEnv*, jobject, jint value, jboolean staircase) {
+// Probador de LEDs (DIAG): con target < 0 los 4 botones de banco muestran `value` (0..127; con staircase, value + i); con
+// target >= 0 solo el boton de esa nota (Button) muestra `value` y los bancos siguen con su logica normal.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbe(JNIEnv*, jobject, jint value, jboolean staircase, jint target) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->setLedProbe(value, staircase == JNI_TRUE);
+    if (g.gb) g.gb->setLedProbe(value, staircase == JNI_TRUE, target);
+}
+// LEDs de reposo: true = TENUE (botones con funcion en nivel 1), false = APAGADO (nivel 0, como antes).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledIdleDim(JNIEnv*, jobject, jboolean dim) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->setIdleLedsDim(dim == JNI_TRUE);
 }
 // Toque en la tablet (reposo, M7.1): reinicia la cuenta de 5 min del MK2 y quita su salvapantallas.
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_userActivity(JNIEnv*, jobject) {
@@ -1402,6 +1408,10 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
                          jsonStr(mk2::fxParamText(t, i, n > 1 ? static_cast<float>(k) / static_cast<float>(n - 1) : 0.0f, s.bpm));
                 j += "]";
             }
+            // `map`: posicion de presentacion -> indice almacenado (COMP: THR RATIO ATK REL | GAIN KNEE); p/pn/pv/steps/pl siguen
+            // en orden almacenado y fxSetParam recibe siempre el indice almacenado.
+            j += "],\"map\":[";
+            for (int i = 0; i < cnt; ++i) j += (i ? "," : "") + std::to_string(mk2::fxParamAt(t, i));
             j += "],\"count\":" + std::to_string(cnt);
             j += ",\"page\":" + std::to_string(u < x.selPage.size() ? x.selPage[u] : 1);
             j += ",\"pages\":" + std::to_string(std::max(1, mk2::fxPageCount(t)));

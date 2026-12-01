@@ -459,7 +459,7 @@ TEST(play_led_lights_when_playing) {
     Rig r;
     CHECK(r.attach());
     r.gb.pumpUi();
-    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 0);
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 1);  // tenue en reposo
     r.press(Button::PLAY);
     r.render(2);
     r.gb.pumpUi();
@@ -467,7 +467,7 @@ TEST(play_led_lights_when_playing) {
     r.press(Button::STOP);
     r.render(2);
     r.gb.pumpUi();
-    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 0);
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::PLAY)), 1);
 }
 
 TEST(host_actions_match_buttons) {
@@ -952,7 +952,7 @@ TEST(page_buttons_main_browse_program_padmute) {
     CHECK(r.gb.page().mode == Mode::Program);
     r.gb.pumpUi();
     CHECK_EQ(r.lastLed(static_cast<int>(Button::PROGRAM_SELECT)), 2);
-    CHECK_EQ(r.lastLed(static_cast<int>(Button::MAIN)), 0);
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::MAIN)), 1);  // tenue: el boton hace algo
     r.press(Button::PAD_MUTE);  // entra
     CHECK(r.gb.page().mode == Mode::PadMute);
     r.gb.pumpUi();
@@ -1042,7 +1042,7 @@ TEST(tune_held_with_jog_and_strip_tunes_selected_pad) {
     CHECK_EQ(r.lastLed(static_cast<int>(Button::TUNE)), 2);
     r.up(Button::TUNE);
     r.gb.pumpUi();
-    CHECK_EQ(r.lastLed(static_cast<int>(Button::TUNE)), 0);
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::TUNE)), 1);
     r.gb.setMode(Mode::Program);
     CHECK_EQ(fieldValue(r, "tune"), std::string("+03.0"));
     CHECK_EQ(fieldValue(r, "pad"), std::string("A03"));
@@ -8004,6 +8004,189 @@ TEST(m8_led_probe_shows_the_same_value_or_a_staircase_on_the_bank_buttons_and_cl
     CHECK_EQ(led(Button::BANK_DH), 0);
 }
 
+// Esquema de LEDs de botones: tenue (1) = el boton hace algo, pleno (2) = pulsado o activo, 0 = sin funcion.
+TEST(button_leds_idle_dim_full_while_held_or_active_and_off_without_function) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    r.gb.pumpUi();
+    for (Button b : {Button::PLAY, Button::STOP, Button::PLAY_START, Button::RECORD, Button::OVERDUB, Button::PLUS, Button::MINUS,
+                     Button::NUDGE_LEFT, Button::NUDGE_RIGHT, Button::LOCATE, Button::SEEK_BACK, Button::SEEK_FWD, Button::ZOOM,
+                     Button::SAMPLE_START, Button::SAMPLE_END, Button::TAP_TEMPO, Button::BROWSE, Button::PROGRAM_SELECT,
+                     Button::PAD_MUTE, Button::ERASE, Button::NOTE_REPEAT, Button::QUANTIZE, Button::LEVEL_16, Button::FULL_LEVEL,
+                     Button::TUNE, Button::COPY, Button::MODE, Button::SHIFT})
+        CHECK_EQ(led(b), 1);
+    CHECK_EQ(led(Button::MAIN), 2);  // la pagina activa
+    CHECK_EQ(led(Button::UNDO), 0);  // nada que deshacer
+    for (Button b : {Button::TRACK_SELECT, Button::SAMPLE_SELECT, Button::AUTOMATION_RW, Button::TC_ON_OFF}) CHECK_EQ(led(b), 0);
+    // pleno mientras se mantiene
+    r.down(Button::STOP);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 2);
+    r.up(Button::STOP);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 1);
+    r.down(Button::SEEK_FWD);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::SEEK_FWD), 2);
+    r.up(Button::SEEK_FWD);
+    r.down(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::SHIFT), 2);
+    r.up(Button::SHIFT);
+    // cambio de pagina: MAIN pasa a tenue y BROWSE a pleno
+    r.press(Button::BROWSE);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BROWSE), 2);
+    CHECK_EQ(led(Button::MAIN), 1);
+    r.press(Button::MAIN);
+    // PLAY: tenue parado, pleno sonando
+    r.press(Button::PLAY);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::PLAY), 2);
+    r.press(Button::STOP);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::PLAY), 1);
+    // UNDO: tenue con algo que deshacer, pleno al mantenerlo
+    r.gb.hostSetClickMode(0);
+    r.gb.toggleRecord();
+    r.gb.play();
+    r.render(520);
+    r.gb.hostPadDown(0, 100);
+    r.gb.hostPadUp(0);
+    r.render(10);
+    r.gb.stop();
+    r.render(2);
+    r.gb.hostClearSequence();
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK(r.gb.engine().snapshotStatus().undoAvailable);
+    {
+        CHECK_EQ(led(Button::UNDO), 1);
+        r.down(Button::UNDO);
+        r.gb.pumpUi();
+        CHECK_EQ(led(Button::UNDO), 2);
+        r.up(Button::UNDO);
+    }
+}
+
+TEST(button_leds_zoom_and_sample_buttons_go_full_with_the_focused_sample_field) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    r.press(Button::ZOOM);
+    r.gb.pumpUi();
+    CHECK_EQ(focusId(r), std::string("zoom"));
+    CHECK_EQ(led(Button::ZOOM), 2);
+    CHECK_EQ(led(Button::SAMPLE_START), 1);
+    CHECK_EQ(led(Button::SAMPLE_END), 1);
+    r.press(Button::SAMPLE_START);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::ZOOM), 1);
+    CHECK_EQ(led(Button::SAMPLE_START), 2);
+    r.press(Button::SAMPLE_END);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::SAMPLE_START), 1);
+    CHECK_EQ(led(Button::SAMPLE_END), 2);
+    r.press(Button::MAIN);  // fuera de la pagina SAMPLE, los tres vuelven a tenue
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::SAMPLE_END), 1);
+}
+
+TEST(button_leds_tap_tempo_flashes_full_on_every_beat_while_running) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::TAP_TEMPO)), 1);  // parado: sin destello
+    r.press(Button::PLAY);
+    int full = 0, dimN = 0, rises = 0, prev = 1;
+    for (int i = 0; i < 700; ++i) {  // ~ 2,5 s a 90 bpm: unos 3-4 tiempos
+        r.render(1);
+        r.gb.pumpUi();
+        const int v = r.lastLed(static_cast<int>(Button::TAP_TEMPO));
+        if (v == 2) ++full;
+        if (v == 1) ++dimN;
+        if (v == 2 && prev != 2) ++rises;
+        prev = v;
+    }
+    CHECK(full > 0 && dimN > full);
+    CHECK(rises >= 3);
+    r.press(Button::STOP);
+    r.render(2);
+    r.gb.pumpUi();
+    CHECK_EQ(r.lastLed(static_cast<int>(Button::TAP_TEMPO)), 1);
+}
+
+TEST(button_leds_idle_switch_off_restores_old_behaviour_and_saver_turns_buttons_off) {
+    Rig r;
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    CHECK(r.gb.idleLedsDim());
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 1);
+    r.gb.setIdleLedsDim(false);
+    CHECK(!r.gb.idleLedsDim());
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 0);
+    CHECK_EQ(led(Button::PLAY), 0);
+    CHECK_EQ(led(Button::RECORD), 0);
+    CHECK_EQ(led(Button::MAIN), 2);  // lo activo sigue a pleno
+    CHECK_EQ(led(Button::BANK_AE), 3);
+    r.down(Button::STOP);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 2);  // y lo pulsado tambien
+    r.up(Button::STOP);
+    r.gb.setIdleLedsDim(true);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 1);
+    // reposo: todo apagado salvo el banco actual (tenue, blanco); al despertar vuelve todo
+    r.advanceMs(301 * 1000);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().saverActive);
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 0);
+    CHECK_EQ(led(Button::MAIN), 0);
+    CHECK_EQ(led(Button::PLAY), 0);
+    CHECK_EQ(led(Button::BANK_AE), 1);
+    CHECK_EQ(led(Button::BANK_BF), 0);
+    r.gb.userActivity();
+    r.gb.pumpUi();
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::STOP), 1);
+    CHECK_EQ(led(Button::MAIN), 2);
+    CHECK_EQ(led(Button::BANK_AE), 3);
+}
+
+TEST(button_leds_probe_can_target_a_single_button_and_leaves_the_banks_alone) {
+    Rig r;
+    CHECK(r.attach());
+    auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::ZOOM), 1);
+    r.gb.setLedProbe(6, false, static_cast<int>(Button::ZOOM));
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::ZOOM), 6);
+    CHECK_EQ(led(Button::BANK_AE), 3);  // los bancos siguen con su logica
+    CHECK_EQ(led(Button::PLAY), 1);
+    r.gb.setLedProbe(2, false, static_cast<int>(Button::TRACK_SELECT));  // un boton sin funcion tambien se prueba
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::TRACK_SELECT), 2);
+    CHECK_EQ(led(Button::ZOOM), 1);  // el anterior vuelve a lo suyo
+    r.gb.clearLedProbe();
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::TRACK_SELECT), 0);
+    r.gb.setLedProbe(4);  // sin destino: los bancos, como siempre
+    r.gb.pumpUi();
+    CHECK_EQ(led(Button::BANK_CG), 4);
+    CHECK_EQ(led(Button::ZOOM), 1);
+    r.gb.clearLedProbe();
+}
+
 // ---------------------------------------------------------------------------
 // M8: BEAT FX pagina 2 (SHIFT) y DJFX LOOPER
 // ---------------------------------------------------------------------------
@@ -8999,20 +9182,36 @@ TEST(m8b_comp_has_two_pages_by_field_shift_nudge_and_api_and_other_types_have_on
     {
         const auto pg = r.gb.page();
         CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].label, std::string("THR"));
-        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p4"))].label, std::string("GAIN"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p2"))].label, std::string("RATIO"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p3"))].label, std::string("ATK"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p4"))].label, std::string("REL"));
     }
-    // pagina 2 por el campo: ATK y KNEE (con su valor por defecto), p3 y p4 sin parametro
+    // ATK (p3 de la pagina 1) y REL (p4) editan p[4] y p[2], los indices almacenados
+    CHECK_EQ(fieldValue(r, "p3"), fxParamText(FxType::Comp, 4, e.fx(kChainAux0 + 2, 0).p[4], 90.0));
+    CHECK_EQ(fieldValue(r, "p4"), fxParamText(FxType::Comp, 2, e.fx(kChainAux0 + 2, 0).p[2], 90.0));
+    {
+        const float atk0 = e.fx(kChainAux0 + 2, 0).p[4], rel0 = e.fx(kChainAux0 + 2, 0).p[2];
+        r.gb.focusField(fieldIdx(r, "p3"));
+        r.gb.adjustField(fieldIdx(r, "p3"), 5, false);
+        CHECK(e.fx(kChainAux0 + 2, 0).p[4] > atk0);
+        CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[2], rel0);
+        r.gb.focusField(fieldIdx(r, "p4"));
+        r.gb.adjustField(fieldIdx(r, "p4"), 5, false);
+        CHECK(e.fx(kChainAux0 + 2, 0).p[2] > rel0);
+        r.gb.fxSetParam(kChainAux0 + 2, 0, 4, 0.5f);  // de vuelta al valor de fabrica
+    }
+    // pagina 2 por el campo: GAIN y KNEE (con su valor por defecto), p3 y p4 sin parametro
     r.gb.focusField(fieldIdx(r, "page"));
     r.gb.adjustField(fieldIdx(r, "page"), 1, false);
     CHECK_EQ(fieldValue(r, "page"), std::string("2/2"));
     {
         const auto pg = r.gb.page();
-        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].label, std::string("ATK"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].label, std::string("GAIN"));
         CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p2"))].label, std::string("KNEE"));
         CHECK(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].editable && pg.fields[static_cast<size_t>(fieldIdx(r, "p2"))].editable);
         CHECK(!pg.fields[static_cast<size_t>(fieldIdx(r, "p3"))].editable && !pg.fields[static_cast<size_t>(fieldIdx(r, "p4"))].editable);
     }
-    CHECK_EQ(fieldValue(r, "p1"), std::string("5.0ms"));
+    CHECK_EQ(fieldValue(r, "p1"), fxParamText(FxType::Comp, 3, e.fx(kChainAux0 + 2, 0).p[3], 90.0));
     CHECK_EQ(fieldValue(r, "p2"), std::string("0dB"));
     CHECK_EQ(r.gb.status().mixer.selPage[0], 2);
     // el jog sobre p2 (KNEE) cambia p[5], no p[1]
@@ -9024,7 +9223,9 @@ TEST(m8b_comp_has_two_pages_by_field_shift_nudge_and_api_and_other_types_have_on
     // MIX sigue en su sitio, y la API tambien alcanza los parametros 4 y 5
     r.gb.fxSetParam(kChainAux0 + 2, 0, 4, 1.0f);
     CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[4], 1.0f);
-    CHECK_EQ(fieldValue(r, "p1"), std::string("100ms"));
+    r.gb.fxSetPage(kChainAux0 + 2, 0, 1);
+    CHECK_EQ(fieldValue(r, "p3"), std::string("100ms"));  // ATK es p3 de la pagina 1
+    r.gb.fxSetPage(kChainAux0 + 2, 0, 2);
     // SHIFT + < > cambia de pagina (con tope en 1 y 2)
     r.down(Button::SHIFT);
     r.press(Button::NUDGE_LEFT);
@@ -9297,11 +9498,11 @@ TEST(m8b_lcd_geq_limit_and_comp_page2_draw_bars_selection_and_gr) {
     CHECK(std::memcmp(l0.data(), l1.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
     CHECK(std::memcmp(l1.data(), l2.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
     CHECK(ink(l2, 37 + 40, 51) != ink(l1, 37 + 40, 51));  // la barra de 100 % llega mas lejos que la de 25 %
-    // COMP pagina 2 (ATK, KNEE): dos filas libres y el medidor en la ultima fila de parametros
+    // COMP pagina 2 (GAIN, KNEE): dos filas libres y el medidor en la ultima fila de parametros
     app::lcdc::Model cm;
     cm.mode = Mode::Fx;
     cm.fields = {{"loc", "Loc", "AUX", true},   {"idx", "Idx", "D", true},      {"slot", "Slot", "3/3", true}, {"type", "Type", "COMP", true},
-                 {"page", "Page", "2/2", true}, {"p1", "ATK", "100ms", true},  {"p2", "KNEE", "12dB", true}, {"p3", "-", "-", false},
+                 {"page", "Page", "2/2", true}, {"p1", "GAIN", "+6dB", true},  {"p2", "KNEE", "12dB", true}, {"p3", "-", "-", false},
                  {"p4", "-", "-", false},       {"mix", "Mix", "100%", true},  {"ret", "Ret", "-60.0dB", true}};
     cm.fxChain = {"CHORUS", "CHORUS", "COMP"};
     cm.fxAct = 2;

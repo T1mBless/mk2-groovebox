@@ -1922,7 +1922,8 @@ struct Groovebox::Impl {
             const int chain = fxChainLocked(), sl = fxSlotLocked();
             const FxParams& fp = ctl.mx.fxc[chain][sl];
             if (id.size() == 2 && id[0] == 'p' && id[1] >= '1' && id[1] <= '4') {
-                const int k = (fxPageLocked(chain, sl) - 1) * kFxPageParams + (id[1] - '1');  // M8: el de la pagina activa
+                // M8: el de la pagina activa (posicion de presentacion -> indice almacenado; COMP: THR RATIO ATK REL | GAIN KNEE)
+                const int k = fxParamAt(fp.type, (fxPageLocked(chain, sl) - 1) * kFxPageParams + (id[1] - '1'));
                 if (fp.type != FxType::Off && fxParamName(fp.type, k)[0] != 0) out = {kTgFxParam, chain, sl, k};
             } else if (id == "band") {
                 if (isGeqType(fp.type)) out = {kTgFxParam, chain, sl, geqBandLocked(fp.type)};
@@ -2252,7 +2253,9 @@ struct Groovebox::Impl {
                 f.push_back(std::move(x));
             }
             for (int k = 0; k < kFxPageParams; ++k) {
-                const int i = (pg - 1) * kFxPageParams + k;  // parametro del tipo que muestra el campo pK
+                const int slotIdx = (pg - 1) * kFxPageParams + k;  // posicion de presentacion del campo pK
+                const bool inRange = slotIdx < fxParamCount(fp.type);
+                const int i = inRange ? fxParamAt(fp.type, slotIdx) : slotIdx;  // parametro almacenado que muestra
                 const std::string nm = fxParamName(fp.type, i);
                 const bool ok = fp.type != FxType::Off && !nm.empty();
                 const char id[3] = {'p', static_cast<char>('1' + k), 0};
@@ -5235,6 +5238,7 @@ struct Groovebox::Impl {
     bool handleButton(const Event& e) {
         const bool sh = shift.load();
         const Button b = e.button;
+        btnHeld[static_cast<size_t>(b) & 127].store(e.pressed);  // para los LEDs: pleno mientras se mantiene
         if (b == Button::SHIFT) {
             shift = e.pressed;
             return false;
@@ -5536,6 +5540,7 @@ struct Groovebox::Impl {
                 queue.clear();
             }
             for (auto& a : padSlot) a = -1;
+            for (auto& h : btnHeld) h.store(false);
             shift = false;
             quantHeld = false;
             repeatHeld = false;
@@ -5707,7 +5712,8 @@ struct Groovebox::Impl {
             m.fxBar[static_cast<size_t>(i)] =
                 fp.type == FxType::Off || base + i >= cnt
                     ? 0
-                    : static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[base + i] * 100.0f), 0L), 100L));
+                    : static_cast<std::uint8_t>(
+                          std::min(std::max(std::lround(fp.p[fxParamAt(fp.type, base + i)] * 100.0f), 0L), 100L));
         m.fxGeqN = 0;
         m.fxGr = -1;
         m.fxGrTxt.clear();
@@ -5964,39 +5970,76 @@ struct Groovebox::Impl {
             // El probador de DIAG manda sobre esa logica: los 4 botones muestran el mismo valor (o value + i en escalera).
             const int probe = ledProbeValue.load();
             const bool stair = ledProbeStair.load();
+            const int probeTgt = ledProbeTarget.load();
+            const bool saver = saverOn.load();
+            // Nivel tenue de los botones con funcion (1) o 0 con "LEDs de reposo" en APAGADO.
+            const int dim = ledIdleDim.load() ? 1 : 0;
+            // El probador de un boton suelto (DIAG) manda sobre la logica normal de ESE boton.
+            auto put = [&](Button b, int v) {
+                if (probe >= 0 && probeTgt >= 0 && static_cast<int>(b) == probeTgt) v = probe;
+                setLed(b, v);
+            };
+            auto held = [&](Button b) { return btnHeld[static_cast<size_t>(b) & 127].load(); };
+            // Esquema tipo consola MPC: tenue = el boton hace algo ahora; pleno = pulsado o su funcion / modo esta activo.
+            auto lit = [&](Button b, bool active) { put(b, saver ? 0 : (active || held(b) ? 2 : dim)); };
             for (int i = 0; i < 4; ++i) {
                 int v;
-                if (probe >= 0) v = std::min(127, probe + (stair ? i : 0));
+                if (probe >= 0 && probeTgt < 0) v = std::min(127, probe + (stair ? i : 0));
+                else if (saver) v = i == curBank % 4 ? dim : 0;  // reposo: solo el banco actual, tenue y en blanco
                 else if (ps.view.mode == Mode::BeatFx && !ps.view.modeMenu)  // M7.2: la pagina activa en blanco pleno (3); C/D parpadean un momento
                     v = i == ps.bfPageActive - 1 ? kBankLedLow : (i == ps.bfEmptyBtn && ps.blink ? kBankLedLow : 0);
                 else v = i == curBank % 4 ? (curBank < 4 ? kBankLedLow : kBankLedHigh) : 0;
-                setLed(bankBtn[i], v);
+                put(bankBtn[i], v);
             }
-            setLed(Button::SHIFT, shift.load() ? 2 : 0);
-            setLed(Button::FULL_LEVEL, fullLevel.load() ? 2 : 0);
-            setLed(Button::PLAY, est.transport == Transport::Stopped ? 0 : 2);
-            int recLed = 0;
-            if (est.transport == Transport::Recording) recLed = 2;
-            else if (est.transport == Transport::CountIn) recLed = (now / kMs / 125) % 2 == 0 ? 2 : 0;
-            else if (est.recordArmed) recLed = 1;
-            const RecState rs = rec.state();  // la toma de audio manda sobre el LED
-            if (rs == RecState::Armed) recLed = (now / kMs / 250) % 2 == 0 ? 2 : 0;
-            else if (rs == RecState::Recording) recLed = 2;
-            setLed(Button::RECORD, recLed);
-            setLed(Button::OVERDUB, est.transport == Transport::Recording ? 2 : (seqRunning ? 1 : 0));
-            setLed(Button::ERASE, est.eraseHeld ? 2 : 0);
-            setLed(Button::UNDO, est.undoAvailable ? 1 : 0);
-            setLed(Button::QUANTIZE, est.quantize ? 2 : 0);
-            setLed(Button::NOTE_REPEAT, est.noteRepeat ? 2 : 0);
             const Mode md = ps.view.mode;
-            setLed(Button::MAIN, md == Mode::Main ? 2 : 0);
-            setLed(Button::BROWSE, md == Mode::Browse ? 2 : 0);
-            setLed(Button::PROGRAM_SELECT, md == Mode::Program ? 2 : 0);
-            setLed(Button::PAD_MUTE, md == Mode::PadMute ? 2 : 0);
-            setLed(Button::LEVEL_16, ps.levels16 ? 2 : 0);
-            setLed(Button::TUNE, ps.tuneHeld ? 2 : 0);
-            setLed(Button::COPY, ps.copyHeld ? 2 : 0);
-            setLed(Button::MODE, ps.view.modeMenu ? 2 : 0);
+            // Campo con foco de la pagina SAMPLE (ZOOM / SAMPLE START / SAMPLE END se iluminan a pleno cuando es el suyo).
+            std::string smpFocus;
+            if (md == Mode::SampleEdit && !ps.view.modeMenu && ps.view.focus >= 0 && ps.view.focus < static_cast<int>(ps.view.fields.size()))
+                smpFocus = ps.view.fields[static_cast<size_t>(ps.view.focus)].id;
+            // TAP TEMPO: destello de ~80 ms en cada tiempo mientras el transporte corre (posicion del secuenciador, 960 PPQ).
+            const std::uint32_t flashTicks =
+                std::min<std::uint32_t>(480, static_cast<std::uint32_t>(std::lround(est.tempo * 960.0 * 0.080 / 60.0)));
+            const bool beatFlash = seqRunning && est.tickInBeat < flashTicks;
+            lit(Button::SHIFT, shift.load());
+            lit(Button::FULL_LEVEL, fullLevel.load());
+            lit(Button::PLAY, est.transport != Transport::Stopped);
+            lit(Button::STOP, false);
+            lit(Button::PLAY_START, false);
+            int recLed = saver ? 0 : dim;  // reposo (sin armar): tenue
+            if (!saver) {
+                if (est.transport == Transport::Recording) recLed = 2;
+                else if (est.transport == Transport::CountIn) recLed = (now / kMs / 125) % 2 == 0 ? 2 : 0;
+                else if (est.recordArmed) recLed = 2;  // armado: pleno (el tenue de reposo ya vale 1)
+                const RecState rs = rec.state();  // la toma de audio manda sobre el LED
+                if (rs == RecState::Armed) recLed = (now / kMs / 250) % 2 == 0 ? 2 : 0;
+                else if (rs == RecState::Recording) recLed = 2;
+            }
+            put(Button::RECORD, recLed);
+            put(Button::OVERDUB, saver ? 0 : (est.transport == Transport::Recording ? 2 : dim));
+            lit(Button::ERASE, est.eraseHeld);
+            // UNDO: apagado sin nada que deshacer; con algo, tenue (siempre visible aun con reposo APAGADO, como antes) y pleno al pulsar
+            put(Button::UNDO, saver || !est.undoAvailable ? 0 : (held(Button::UNDO) ? 2 : 1));
+            lit(Button::QUANTIZE, est.quantize);
+            lit(Button::NOTE_REPEAT, est.noteRepeat);
+            lit(Button::MAIN, md == Mode::Main);
+            lit(Button::BROWSE, md == Mode::Browse);
+            lit(Button::PROGRAM_SELECT, md == Mode::Program);
+            lit(Button::PAD_MUTE, md == Mode::PadMute);
+            lit(Button::LEVEL_16, ps.levels16);
+            lit(Button::TUNE, ps.tuneHeld);
+            lit(Button::COPY, ps.copyHeld);
+            lit(Button::MODE, ps.view.modeMenu);
+            lit(Button::TAP_TEMPO, beatFlash);
+            lit(Button::ZOOM, smpFocus == "zoom");
+            lit(Button::SAMPLE_START, smpFocus == "start");
+            lit(Button::SAMPLE_END, smpFocus == "end");
+            for (Button b : {Button::PLUS, Button::MINUS, Button::NUDGE_LEFT, Button::NUDGE_RIGHT, Button::LOCATE, Button::SEEK_BACK,
+                             Button::SEEK_FWD})
+                lit(b, false);
+            // Sin funcion: apagados (y los que no tienen LED conocido, por si el probador los uso).
+            for (Button b : {Button::TRACK_SELECT, Button::SAMPLE_SELECT, Button::AUTOMATION_RW, Button::TC_ON_OFF, Button::TOUCH_STRIP_BTN,
+                             Button::TOUCH_STRIP_TOUCH, Button::JOG_PRESS})
+                put(b, 0);
         }
 
         // Destellos: terminan a los ~120 ms (los pads NoteOn mantenidos siguen encendidos).
@@ -7868,6 +7911,9 @@ struct Groovebox::Impl {
     std::atomic<bool> shift{false};
     std::atomic<int> ledProbeValue{-1};  // probador de LEDs de banco (DIAG): -1 = apagado
     std::atomic<bool> ledProbeStair{false};
+    std::atomic<int> ledProbeTarget{-1};  // -1 = bancos; si no, la nota del unico boton probado
+    std::atomic<bool> ledIdleDim{true};   // LEDs de reposo: TENUE (nivel 1 en los botones con funcion) o APAGADO (0)
+    std::array<std::atomic<bool>, 128> btnHeld{};  // boton fisicamente pulsado (por nota); lo escribe el hilo MIDI
     std::atomic<bool> fullLevel{false};
     std::atomic<bool> quantHeld{false};   // QUANTIZE mantenido (LEDs del grid)
     std::atomic<bool> repeatHeld{false};  // NOTE REPEAT mantenido
@@ -8045,10 +8091,13 @@ void Groovebox::beatFxSetLen(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->bfSetLenLocked(index);
 }
-void Groovebox::setLedProbe(int value, bool staircase) {
+void Groovebox::setLedProbe(int value, bool staircase, int target) {
     p_->ledProbeStair.store(staircase);
+    p_->ledProbeTarget.store(target >= 0 && target < 128 ? target : -1);
     p_->ledProbeValue.store(std::min(std::max(value, 0), 127));
 }
+void Groovebox::setIdleLedsDim(bool dim) { p_->ledIdleDim.store(dim); }
+bool Groovebox::idleLedsDim() const { return p_->ledIdleDim.load(); }
 void Groovebox::clearLedProbe() { p_->ledProbeValue.store(-1); }
 void Groovebox::beatFxSetQuant(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

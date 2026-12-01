@@ -85,6 +85,7 @@ class GrooveboxService : Service() {
             Log.e(tag, "Servicio: NativeBridge.init falló")
             return
         }
+        NativeBridge.ledIdleDim(LedPrefs.idleDim(applicationContext))  // LEDs de reposo guardados (TENUE por defecto)
         loadKitIfPresent()
         midi = MidiController(this) { AppState.midi.value = it }.also {
             AppState.controller = it

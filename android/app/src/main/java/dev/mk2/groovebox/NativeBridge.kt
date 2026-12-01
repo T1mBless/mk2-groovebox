@@ -259,8 +259,13 @@ object NativeBridge {
     external fun beatFxPad2(pad: Int, down: Boolean)
     /** Longitud del LOOPER: 0 1/16, 1 1/8, 2 1/4, 3 1/2, 4 BAR. */
     external fun beatFxSetLen(index: Int)
-    /** Probador de LEDs (DIAG): los 4 botones de banco del MK2 muestran [value] (0..127); con [staircase], value + i. */
-    external fun ledProbe(value: Int, staircase: Boolean)
+    /**
+     * Probador de LEDs (DIAG). Con [target] < 0 los 4 botones de banco del MK2 muestran [value] (0..127); con [staircase],
+     * value + i. Con [target] >= 0 (nota del botón) solo ese botón muestra [value] y los bancos siguen normales.
+     */
+    external fun ledProbe(value: Int, staircase: Boolean, target: Int)
+    /** LEDs de reposo del MK2: true = TENUE (botones con función en nivel 1), false = APAGADO (nivel 0). */
+    external fun ledIdleDim(dim: Boolean)
     /** Apaga el probador: vuelven los LEDs de banco normales. */
     external fun ledProbeOff()
     /** Toque en la tablet: reinicia el reposo del MK2 y quita su salvapantallas (la UI lo limita a 1 por segundo). */

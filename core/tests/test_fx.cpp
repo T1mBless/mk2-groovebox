@@ -1586,6 +1586,28 @@ TEST(m8_param_counts_pages_names_and_texts) {
     CHECK(fxParamText(FxType::Comp, 4, 1.0f, 120) == "100ms");
     CHECK(fxParamText(FxType::Comp, 5, cd.p[5], 120) == "0dB");
     CHECK(fxParamText(FxType::Comp, 5, 1.0f, 120) == "12dB");
+    // Orden de presentacion: COMP = THR RATIO ATK REL | GAIN KNEE; el resto, identidad; cada indice almacenado una sola vez
+    {
+        const char* const want[6] = {"THR", "RATIO", "ATK", "REL", "GAIN", "KNEE"};
+        for (int s = 0; s < 6; ++s) CHECK(std::string(fxParamName(FxType::Comp, fxParamAt(FxType::Comp, s))) == want[s]);
+        CHECK(fxParamAt(FxType::Comp, 6) == 6 && fxParamAt(FxType::Comp, -1) == -1);
+        for (int ti = 0; ti < kFxTypeCount; ++ti) {
+            const FxType ty = static_cast<FxType>(ti);
+            const int n = fxParamCount(ty);
+            std::vector<int> seen(static_cast<size_t>(kFxParams), 0);
+            for (int s = 0; s < n; ++s) {
+                const int i = fxParamAt(ty, s);
+                CHECK(i >= 0 && i < n);
+                if (i >= 0 && i < kFxParams) ++seen[static_cast<size_t>(i)];
+                CHECK(fxParamSlot(ty, i) == s);  // la inversa
+                if (ty != FxType::Comp) CHECK(i == s);
+            }
+            for (int i = 0; i < n; ++i) CHECK(seen[static_cast<size_t>(i)] == 1);
+        }
+    }
+    // Unidades de COMP
+    CHECK(fxParamText(FxType::Comp, 0, 0.5f, 120) == "-20dB" && fxParamText(FxType::Comp, 1, 0.0f, 120) == "1.0:1");
+    CHECK(fxParamText(FxType::Comp, 2, 0.0f, 120) == "30ms" && fxParamText(FxType::Comp, 3, 0.25f, 120) == "+6dB");
     // GEQ
     CHECK(std::string(fxParamName(FxType::Geq10, 0)) == "31" && std::string(fxParamName(FxType::Geq10, 9)) == "16K");
     CHECK(std::string(fxParamName(FxType::Geq10, 10)) == "OUT" && std::string(fxParamName(FxType::Geq31, 31)) == "OUT");

@@ -457,8 +457,13 @@ data class FxSlotInfo(
     val gr: Float = 0f,
     /** M8: datos del ecualizador gráfico si el tipo es GEQ. */
     val geq: GeqInfo? = null,
+    /** Posición de presentación -> índice almacenado (COMP: THR RATIO ATK REL | GAIN KNEE); vacío = identidad. */
+    val map: List<Int> = emptyList(),
 ) {
     val isGeq: Boolean get() = type == "geq10" || type == "geq31"
+
+    /** Índice almacenado (el de [p], [pn], `fxSetParam`...) del control que ocupa la posición [slot] de la página. */
+    fun storedAt(slot: Int): Int = map.getOrElse(slot) { slot }
 }
 
 /**
@@ -637,6 +642,7 @@ private fun parseMixer(o: JSONObject?): MixerInfo {
                 pages = pages,
                 gr = f.f("gr", 0.0).coerceIn(0f, 60f),
                 geq = geq,
+                map = f.optJSONArray("map").let { a -> List(a?.length() ?: 0) { i -> a!!.optInt(i, i) } },
             )
         }
         val chain = se.optInt("chain", 136).coerceIn(0, 140)

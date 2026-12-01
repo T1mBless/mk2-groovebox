@@ -539,8 +539,16 @@ public:
     // --- Probador de LEDs de los botones de banco (DIAG) ---
     // Mientras esta activo, BANK_AE..BANK_DH muestran `value` (0..127); con staircase, el boton i muestra value + i. clearLedProbe
     // devuelve los LEDs de banco normales. La tablet lo apaga al salir de DIAG.
-    void setLedProbe(int value, bool staircase = false);
+    // `target` = nota (Button) de un unico boton a probar en lugar de los bancos; -1 = los bancos (comportamiento de siempre).
+    // Con un boton suelto, `staircase` no aplica y los bancos siguen con su logica normal.
+    void setLedProbe(int value, bool staircase = false, int target = -1);
     void clearLedProbe();
+
+    // --- LEDs de reposo ---
+    // true (por defecto, TENUE): cada boton con funcion en el contexto actual queda en nivel 1 (tenue) y pasa a 2 al pulsarlo o
+    // estar activo. false (APAGADO): el nivel tenue es 0 (comportamiento antiguo: solo se ilumina lo activo).
+    void setIdleLedsDim(bool dim);
+    bool idleLedsDim() const;
 
     // --- Touch strip asignable y THROW (M7 §4b) ---
     void setStripSpring(bool on);

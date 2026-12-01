@@ -52,6 +52,11 @@ int fxParamSteps(FxType t, int i);      // 0 = continuo; N = parametro escalonad
 // genericas de 4 parametros = ceil(count / 4). fxParamName/Text/Steps cubren de 0 a count - 1 (fuera: "" y 0).
 int fxParamCount(FxType t);
 int fxPageCount(FxType t);
+// Orden de presentacion (LCD, tablet, pads, jog): `displaySlot` (0..count-1; pagina = slot / 4) -> indice almacenado del
+// parametro, y la inversa. Es la identidad salvo en COMP (pagina 1 = THR RATIO ATK REL, pagina 2 = GAIN KNEE). El orden
+// de p[] guardado en los proyectos no cambia. Fuera de rango devuelve el mismo indice.
+int fxParamAt(FxType t, int displaySlot);
+int fxParamSlot(FxType t, int storedIndex);
 
 // GEQ: numero de bandas (10 o 31; 0 en el resto), frecuencia central de la banda `b` en Hz (0 si no existe) y respuesta
 // compuesta en dB (funcion pura: suma la de cada banda no plana mas OUT) en las `n` frecuencias `freqs`, a la frecuencia de

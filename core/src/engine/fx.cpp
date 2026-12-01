@@ -297,6 +297,20 @@ int fxParamCount(FxType t) {
 
 int fxPageCount(FxType t) { return (fxParamCount(t) + kFxPageParams - 1) / kFxPageParams; }
 
+namespace {
+// COMP almacenado: 0 THR, 1 RATIO, 2 REL, 3 GAIN, 4 ATK, 5 KNEE. Presentado: THR RATIO ATK REL | GAIN KNEE.
+constexpr int kCompDisp[6] = {0, 1, 4, 2, 3, 5};
+constexpr int kCompInv[6] = {0, 1, 3, 4, 2, 5};
+}  // namespace
+
+int fxParamAt(FxType t, int displaySlot) {
+    return t == FxType::Comp && displaySlot >= 0 && displaySlot < 6 ? kCompDisp[displaySlot] : displaySlot;
+}
+
+int fxParamSlot(FxType t, int storedIndex) {
+    return t == FxType::Comp && storedIndex >= 0 && storedIndex < 6 ? kCompInv[storedIndex] : storedIndex;
+}
+
 int fxGeqBands(FxType t) { return geqBandsOf(t); }
 
 float fxGeqBandHz(FxType t, int band) {

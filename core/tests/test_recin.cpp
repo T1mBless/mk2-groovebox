@@ -939,7 +939,7 @@ TEST(led_blinks_while_armed_and_is_steady_while_recording_and_lcd_stays_in_budge
     r.gb.recWaitIdle();
     const int cc = static_cast<int>(Button::RECORD);
     r.gb.pumpUi();
-    CHECK(r.lastLed(cc) == 0 || r.lastLed(cc) == -1);
+    CHECK(r.lastLed(cc) == 1);
     r.press(Button::RECORD);
     r.gb.recWaitIdle();
     CHECK_EQ(r.gb.status().recIn.state, std::string("armed"));
@@ -963,7 +963,7 @@ TEST(led_blinks_while_armed_and_is_steady_while_recording_and_lcd_stays_in_budge
     CHECK(waitState(r.gb, "done"));
     r.advanceMs(250);
     r.gb.pumpUi();
-    CHECK_EQ(r.lastLed(cc), 0);
+    CHECK_EQ(r.lastLed(cc), 1);  // reposo: tenue
     // presupuesto de PNG del LCD de REC IN (peor caso: onda aleatoria densa, medidores llenos)
     const auto pg = r.gb.page();
     unsigned seed = 777u;

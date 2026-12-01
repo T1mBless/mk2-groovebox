@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.AppState
 import dev.mk2.groovebox.GrooveboxService
+import dev.mk2.groovebox.LedPrefs
 import dev.mk2.groovebox.MidiUiState
 import dev.mk2.groovebox.NativeBridge
 import dev.mk2.groovebox.ui.state.CpuInfo
@@ -179,6 +180,7 @@ fun DiagScreen(onAbout: () -> Unit = {}) {
                 Mk2Card(status, midi)
                 AudioCard(status)
                 CpuCard(status, ::nativeCall)
+                LedIdleCard(status.initialized, ::nativeCall)
                 LedProbeCard(status.initialized, ::nativeCall)
             }
         }
@@ -475,30 +477,104 @@ private fun PadsCard(s: Status, call: (() -> Unit) -> Unit) {
     }
 }
 
+/** Botones del MK2 que se pueden probar uno a uno: (nombre, nota). El destino -1 son los 4 botones de banco. */
+private val LedTargets: List<Pair<String, Int>> = listOf(
+    "BANCOS" to -1,
+    "PAD MUTE" to 4, "ERASE" to 9, "NOTE REPEAT" to 11, "QUANTIZE" to 12, "TRACK SELECT" to 13, "PROGRAM SELECT" to 14,
+    "TC ON/OFF" to 15, "SAMPLE START" to 33, "SAMPLE END" to 34, "FULL LEVEL" to 39, "16 LEVELS" to 40, "SAMPLE SELECT" to 42,
+    "SHIFT" to 49, "BROWSE" to 50, "MAIN" to 52, "TAP TEMPO" to 53, "PLUS" to 54, "MINUS" to 55, "ZOOM" to 66, "UNDO" to 67,
+    "NUDGE <" to 68, "NUDGE >" to 69, "LOCATE" to 70, "SEEK BACK" to 71, "SEEK FWD" to 72, "RECORD" to 73,
+    "AUTOMATION R/W" to 75, "TUNE" to 79, "OVERDUB" to 80, "STOP" to 81, "PLAY" to 82, "PLAY START" to 83, "MODE" to 114, "COPY" to 122,
+)
+
 /**
- * Probador de LEDs de los botones de banco del MK2 (BANK_AE..BANK_DH): para descubrir el color real de cada valor del bicolor.
- * Cada cambio se envía al momento; ESCALERA muestra v, v+1, v+2, v+3 en AE, BF, CG, DH. Se apaga al salir de DIAG.
+ * LEDs de reposo: TENUE (por defecto) deja cada botón con función en nivel 1 y lo sube a 2 al pulsarlo o estar activo;
+ * APAGADO vuelve al comportamiento antiguo (nivel 0). Se guarda en SharedPreferences y se manda al motor al arrancar.
+ */
+@Composable
+private fun LedIdleCard(enabled: Boolean, call: (() -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    var dimOn by remember { mutableStateOf(LedPrefs.idleDim(ctx)) }
+    fun set(v: Boolean) {
+        dimOn = v
+        LedPrefs.setIdleDim(ctx, v)
+        call { NativeBridge.ledIdleDim(v) }
+    }
+    SectionCard("LEDS DE REPOSO") {
+        Text(
+            "TENUE: cada botón con función del MK2 queda en nivel 1 y pasa a 2 al pulsarlo o estar activo. " +
+                "APAGADO: solo se ilumina lo activo (comportamiento antiguo).",
+            color = Muted, fontSize = 12.sp,
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            for ((label, v) in listOf("TENUE" to true, "APAGADO" to false)) {
+                val sel = dimOn == v
+                Button(
+                    onClick = { set(v) },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (sel) Color.Black else Color.White,
+                    ),
+                ) { Text(label, fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+}
+
+/**
+ * Probador de LEDs del MK2: para descubrir el color real de cada valor. Con destino BANCOS actúa sobre los 4 botones de banco
+ * (BANK_AE..BANK_DH); ESCALERA muestra v, v+1, v+2, v+3 en AE, BF, CG, DH. Con otro destino solo prueba ese botón (los bancos
+ * siguen normales). Cada cambio se envía al momento. Se apaga al salir de DIAG.
  */
 @Composable
 private fun LedProbeCard(enabled: Boolean, call: (() -> Unit) -> Unit) {
     var value by remember { mutableIntStateOf(2) }
     var stair by remember { mutableStateOf(false) }
     var on by remember { mutableStateOf(false) }
-    fun send(v: Int, s: Boolean) {
+    var tIdx by remember { mutableIntStateOf(0) }
+    val target = LedTargets[tIdx]
+    val banks = target.second < 0
+    fun send(v: Int, s: Boolean, ti: Int = tIdx) {
         val nv = v.coerceIn(0, 127)
+        val tn = LedTargets[ti].second
+        val st = s && tn < 0
         value = nv
-        stair = s
+        stair = st
         on = true
-        call { NativeBridge.ledProbe(nv, s) }
+        tIdx = ti
+        call { NativeBridge.ledProbe(nv, st, tn) }
     }
-    SectionCard("PROBAR LEDS DE BANCO") {
+    fun goTarget(i: Int) {
+        if (on) send(value, stair, i) else tIdx = i
+    }
+    SectionCard("PROBAR LEDS") {
         Text(
-            "Mira los 4 botones de banco del MK2 y anota el color de cada valor.",
+            if (banks) "Mira los 4 botones de banco del MK2 y anota el color de cada valor."
+            else "Mira el botón ${target.first} del MK2 y anota el color de cada valor (0 apagado, 1 tenue, 2 pleno).",
             fontSize = 14.sp, fontWeight = FontWeight.Medium,
         )
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val n = LedTargets.size
+            StepButton("◀", { goTarget((tIdx + n - 1) % n) }, { goTarget(0) })
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(target.first, fontSize = 22.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                Text("destino (${tIdx + 1}/$n; pulsación larga = BANCOS)", color = Muted, fontSize = 11.sp)
+            }
+            StepButton("▶", { goTarget((tIdx + 1) % n) }, { goTarget(0) })
+        }
         Text(
-            "Cada valor (0..127) se envía como CC a los 4 botones A-E, B-F, C-G y D-H. Con ESCALERA, el botón i muestra valor + i " +
-                "(A-E = v, B-F = v+1, C-G = v+2, D-H = v+3), para comparar cuatro valores a la vez.",
+            if (banks) {
+                "Cada valor (0..127) se envía como CC a los 4 botones A-E, B-F, C-G y D-H. Con ESCALERA, el botón i muestra valor + i " +
+                    "(A-E = v, B-F = v+1, C-G = v+2, D-H = v+3), para comparar cuatro valores a la vez."
+            } else {
+                "El valor (0..127) se envía como CC solo a ese botón; el resto del MK2 sigue con su lógica normal."
+            },
             color = Muted, fontSize = 12.sp,
         )
         Row(
@@ -531,7 +607,7 @@ private fun LedProbeCard(enabled: Boolean, call: (() -> Unit) -> Unit) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
                 onClick = { send(value, !stair) },
-                enabled = enabled,
+                enabled = enabled && banks,
                 modifier = Modifier.weight(1f).height(48.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (stair) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
@@ -546,7 +622,8 @@ private fun LedProbeCard(enabled: Boolean, call: (() -> Unit) -> Unit) {
         }
         if (on) {
             Text(
-                if (stair) "AE=$value  BF=${(value + 1).coerceAtMost(127)}  CG=${(value + 2).coerceAtMost(127)}  DH=${(value + 3).coerceAtMost(127)}"
+                if (!banks) "${target.first} muestra $value"
+                else if (stair) "AE=$value  BF=${(value + 1).coerceAtMost(127)}  CG=${(value + 2).coerceAtMost(127)}  DH=${(value + 3).coerceAtMost(127)}"
                 else "Los 4 botones de banco muestran $value",
                 color = Accent, fontSize = 14.sp, fontFamily = FontFamily.Monospace,
             )

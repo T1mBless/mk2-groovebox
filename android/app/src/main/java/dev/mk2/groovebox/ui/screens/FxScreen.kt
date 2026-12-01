@@ -311,7 +311,7 @@ private fun MixRow(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modifier: M
 }
 
 /**
- * Tipos genéricos: 4 controles de la página activa con sus índices reales (`(page - 1) * 4 + i`) y, si el tipo tiene
+ * Tipos genéricos: 4 controles de la página activa con sus índices reales (`fx.storedAt((page - 1) * 4 + i)`) y, si el tipo tiene
  * más de 4 parámetros (COMP), el selector P1..PN que manda `fxSetPage`. La página mostrada es la pedida aquí hasta que
  * el núcleo la confirma (máx. 800 ms). Si el tipo es COMP, a la derecha del selector se ve la GR en dB.
  */
@@ -335,9 +335,10 @@ private fun GenericParams(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modi
             }
         }
         for (i in 0 until 4) {
-            val idx = (page - 1) * 4 + i
+            val slotPos = (page - 1) * 4 + i  // posición de presentación; `idx` es el índice almacenado (COMP: THR RATIO ATK REL | GAIN KNEE)
+            val idx = fx.storedAt(slotPos)
             val rowMod = Modifier.fillMaxWidth().weight(1f).heightIn(min = 44.dp, max = 84.dp)
-            if (idx >= fx.count) {
+            if (slotPos >= fx.count) {
                 Box(rowMod)
                 continue
             }
@@ -779,7 +780,7 @@ private fun FxScreenMasterPreview() {
     PreviewChassis { FxScreen(ui, Modifier.fillMaxSize()) }
 }
 
-/** M8: COMP en la página 2 (ATTACK, KNEE). */
+/** M8: COMP en la página 2 (GAIN, KNEE). */
 @Preview(widthDp = 1280, heightDp = 800)
 @Composable
 private fun FxScreenCompPage2Preview() {
