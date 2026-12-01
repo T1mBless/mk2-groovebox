@@ -274,6 +274,31 @@ struct MixerStatus {
     std::string selLabel;              // "AUX A", "PAD A01", "PGM A", "MASTER"
     float selVol = 0.0f;               // vol / retorno del destino, dB
     std::vector<FxParams> selSlots;    // TODOS los slots de la cadena (tambien los vacios)
+    // M8: por cada slot de selSlots, su pagina de parametros activa (1..fxPageCount) y la reduccion de ganancia en dB (>= 0) de
+    // un LIMIT o un COMP; y la banda seleccionada del GEQ (0..n-1; la comparten el MK2 y la tablet).
+    std::vector<int> selPage;
+    std::vector<float> selGr;
+    int geqBand = 0;
+};
+
+// M8: CPU del Engine y estado de la prueba de estres (statusJson "cpu" y "stress").
+struct CpuStatus {
+    float load = 0.0f, peak = 0.0f;  // 0..1+ (carga suavizada y pico con retencion de 3 s)
+    std::uint32_t overloads = 0;
+    std::uint64_t xruns = 0;         // los del dispositivo de audio (setXrunSource); 0 si no hay
+    int voiceCap = 32;               // limite de voces vivas (32, 24 o 16)
+    std::uint32_t guardEvents = 0;
+};
+struct StressStatus {
+    bool running = false;
+    float left = 0.0f;               // segundos que quedan
+    bool hasReport = false;          // hay informe de una prueba terminada (los campos de abajo)
+    float cpuPeak = 0.0f;
+    std::uint32_t overloads = 0;
+    std::uint64_t xruns = 0;
+    int minVoiceCap = 32;
+    std::uint32_t guardEvents = 0;
+    int notes = 0;                   // golpes disparados en la ultima prueba (pruebas)
 };
 
 // Estado del modo BEAT FX (statusJson "beatfx"). active y pending son ids de efecto (0..16: en la pagina 1 el id es el pad;
@@ -325,6 +350,8 @@ struct GrooveboxStatus {
     // Audio
     int voices = 0;
     int cpuPercent = 0;  // carga de render suavizada, 0..100
+    CpuStatus cpu;       // M8
+    StressStatus stress; // M8
     int volumeDb = 0;    // -40..6
     float meterL = 0.0f, meterR = 0.0f;
     bool clip = false;   // CLIP reciente (1 s)
@@ -543,7 +570,18 @@ public:
     // 24/24") si la reserva esta llena o la direccion no vale; no cambia nada.
     bool fxSetType(int chain, int slot, FxType type);
     bool fxSetTypeById(int chain, int slot, const std::string& id);  // "off" .. "vinyl"
-    void fxSetParam(int chain, int slot, int index, float value);    // index 0..3 = p, 4 = mix; value 0..1
+    // M8: index 0..31 = p (hasta fxParamCount del tipo), 32 (= kFxParams) = mix; value 0..1.
+    void fxSetParam(int chain, int slot, int index, float value);
+    // M8: pagina de parametros (1..fxPageCount) del efecto del slot; con un tipo de una sola pagina no hace nada.
+    void fxSetPage(int chain, int slot, int page);
+    // M8: banda seleccionada del GEQ (0..n-1, se recorta); el foco de la pagina FX del MK2 pasa a la banda (si el destino es un GEQ).
+    void geqSelectBand(int band);
+    // M8: prueba de estres de `seconds` s (1..60; 0 o menos la cancela): dispara los 16 pads del banco visible a 1/16 con vel 100 sin
+    // grabar. El informe queda en status().stress. La avanza el trabajador (o pumpUi()).
+    void stressTest(int seconds);
+    // M8: el anfitrion presta la lectura de los xruns del audio (AudioDevice::xruns). Se llama desde el hilo de estado y el de
+    // control, asi que debe ser segura entre hilos. Vacia = 0.
+    void setXrunSource(std::function<std::uint64_t()> fn);
     void fxSwap(int chain, int a, int b);                    // reordena dos slots de la cadena
     void fxSetReturn(int aux, float db);                     // 0..3 = retorno del AUX (-60..+6); 4 = vol master (-40..+6)
     void fxSelect(int chain, int slot);                      // destino con foco en la pagina FX (sincroniza MK2 y tablet)

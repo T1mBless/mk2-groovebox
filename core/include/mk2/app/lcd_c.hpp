@@ -103,6 +103,14 @@ struct Model {
     std::vector<std::string> fxChain;                      // FX: la cadena (2 a 4 cajitas); "-" = vacio
     int fxAct = 0;                                         // FX: slot activo (0-based)
     int fxUsed = 0, fxMax = 24;                            // FX: slots ocupados / reserva ("7/24")
+    // M8: GEQ (vista de barras): n bandas (10 o 31; 0 = no es un GEQ), p normalizado de cada una (0..100, 50 = 0 dB), la
+    // seleccionada, y p de OUT; la linea de la banda ("1k +3.5dB") sale del campo `band`.
+    int fxGeqN = 0, fxGeqSel = 0;
+    std::array<std::uint8_t, 31> fxGeqBar{};
+    std::uint8_t fxGeqOut = 50;
+    // M8: reduccion de ganancia de un LIMIT / COMP (0..100 = 0..24 dB; -1 = sin medidor) y su texto ("-3.2dB")
+    int fxGr = -1;
+    std::string fxGrTxt;
     // Pagina BEAT FX (M7): id de efecto (0..16; 16 = LOOPER) que suena / espera (-1 = ninguno), pagina mostrada (1 / 2 con SHIFT)
     // y fase del parpadeo del pendiente
     int bfActive = -1, bfPending = -1;
@@ -137,7 +145,8 @@ struct Model {
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
                sgPlay == o.sgPlay && sgUsed == o.sgUsed && sgCurSeq == o.sgCurSeq && sgPlaySeq == o.sgPlaySeq && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
                mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
-               fxUsed == o.fxUsed && fxMax == o.fxMax && bfActive == o.bfActive && bfPending == o.bfPending &&
+               fxUsed == o.fxUsed && fxMax == o.fxMax && fxGeqN == o.fxGeqN && fxGeqSel == o.fxGeqSel && fxGeqBar == o.fxGeqBar &&
+               fxGeqOut == o.fxGeqOut && fxGr == o.fxGr && fxGrTxt == o.fxGrTxt && bfActive == o.bfActive && bfPending == o.bfPending &&
                bfPage == o.bfPage && bfBlink == o.bfBlink && bfActMask == o.bfActMask && bfPendMask == o.bfPendMask &&
                bfChain == o.bfChain && about == o.about;
     }
@@ -744,13 +753,39 @@ inline void drawFx(Ctx& c, const Model& m) {
         }
     }
     static const char* const ids[4] = {"p1", "p2", "p3", "p4"};
+    int row2 = 58;  // y de la ultima linea (MIX / RET)
     if (val(m, "type") == "OFF") {
         const int w = Framebuffer::textWidth("OFF", 2);
         c.fb.drawText((160 - w) / 2, 33, "OFF", c.ink, 2);
+    } else if (m.fxGeqN > 0) {
+        // GEQ (M8): una barra por banda (31 x 4 px o 10 x 12 px) a partir de la linea de 0 dB; la seleccionada, en inverso; OUT
+        // a la derecha. Debajo, la linea de la banda ("1k +3.5dB") y OUT; MIX y RET bajan a la ultima linea.
+        constexpr int kTop = 24, kBot = 56, kMid = 40, kHalf = 14;
+        const int n = std::min(m.fxGeqN, 31);
+        const int cell = n > 16 ? 4 : 12;
+        const int bw = n > 16 ? 3 : 10;
+        auto drawBar = [&](int x, int w, int v, bool sel) {
+            const Rgb ink = sel ? c.bg : c.ink;
+            if (sel) c.fb.fillRect(x - (cell - bw) / 2, kTop, cell, kBot - kTop + 1, c.ink);
+            const int h = std::min(std::abs(v - 50), 50) * kHalf * 2 / 100;
+            c.fb.hline(x, kMid, w, ink);
+            if (h > 0 && v > 50) c.fb.fillRect(x, kMid - h, w, h, ink);
+            else if (h > 0) c.fb.fillRect(x, kMid + 1, w, h, ink);
+        };
+        for (int i = 0; i < n; ++i) drawBar(3 + i * cell, bw, std::min<int>(m.fxGeqBar[static_cast<size_t>(i)], 100), i == m.fxGeqSel);
+        drawBar(142, 10, std::min<int>(m.fxGeqOut, 100), false);
+        {
+            int x = 2;
+            x += seg(c, x, 58, val(m, "band"), focused(m, "band"));
+            seg(c, x, 58, "OUT " + val(m, "out"), focused(m, "out"));
+        }
+        row2 = 64;
     } else {
+        int rows = 0;
         for (int i = 0; i < 4; ++i) {
             const PageField* f = find(m, ids[i]);
-            if (!f) continue;
+            if (!f || !f->editable) continue;  // M8: un tipo con menos de 4 parametros (o una pagina corta) deja la fila libre
+            rows = i + 1;
             const int y = 25 + i * 8;
             const bool foc = focused(m, ids[i]);
             const Rgb col = foc ? c.bg : c.ink;
@@ -762,17 +797,27 @@ inline void drawFx(Ctx& c, const Model& m) {
             const std::string v = mk2playui::fitText(f->value, 1, 56);
             c.fb.drawText(158 - Framebuffer::textWidth(v, 1), y, v, col, 1);
         }
+        if (m.fxGr >= 0 && rows < 4) {  // medidor de reduccion de ganancia (LIMIT; COMP pagina 2) en la ultima fila de parametros
+            const int y = 49;
+            c.fb.drawText(2, y, "GR", c.ink, 1);
+            c.fb.drawRect(36, y, 64, 7, c.ink);
+            const int w = std::min(m.fxGr, 100) * 62 / 100;
+            if (w > 0) c.fb.fillRect(37, y + 1, w, 5, c.ink);
+            const std::string v = mk2playui::fitText(m.fxGrTxt, 1, 56);
+            c.fb.drawText(158 - Framebuffer::textWidth(v, 1), y, v, c.ink, 1);
+        }
     }
     {
         int x = 2;
-        x += seg(c, x, 58, "MIX " + val(m, "mix"), focused(m, "mix"));
+        if (find(m, "page")) x += seg(c, x, row2, "P" + val(m, "page"), focused(m, "page"));
+        x += seg(c, x, row2, "MIX " + val(m, "mix"), focused(m, "mix"));
         std::string lab = "RET";
         if (const PageField* r = find(m, "ret")) {
             lab = r->label;
             for (char& ch : lab)
                 if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
         }
-        seg(c, x, 58, lab + " " + val(m, "ret"), focused(m, "ret"));
+        seg(c, x, row2, lab + " " + val(m, "ret"), focused(m, "ret"));
     }
 }
 

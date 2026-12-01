@@ -5973,7 +5973,7 @@ TEST(fx_page_changes_loc_type_params_mix_and_return_by_fields_and_by_the_api) {
           e.fx(kChainMaster, 0).type == FxType::Off);
     CHECK_EQ(e.auxReturnDb(0), 0.0f);
     CHECK_EQ(e.fxUsed(), 2);
-    // tipo por el campo; el orden es OFF EQ FILTER COMP DRIVE CHORUS DELAY REVERB VINYL
+    // tipo por el campo; el orden (M8, el de los chips de la tablet) es OFF EQ GEQ10 GEQ31 COMP LIMIT FILTER DRIVE CHORUS DELAY REVERB VINYL
     const int fType = fieldIdx(r, "type"), fMix = fieldIdx(r, "mix"), fRet = fieldIdx(r, "ret"), fP2 = fieldIdx(r, "p2");
     r.gb.focusField(fType);
     r.gb.adjustField(fType, 1, false);
@@ -5985,21 +5985,29 @@ TEST(fx_page_changes_loc_type_params_mix_and_return_by_fields_and_by_the_api) {
     CHECK_EQ(fieldValue(r, "type"), std::string("REVERB"));
     const FxParams rdef = fxDefaults(FxType::Reverb);
     for (int i = 0; i < 4; ++i) CHECK_EQ(e.fx(kChainAux0, 0).p[i], rdef.p[i]);
-    r.gb.adjustField(fType, -5, false);  // REVERB -> FILTER
+    r.gb.adjustField(fType, -4, false);  // REVERB -> FILTER
     CHECK_EQ(fieldValue(r, "type"), std::string("FILTER"));
     CHECK(e.fx(kChainAux0, 0).type == FxType::Filter);
     CHECK_EQ(fieldValue(r, "p1"), std::string(fxParamText(FxType::Filter, 0, e.fx(kChainAux0, 0).p[0], 90.0)));
     const FxParams def = fxDefaults(FxType::Filter);
     for (int i = 0; i < 4; ++i) CHECK_EQ(e.fx(kChainAux0, 0).p[i], def.p[i]);
     // todos los tipos nuevos por el campo
-    r.gb.adjustField(fType, -1, false);
+    r.gb.adjustField(fType, -5, false);
     CHECK(e.fx(kChainAux0, 0).type == FxType::Eq);
-    r.gb.adjustField(fType, 3, false);
+    r.gb.adjustField(fType, 1, false);
+    CHECK(e.fx(kChainAux0, 0).type == FxType::Geq10);
+    r.gb.adjustField(fType, 1, false);
+    CHECK(e.fx(kChainAux0, 0).type == FxType::Geq31);
+    r.gb.adjustField(fType, 1, false);
+    CHECK(e.fx(kChainAux0, 0).type == FxType::Comp);
+    r.gb.adjustField(fType, 1, false);
+    CHECK(e.fx(kChainAux0, 0).type == FxType::Limit);
+    r.gb.adjustField(fType, 2, false);
     CHECK(e.fx(kChainAux0, 0).type == FxType::Drive);
     r.gb.adjustField(fType, 1, false);
     CHECK(e.fx(kChainAux0, 0).type == FxType::Chorus);
     // mix se conserva al cambiar de tipo
-    r.gb.fxSetParam(kChainAux0, 0, 4, 0.5f);
+    r.gb.fxSetParam(kChainAux0, 0, 32, 0.5f);
     r.gb.adjustField(fType, 3, false);  // CHORUS -> VINYL
     CHECK(e.fx(kChainAux0, 0).type == FxType::Vinyl);
     CHECK_EQ(e.fx(kChainAux0, 0).mix, 0.5f);
@@ -6058,7 +6066,7 @@ TEST(fx_page_changes_loc_type_params_mix_and_return_by_fields_and_by_the_api) {
     // el strip (FOCO) mueve el campo con foco
     r.gb.fxSelect(kChainAux0, 0);
     r.gb.focusField(fieldIdx(r, "mix"));
-    r.gb.fxSetParam(kChainAux0, 0, 4, 1.0f);
+    r.gb.fxSetParam(kChainAux0, 0, 32, 1.0f);
     CHECK_EQ(e.fx(kChainAux0, 0).mix, 1.0f);
 }
 
@@ -6085,7 +6093,7 @@ TEST(fx_loc_pad_pgm_aux_mst_each_edit_their_own_chain) {
     CHECK_EQ(fieldValue(r, "slot"), std::string("2/2"));
     r.gb.adjustField(fieldIdx(r, "slot"), 5, false);  // tope
     CHECK_EQ(fieldValue(r, "slot"), std::string("2/2"));
-    r.gb.adjustField(fieldIdx(r, "type"), 2, false);  // OFF -> FILTER
+    r.gb.adjustField(fieldIdx(r, "type"), 6, false);  // OFF -> FILTER
     CHECK(e.fx(3, 1).type == FxType::Filter && e.fx(3, 0).type == FxType::Eq);
     CHECK_EQ(r.gb.status().mixer.ch[3].ins[0], FxType::Eq);
     CHECK_EQ(r.gb.status().mixer.ch[3].ins[1], FxType::Filter);
@@ -6107,7 +6115,7 @@ TEST(fx_loc_pad_pgm_aux_mst_each_edit_their_own_chain) {
     CHECK_EQ(fieldValue(r, "idx"), std::string("D"));
     CHECK_EQ(r.gb.status().mixer.selChain, kChainPgm0 + 3);
     CHECK_EQ(r.gb.status().mixer.selLabel, std::string("PGM D"));
-    r.gb.adjustField(fieldIdx(r, "type"), 4, false);  // OFF -> DRIVE
+    r.gb.adjustField(fieldIdx(r, "type"), 7, false);  // OFF -> DRIVE
     CHECK(e.fx(kChainPgm0 + 3, 0).type == FxType::Drive);
     r.gb.adjustField(fieldIdx(r, "ret"), -6, false);
     CHECK_EQ(e.programVolDb(3), -6.0f);
@@ -6123,7 +6131,7 @@ TEST(fx_loc_pad_pgm_aux_mst_each_edit_their_own_chain) {
     CHECK_EQ(fieldValue(r, "slot"), std::string("1/3"));
     r.gb.adjustField(fieldIdx(r, "slot"), 2, false);
     CHECK_EQ(fieldValue(r, "slot"), std::string("3/3"));
-    r.gb.adjustField(fieldIdx(r, "type"), 8, false);  // OFF -> VINYL
+    r.gb.adjustField(fieldIdx(r, "type"), 11, false);  // OFF -> VINYL
     CHECK(e.fx(kChainAux0 + 3, 2).type == FxType::Vinyl);
     r.gb.adjustField(fieldIdx(r, "ret"), -3, false);
     CHECK_EQ(e.auxReturnDb(3), -3.0f);
@@ -6133,7 +6141,7 @@ TEST(fx_loc_pad_pgm_aux_mst_each_edit_their_own_chain) {
     CHECK_EQ(fieldValue(r, "slot"), std::string("3/4"));  // el slot 3 se conserva (hay 4)
     r.gb.adjustField(fieldIdx(r, "slot"), 1, false);
     CHECK_EQ(fieldValue(r, "slot"), std::string("4/4"));
-    r.gb.adjustField(fieldIdx(r, "type"), 3, false);  // OFF -> COMP
+    r.gb.adjustField(fieldIdx(r, "type"), 4, false);  // OFF -> COMP
     CHECK(e.fx(kChainMaster, 3).type == FxType::Comp);
     CHECK_EQ(r.gb.status().mixer.selSlots.size(), static_cast<size_t>(4));
     // al volver a PGM (2 slots) el slot se recorta
@@ -6321,7 +6329,7 @@ TEST(mixer_state_is_reapplied_after_prepare_so_ctl_and_engine_agree) {
     Rig r;
     r.gb.loadTestKit(0);
     r.gb.fxSetType(kChainAux0 + 1, 0, FxType::Comp);
-    r.gb.fxSetParam(kChainAux0 + 1, 0, 4, 0.3f);
+    r.gb.fxSetParam(kChainAux0 + 1, 0, 32, 0.3f);
     r.gb.fxSetReturn(0, -7.0f);
     r.gb.fxSetType(kChainMaster, 1, FxType::Eq);
     r.gb.fxSetType(5, 0, FxType::Eq);
@@ -6385,7 +6393,7 @@ void fxExportSetup(Rig& r) {
     r.gb.fxSetParam(A + 2, 0, 0, 0.4f);
     r.gb.fxSetType(kChainMaster, 0, FxType::Comp);
     r.gb.fxSetParam(kChainMaster, 0, 0, 0.3f);
-    r.gb.fxSetParam(kChainMaster, 0, 4, 0.8f);
+    r.gb.fxSetParam(kChainMaster, 0, 32, 0.8f);
     r.gb.fxSetType(kChainMaster, 1, FxType::Drive);
     r.gb.fxSetParam(kChainMaster, 1, 0, 0.2f);
     r.gb.fxSetType(A + 1, 1, FxType::Eq);
@@ -6470,13 +6478,13 @@ void projScene(Rig& r) {
     CHECK(r.gb.fxSetType(kChainAux0, 0, FxType::Delay));
     r.gb.fxSetParam(kChainAux0, 0, 0, 4.0f / 9.0f);
     r.gb.fxSetParam(kChainAux0, 0, 1, 0.6f);
-    r.gb.fxSetParam(kChainAux0, 0, 4, 0.9f);
+    r.gb.fxSetParam(kChainAux0, 0, 32, 0.9f);
     CHECK(r.gb.fxSetType(kChainAux0, 1, FxType::Filter));
     r.gb.fxSetParam(kChainAux0, 1, 3, 1.0f);
     CHECK(r.gb.fxSetType(kChainAux0 + 1, 2, FxType::Comp));
     CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Drive));
     CHECK(r.gb.fxSetType(kChainMaster, 0, FxType::Vinyl));
-    r.gb.fxSetParam(kChainMaster, 0, 4, 0.25f);
+    r.gb.fxSetParam(kChainMaster, 0, 32, 0.25f);
     CHECK(r.gb.fxSetType(kChainMaster, 3, FxType::Eq));
     CHECK(r.gb.fxSetType(2, 0, FxType::Eq));
     r.gb.fxSetParam(2, 0, 0, 0.8f);
@@ -6786,41 +6794,58 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
                 r.gb.fxSelect(dest.chain, dest.slots - 1);  // el ultimo slot
                 r.gb.fxSetType(dest.chain, dest.slots - 1, FxType::Off);
                 if (t > 0) CHECK(r.gb.fxSetType(dest.chain, dest.slots - 1, static_cast<FxType>(t)));
-                for (int i = 0; i < kFxPageParams; ++i) r.gb.fxSetParam(dest.chain, dest.slots - 1, i, i % 2 ? 1.0f : 0.0f);
-                r.gb.fxSetParam(dest.chain, dest.slots - 1, 4, 1.0f);
+                for (int i = 0; i < fxParamCount(static_cast<FxType>(t)); ++i) r.gb.fxSetParam(dest.chain, dest.slots - 1, i, i % 2 ? 1.0f : 0.0f);
+                r.gb.fxSetParam(dest.chain, dest.slots - 1, 32, 1.0f);
                 if (dest.chain >= kChainAux0 && dest.chain < kChainMaster) r.gb.fxSetReturn(dest.chain - kChainAux0, -60.0f);
-                const auto pg = r.gb.page();
-                CHECK_EQ(pg.fields.size(), static_cast<size_t>(dest.chain == kChainMaster ? 9 : 10));
-                for (int foc = 0; foc < static_cast<int>(pg.fields.size()); ++foc) {
-                    app::lcdc::Model m;
-                    m.palette = pal;
-                    m.mode = Mode::Fx;
-                    m.fields = pg.fields;
-                    m.focus = foc;
-                    for (int i = 0; i < 4; ++i) m.fxBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(i % 2 ? 100 : 0);
-                    for (int i = 0; i < dest.slots; ++i) m.fxChain.push_back(i == dest.slots - 1 ? std::string(fxTypeName(static_cast<FxType>(t))) : "CHORUS");
-                    if (t == 0) m.fxChain.back() = "-";
-                    m.fxAct = dest.slots - 1;
-                    m.fxUsed = 24;
-                    m.fxMax = 24;
-                    m.message = "FX FULL 24/24";
-                    Framebuffer fb;
-                    app::lcdc::draw(fb, m);
-                    const auto msgs = fb.toLcdMessages();
-                    CHECK_EQ(msgs.size(), static_cast<size_t>(6));
-                    std::size_t png = 0;
-                    for (const auto& s : msgs) {
-                        CHECK(s.size() <= kLcdMaxSysexSafe);
-                        const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
-                        if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+                const FxType ty = static_cast<FxType>(t);
+                const bool geq = ty == FxType::Geq10 || ty == FxType::Geq31;
+                for (int page = 1; page <= (geq ? 1 : std::min(fxPageCount(ty), 2)); ++page) {  // M8: COMP tambien en su pagina 2
+                    r.gb.fxSetPage(dest.chain, dest.slots - 1, page);
+                    const auto pg = r.gb.page();
+                    const size_t base = dest.chain == kChainMaster ? 9u : 10u;  // loc [idx] slot type p1..p4 mix ret
+                    CHECK_EQ(pg.fields.size(), geq ? base - 2 : (fxPageCount(ty) > 1 ? base + 1 : base));
+                    for (int foc = 0; foc < static_cast<int>(pg.fields.size()); ++foc) {
+                        app::lcdc::Model m;
+                        m.palette = pal;
+                        m.mode = Mode::Fx;
+                        m.fields = pg.fields;
+                        m.focus = foc;
+                        for (int i = 0; i < 4; ++i) m.fxBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(i % 2 ? 100 : 0);
+                        if (geq) {  // barras en los extremos alternos (peor caso de PNG), la ultima banda seleccionada
+                            m.fxGeqN = fxGeqBands(ty);
+                            m.fxGeqSel = m.fxGeqN - 1;
+                            for (int i = 0; i < m.fxGeqN; ++i) m.fxGeqBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(i % 2 ? 100 : 0);
+                            m.fxGeqOut = 100;
+                        }
+                        if (ty == FxType::Limit || ty == FxType::Comp) {
+                            m.fxGr = 100;
+                            m.fxGrTxt = "-24.0dB";
+                        }
+                        for (int i = 0; i < dest.slots; ++i) m.fxChain.push_back(i == dest.slots - 1 ? std::string(fxTypeName(ty)) : "CHORUS");
+                        if (t == 0) m.fxChain.back() = "-";
+                        m.fxAct = dest.slots - 1;
+                        m.fxUsed = 24;
+                        m.fxMax = 24;
+                        m.message = "FX FULL 24/24";
+                        Framebuffer fb;
+                        app::lcdc::draw(fb, m);
+                        const auto msgs = fb.toLcdMessages();
+                        CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+                        std::size_t png = 0;
+                        for (const auto& s : msgs) {
+                            CHECK(s.size() <= kLcdMaxSysexSafe);
+                            const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+                            if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+                        }
+                        if (geq && foc == 0 && pal == 0 && dest.chain == kChainMaster) std::printf("  LCD FX %s: %zu B de PNG\n", fxTypeName(ty), png);
+                        CHECK(png < 3200);
+                        std::vector<std::array<std::uint8_t, 3>> colors;
+                        for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+                            const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+                            if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+                        }
+                        CHECK_EQ(colors.size(), static_cast<size_t>(2));
                     }
-                    CHECK(png < 3200);
-                    std::vector<std::array<std::uint8_t, 3>> colors;
-                    for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
-                        const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
-                        if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
-                    }
-                    CHECK_EQ(colors.size(), static_cast<size_t>(2));
                 }
             }
         }
@@ -7866,7 +7891,7 @@ TEST(m7_strip_auto_fx_page_changes_the_mix_of_the_active_slot_and_main_behaves_a
     CHECK(r.attach());
     r.gb.setMode(Mode::Fx);
     r.gb.fxSelect(kChainAux0, 0);  // REVERB
-    r.gb.fxSetParam(kChainAux0, 0, 4, 0.5f);
+    r.gb.fxSetParam(kChainAux0, 0, 32, 0.5f);
     touchStrip(r, true);
     r.strip(4096);
     CHECK(std::abs(r.gb.status().mixer.selSlots[0].mix - 0.5f) < 0.02f);  // sin salto
@@ -8910,6 +8935,608 @@ TEST(m72_song_leds_and_lcd_show_used_cursor_and_playing_sequences) {
     const auto msgs = fb.toLcdMessages();
     CHECK_EQ(msgs.size(), static_cast<size_t>(6));
     for (const auto& s : msgs) CHECK(s.size() <= kLcdMaxSysexSafe);
+}
+
+
+// ---------------------------------------------------------------------------
+// M8-B: mezcla pro (tipos nuevos, paginas, MIX = 32, GEQ en el MK2, LIMIT / COMP con GR, estres, CPU HIGH, proyecto v7)
+// ---------------------------------------------------------------------------
+namespace {
+// Pone un GEQ en AUX C (slot 1) y lo deja como destino de la pagina FX.
+void geqSetup(Rig& r, FxType t) {
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0 + 2, 0);
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, t));
+}
+float geqP(Rig& r, int i) { return r.gb.engine().fx(kChainAux0 + 2, 0).p[i]; }
+double geqDb(float p) { return (static_cast<double>(p) - 0.5) * 24.0; }
+}  // namespace
+
+TEST(m8b_type_field_walks_the_twelve_types_in_tablet_order_and_the_api_takes_the_new_ones) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0 + 2, 0);  // AUX C: vacio
+    auto& e = r.gb.engine();
+    const int fType = fieldIdx(r, "type");
+    r.gb.focusField(fType);
+    const char* names[12] = {"OFF", "EQ", "GEQ10", "GEQ31", "COMP", "LIMIT", "FILTER", "DRIVE", "CHORUS", "DELAY", "REVERB", "VINYL"};
+    const FxType types[12] = {FxType::Off,   FxType::Eq,     FxType::Geq10,  FxType::Geq31,  FxType::Comp,   FxType::Limit,
+                              FxType::Filter, FxType::Drive, FxType::Chorus, FxType::Delay, FxType::Reverb, FxType::Vinyl};
+    for (int i = 0; i < 12; ++i) {
+        if (i > 0) r.gb.adjustField(fieldIdx(r, "type"), 1, false);
+        CHECK_EQ(fieldValue(r, "type"), std::string(names[i]));
+        CHECK(e.fx(kChainAux0 + 2, 0).type == types[i]);
+        // cada tipo arranca con fxDefaults
+        const FxParams d = fxDefaults(types[i]);
+        for (int k = 0; k < fxParamCount(types[i]); ++k) CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[k], d.p[k]);
+    }
+    r.gb.adjustField(fieldIdx(r, "type"), 1, false);  // tope
+    CHECK_EQ(fieldValue(r, "type"), std::string("VINYL"));
+    // por la API (id) y por el campo con valor normalizado
+    CHECK(r.gb.fxSetTypeById(kChainAux0 + 2, 1, "geq10") && e.fx(kChainAux0 + 2, 1).type == FxType::Geq10);
+    CHECK(r.gb.fxSetTypeById(kChainAux0 + 2, 2, "geq31") && e.fx(kChainAux0 + 2, 2).type == FxType::Geq31);
+    CHECK(r.gb.fxSetTypeById(kChainMaster, 0, "limit") && e.fx(kChainMaster, 0).type == FxType::Limit);
+    const auto st = r.gb.status();
+    CHECK(st.mixer.aux[2].chain[1] == FxType::Geq10 && st.mixer.aux[2].chain[2] == FxType::Geq31);
+    CHECK(st.mixer.masterChain[0] == FxType::Limit);
+}
+
+TEST(m8b_comp_has_two_pages_by_field_shift_nudge_and_api_and_other_types_have_one) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    auto& e = r.gb.engine();
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0 + 2, 0);
+    CHECK_EQ(fieldIdx(r, "page"), -1);  // OFF: sin campo page
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Eq));
+    CHECK_EQ(fieldIdx(r, "page"), -1);  // EQ (4 parametros): tampoco
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Comp));
+    CHECK(fieldIdx(r, "page") >= 0);
+    CHECK_EQ(fieldValue(r, "page"), std::string("1/2"));
+    CHECK_EQ(fieldValue(r, "p1"), fxParamText(FxType::Comp, 0, e.fx(kChainAux0 + 2, 0).p[0], 90.0));
+    {
+        const auto pg = r.gb.page();
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].label, std::string("THR"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p4"))].label, std::string("GAIN"));
+    }
+    // pagina 2 por el campo: ATK y KNEE (con su valor por defecto), p3 y p4 sin parametro
+    r.gb.focusField(fieldIdx(r, "page"));
+    r.gb.adjustField(fieldIdx(r, "page"), 1, false);
+    CHECK_EQ(fieldValue(r, "page"), std::string("2/2"));
+    {
+        const auto pg = r.gb.page();
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].label, std::string("ATK"));
+        CHECK_EQ(pg.fields[static_cast<size_t>(fieldIdx(r, "p2"))].label, std::string("KNEE"));
+        CHECK(pg.fields[static_cast<size_t>(fieldIdx(r, "p1"))].editable && pg.fields[static_cast<size_t>(fieldIdx(r, "p2"))].editable);
+        CHECK(!pg.fields[static_cast<size_t>(fieldIdx(r, "p3"))].editable && !pg.fields[static_cast<size_t>(fieldIdx(r, "p4"))].editable);
+    }
+    CHECK_EQ(fieldValue(r, "p1"), std::string("5.0ms"));
+    CHECK_EQ(fieldValue(r, "p2"), std::string("0dB"));
+    CHECK_EQ(r.gb.status().mixer.selPage[0], 2);
+    // el jog sobre p2 (KNEE) cambia p[5], no p[1]
+    const float ratio = e.fx(kChainAux0 + 2, 0).p[1];
+    r.gb.focusField(fieldIdx(r, "p2"));
+    r.gb.adjustField(fieldIdx(r, "p2"), 5, false);
+    CHECK(e.fx(kChainAux0 + 2, 0).p[5] > 0.05f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[1], ratio);
+    // MIX sigue en su sitio, y la API tambien alcanza los parametros 4 y 5
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 4, 1.0f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[4], 1.0f);
+    CHECK_EQ(fieldValue(r, "p1"), std::string("100ms"));
+    // SHIFT + < > cambia de pagina (con tope en 1 y 2)
+    r.down(Button::SHIFT);
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(fieldValue(r, "page"), std::string("1/2"));
+    r.press(Button::NUDGE_LEFT);
+    CHECK_EQ(fieldValue(r, "page"), std::string("1/2"));
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(fieldValue(r, "page"), std::string("2/2"));
+    r.up(Button::SHIFT);
+    // sin SHIFT, < > mueven el foco como siempre
+    const int foc = r.gb.page().focus;
+    r.press(Button::NUDGE_RIGHT);
+    CHECK(r.gb.page().focus != foc);
+    CHECK_EQ(fieldValue(r, "page"), std::string("2/2"));
+    // API fxSetPage (se recorta) y un cambio de tipo vuelve a la pagina 1
+    r.gb.fxSetPage(kChainAux0 + 2, 0, 1);
+    CHECK_EQ(r.gb.status().mixer.selPage[0], 1);
+    r.gb.fxSetPage(kChainAux0 + 2, 0, 9);
+    CHECK_EQ(r.gb.status().mixer.selPage[0], 2);
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Limit));
+    CHECK_EQ(r.gb.status().mixer.selPage[0], 1);
+    r.gb.fxSetPage(kChainAux0 + 2, 0, 2);  // LIMIT tiene una sola pagina
+    CHECK_EQ(r.gb.status().mixer.selPage[0], 1);
+    CHECK_EQ(fieldIdx(r, "page"), -1);
+    // SHIFT + < > sin paginas: mueve el foco (no hay nada que paginar)
+    r.down(Button::SHIFT);
+    const int f2 = r.gb.page().focus;
+    r.press(Button::NUDGE_RIGHT);
+    r.up(Button::SHIFT);
+    CHECK(r.gb.page().focus != f2);
+}
+
+TEST(m8b_mix_is_param_index_32_and_index_4_is_a_real_parameter) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto& e = r.gb.engine();
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Comp));
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 32, 0.3f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).mix, 0.3f);
+    const float p4 = e.fx(kChainAux0 + 2, 0).p[4];
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 4, 0.9f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).mix, 0.3f);  // el 4 ya no es el mix
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[4], 0.9f);
+    CHECK(e.fx(kChainAux0 + 2, 0).p[4] != p4);
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 33, 0.1f);  // fuera de rango: nada
+    r.gb.fxSetParam(kChainAux0 + 2, 0, -1, 0.1f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).mix, 0.3f);
+    // el parametro 31 de un GEQ31 llega (OUT = p[31])
+    CHECK(r.gb.fxSetType(kChainMaster, 0, FxType::Geq31));
+    r.gb.fxSetParam(kChainMaster, 0, 31, 0.75f);
+    r.gb.fxSetParam(kChainMaster, 0, 32, 0.6f);
+    CHECK_EQ(e.fx(kChainMaster, 0).p[31], 0.75f);
+    CHECK_EQ(e.fx(kChainMaster, 0).mix, 0.6f);
+    const auto st = r.gb.status();
+    CHECK_EQ(st.mixer.selSlots.size(), static_cast<size_t>(3));  // el destino por defecto sigue en AUX A
+    // el campo mix del MK2 y el strip AUTO usan el mismo indice
+    r.gb.setMode(Mode::Fx);
+    r.gb.fxSelect(kChainAux0 + 2, 0);
+    r.gb.fieldDefault(fieldIdx(r, "mix"));
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).mix, 1.0f);
+    CHECK_EQ(e.fx(kChainAux0 + 2, 0).p[4], 0.9f);
+}
+
+TEST(m8b_geq_pads_pick_the_band_without_sounding_and_other_types_still_sound) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    geqSetup(r, FxType::Geq10);
+    // GEQ10: pads 1..10 = bandas 1..10 (el foco pasa al campo band); pads 11..16 no hacen nada
+    for (int pad = 0; pad < 10; ++pad) {
+        r.padHit(pad, 100);
+        CHECK_EQ(r.gb.status().mixer.geqBand, pad);
+        const auto pg = r.gb.page();
+        CHECK_EQ(pg.fields[static_cast<size_t>(pg.focus)].id, std::string("band"));
+    }
+    r.padHit(12, 100);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 9);
+    r.render(4);
+    CHECK_EQ(countNoteOn(r), 0);  // ningun pad suena mientras el destino es un GEQ
+    CHECK_EQ(r.gb.engine().sampler().activeVoices(), 0);
+    // la banda 6 (1k) con +3,5 dB: el campo band dice "1k +3.5dB"
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 5, static_cast<float>(0.5 + 3.5 / 24.0));
+    r.padHit(5, 100);
+    CHECK_EQ(fieldValue(r, "band"), std::string("1k +3.5dB"));
+    r.padHit(0, 100);
+    CHECK_EQ(fieldValue(r, "band"), std::string("31.5 +0.0dB"));
+    // GEQ31: pads 1..16 = bandas 1..16; SHIFT + pad = bandas 17..31
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Geq31));
+    CHECK_EQ(r.gb.status().mixer.geqBand, 0);  // un GEQ nuevo empieza en la banda 1
+    r.padHit(15, 100);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 15);
+    r.down(Button::SHIFT);
+    r.padHit(0, 100);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 16);
+    r.padHit(14, 100);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 30);
+    r.padHit(15, 100);  // la banda 32 no existe: se queda como estaba
+    CHECK_EQ(r.gb.status().mixer.geqBand, 30);
+    r.up(Button::SHIFT);
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 17, static_cast<float>(0.5 + 3.5 / 24.0));
+    r.down(Button::SHIFT);
+    r.padHit(1, 100);
+    r.up(Button::SHIFT);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 17);
+    CHECK_EQ(fieldValue(r, "band"), std::string("1k +3.5dB"));
+    r.render(4);
+    CHECK_EQ(countNoteOn(r), 0);
+    // la tablet elige banda (se recorta al GEQ) y el MK2 la sigue
+    r.gb.geqSelectBand(3);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 3);
+    CHECK_EQ(fieldValue(r, "band"), std::string("40 +0.0dB"));
+    r.gb.geqSelectBand(99);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 30);
+    r.gb.geqSelectBand(-4);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 0);
+    // con otro tipo vuelven a sonar; y fuera de la pagina FX un GEQ de destino no cambia nada
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Eq));
+    r.padHit(2, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r), 1);
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Geq10));
+    r.gb.setMode(Mode::Main);
+    r.padHit(3, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r), 2);
+}
+
+TEST(m8b_geq_jog_sets_the_band_gain_shift_jog_walks_the_bands_and_the_strip_is_relative) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    geqSetup(r, FxType::Geq10);
+    r.padHit(5, 100);  // banda 6 (1k), el foco en `band`
+    CHECK_EQ(r.gb.status().mixer.geqBand, 5);
+    CHECK_EQ(geqP(r, 5), 0.5f);
+    r.jog(1);
+    CHECK(std::fabs(geqDb(geqP(r, 5)) - 0.5) < 0.01);
+    r.jog(3);
+    CHECK(std::fabs(geqDb(geqP(r, 5)) - 2.0) < 0.01);
+    CHECK_EQ(fieldValue(r, "band"), std::string("1k +2.0dB"));
+    r.jog(-4);
+    CHECK_EQ(geqP(r, 5), 0.5f);  // exactamente 0 dB: la banda no se procesa
+    r.jog(-30);
+    CHECK(std::fabs(geqDb(geqP(r, 5)) + 12.0) < 0.01);  // tope -12 dB
+    r.jog(60);
+    CHECK(std::fabs(geqDb(geqP(r, 5)) - 12.0) < 0.01);  // tope +12 dB
+    r.gb.fieldDefault(fieldIdx(r, "band"));
+    CHECK_EQ(geqP(r, 5), 0.5f);
+    // SHIFT + jog recorre las bandas sin tocar la ganancia
+    r.down(Button::SHIFT);
+    r.jog(1);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 6);
+    r.jog(-2);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 4);
+    r.jog(-9);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 0);
+    r.jog(40);
+    CHECK_EQ(r.gb.status().mixer.geqBand, 9);
+    r.up(Button::SHIFT);
+    for (int i = 0; i < 11; ++i) CHECK_EQ(geqP(r, i), 0.5f);
+    // strip AUTO: ganancia relativa de la banda seleccionada (todo el strip = 24 dB)
+    CHECK(r.gb.status().stripMode == StripMode::Auto);
+    r.gb.geqSelectBand(2);
+    touchStrip(r, true);
+    r.strip(4096);
+    CHECK_EQ(geqP(r, 2), 0.5f);  // sin salto al tocar
+    r.strip(4096 + 4096);        // +25 % del strip = +6 dB
+    CHECK(std::fabs(geqDb(geqP(r, 2)) - 6.0) < 0.2);
+    r.strip(4096);               // de vuelta: 0 dB exactos
+    CHECK_EQ(geqP(r, 2), 0.5f);
+    touchStrip(r, false);
+    // la banda seleccionada no cambia de sitio con el strip y OUT va aparte
+    CHECK_EQ(r.gb.status().mixer.geqBand, 2);
+    r.gb.focusField(fieldIdx(r, "out"));
+    r.jog(2);
+    CHECK(std::fabs(geqDb(geqP(r, 10)) - 1.0) < 0.01);
+    CHECK_EQ(fieldValue(r, "out"), std::string("+1.0dB"));
+    CHECK_EQ(r.gb.status().mixer.geqBand, 2);
+    // el campo type conserva el jog (para volver a cambiar de tipo)
+    r.gb.focusField(fieldIdx(r, "type"));
+    r.jog(1);
+    CHECK(r.gb.engine().fx(kChainAux0 + 2, 0).type == FxType::Geq31);
+}
+
+TEST(m8b_limit_publishes_gr_in_the_status_and_comp_too) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    auto& e = r.gb.engine();
+    CHECK(r.gb.fxSetType(kChainMaster, 0, FxType::Limit));
+    r.gb.fxSetParam(kChainMaster, 0, 0, 1.0f);  // +18 dB de entrada
+    r.gb.fxSetParam(kChainMaster, 0, 1, 0.0f);  // techo -12 dBFS
+    CHECK(r.gb.fxSetType(kChainMaster, 1, FxType::Comp));
+    r.gb.fxSetParam(kChainMaster, 1, 0, 0.0f);  // umbral muy bajo
+    r.gb.fxSetParam(kChainMaster, 1, 1, 1.0f);  // razon maxima
+    r.gb.fxSelect(kChainMaster, 0);
+    CHECK(r.gb.status().mixer.selGr.size() == 4);
+    CHECK_EQ(r.gb.status().mixer.selGr[0], 0.0f);
+    for (int k = 0; k < 8; ++k) r.gb.hostPadDown(k, 127);
+    float maxLimit = 0.0f, maxComp = 0.0f;
+    for (int i = 0; i < 40; ++i) {
+        r.render(2);
+        maxLimit = std::max(maxLimit, r.gb.status().mixer.selGr[0]);
+        maxComp = std::max(maxComp, r.gb.status().mixer.selGr[1]);
+    }
+    std::printf("  GR: limit %.2f dB, comp %.2f dB\n", static_cast<double>(maxLimit), static_cast<double>(maxComp));
+    CHECK(maxLimit > 1.0f);
+    CHECK(maxComp > 0.1f);
+    CHECK(r.gb.status().mixer.selGr[2] == 0.0f && r.gb.status().mixer.selGr[3] == 0.0f);  // slots vacios
+    for (float g : r.gb.status().mixer.selGr) CHECK(g >= 0.0f);
+    CHECK(e.fxGr(kChainMaster, 0) >= 0.0f);
+    // otros destinos: GR 0 y una pagina por slot
+    r.gb.fxSelect(kChainAux0, 0);
+    CHECK_EQ(r.gb.status().mixer.selGr[0], 0.0f);
+    CHECK_EQ(r.gb.status().mixer.selPage.size(), static_cast<size_t>(3));
+}
+
+TEST(m8b_lcd_geq_limit_and_comp_page2_draw_bars_selection_and_gr) {
+    // GEQ: la banda seleccionada cambia el cuadro, y cada barra sube / baja de la linea de 0 dB
+    auto geqModel = [](int n, int sel, int level) {
+        app::lcdc::Model m;
+        m.mode = Mode::Fx;
+        m.fields = {{"loc", "Loc", "AUX", true},   {"idx", "Idx", "C", true},    {"slot", "Slot", "1/3", true},
+                    {"type", "Type", "GEQ31", true}, {"band", "Band", "1k +3.5dB", true}, {"out", "Out", "+0.0dB", true},
+                    {"mix", "Mix", "100%", true},  {"ret", "Ret", "+0.0dB", true}};
+        m.focus = 4;
+        m.fxChain = {"GEQ31", "-", "-"};
+        m.fxAct = 0;
+        m.fxGeqN = n;
+        m.fxGeqSel = sel;
+        m.fxGeqBar.fill(50);
+        for (int i = 0; i < n; ++i) m.fxGeqBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(level);
+        return m;
+    };
+    Framebuffer a, b, c, flat;
+    app::lcdc::draw(a, geqModel(31, 0, 100));
+    app::lcdc::draw(b, geqModel(31, 7, 100));
+    app::lcdc::draw(c, geqModel(31, 0, 0));
+    app::lcdc::draw(flat, geqModel(31, 0, 50));
+    CHECK(std::memcmp(a.data(), b.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    CHECK(std::memcmp(a.data(), c.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    CHECK(std::memcmp(a.data(), flat.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    // las barras de 31 bandas ocupan 4 px cada una (x = 3 + 4 i), y la de 10 bandas 12 px
+    auto ink = [](const Framebuffer& fb, int x, int y) {
+        const std::uint8_t* p = fb.data() + (y * kLcdWidth + x) * 3;
+        return std::array<std::uint8_t, 3>{p[0], p[1], p[2]};
+    };
+    CHECK(ink(a, 3 + 4 * 10, 28) != ink(a, 3 + 4 * 10, 52));  // sube: tinta arriba, fondo abajo
+    CHECK(ink(c, 3 + 4 * 10, 28) != ink(c, 3 + 4 * 10, 52));
+    CHECK(ink(a, 3 + 4 * 10, 28) == ink(c, 3 + 4 * 10, 52));  // la barra negativa pinta abajo lo que la positiva arriba
+    Framebuffer g10;
+    app::lcdc::draw(g10, geqModel(10, 4, 100));
+    CHECK(ink(g10, 3 + 12 * 2 + 9, 30) == ink(g10, 3 + 12 * 2, 30));  // 10 px de ancho
+    // LIMIT: la barra de GR crece con el valor; con fxGr = -1 no hay medidor
+    auto limModel = [](int gr, const char* txt) {
+        app::lcdc::Model m;
+        m.mode = Mode::Fx;
+        m.fields = {{"loc", "Loc", "MST", true},  {"slot", "Slot", "1/4", true},   {"type", "Type", "LIMIT", true},
+                    {"p1", "GAIN", "+6.0dB", true}, {"p2", "CEIL", "-0.3dB", true}, {"p3", "REL", "100ms", true},
+                    {"p4", "-", "-", false},       {"mix", "Mix", "100%", true},   {"ret", "Vol", "+0.0dB", true}};
+        m.fxChain = {"LIMIT", "-", "-", "-"};
+        m.fxBar = {50, 97, 50, 0};
+        m.fxGr = gr;
+        m.fxGrTxt = txt;
+        return m;
+    };
+    Framebuffer l0, l1, l2;
+    app::lcdc::draw(l0, limModel(-1, ""));
+    app::lcdc::draw(l1, limModel(25, "-6.0dB"));
+    app::lcdc::draw(l2, limModel(100, "-24.0dB"));
+    CHECK(std::memcmp(l0.data(), l1.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    CHECK(std::memcmp(l1.data(), l2.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+    CHECK(ink(l2, 37 + 40, 51) != ink(l1, 37 + 40, 51));  // la barra de 100 % llega mas lejos que la de 25 %
+    // COMP pagina 2 (ATK, KNEE): dos filas libres y el medidor en la ultima fila de parametros
+    app::lcdc::Model cm;
+    cm.mode = Mode::Fx;
+    cm.fields = {{"loc", "Loc", "AUX", true},   {"idx", "Idx", "D", true},      {"slot", "Slot", "3/3", true}, {"type", "Type", "COMP", true},
+                 {"page", "Page", "2/2", true}, {"p1", "ATK", "100ms", true},  {"p2", "KNEE", "12dB", true}, {"p3", "-", "-", false},
+                 {"p4", "-", "-", false},       {"mix", "Mix", "100%", true},  {"ret", "Ret", "-60.0dB", true}};
+    cm.fxChain = {"CHORUS", "CHORUS", "COMP"};
+    cm.fxAct = 2;
+    cm.fxBar = {100, 100, 0, 0};
+    cm.fxGr = 80;
+    cm.fxGrTxt = "-19.2dB";
+    cm.message = "PAGE 2/2";
+    for (int foc = 0; foc < static_cast<int>(cm.fields.size()); ++foc) {
+        cm.focus = foc;
+        Framebuffer fb;
+        app::lcdc::draw(fb, cm);
+        checkTwoToneSmall(fb);
+    }
+    // el LCD real del hilo de UI con un GEQ31 y un LIMIT de destino
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    geqSetup(r, FxType::Geq31);
+    for (int k = 0; k < 31; ++k) r.gb.fxSetParam(kChainAux0 + 2, 0, k, k % 2 ? 1.0f : 0.0f);
+    r.gb.geqSelectBand(30);
+    r.render(2);
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Limit));
+    r.render(2);
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
+    for (const auto& s : r.t.sysex) CHECK(s.size() <= kLcdMaxSysexSafe);
+}
+
+TEST(m8b_stress_test_fires_the_visible_bank_without_recording_and_reports) {
+    std::atomic<std::uint64_t> xr{7};
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.setXrunSource([&xr] { return xr.load(); });
+    CHECK(!r.gb.status().stress.running && !r.gb.status().stress.hasReport);
+    CHECK_EQ(r.gb.status().cpu.xruns, static_cast<std::uint64_t>(7));  // cpu.xruns lee la fuente del anfitrion
+    CHECK_EQ(r.gb.status().cpu.voiceCap, 32);
+    // con el transporte grabando: la prueba no puede escribir nada en la secuencia
+    r.gb.toggleRecord();
+    r.render(2);
+    r.gb.play();
+    for (int i = 0; i < 1000 && r.gb.status().transport != Transport::Recording; ++i) r.render(1);  // fin de la cuenta previa
+    CHECK(r.gb.status().transport == Transport::Recording);
+    r.gb.engine().setCpuLoadOverrideForTest(1.2f);  // carga artificial: overloads, pico y guard
+    r.gb.stressTest(3);
+    CHECK(r.gb.status().stress.running);
+    CHECK(r.gb.status().stress.left > 2.5f && r.gb.status().stress.left <= 3.0f);
+    int maxVoices = 0;
+    float firstLeft = r.gb.status().stress.left;
+    bool sawRunning = false;
+    for (int i = 0; i < 60 && (i == 0 || r.gb.status().stress.running); ++i) {
+        r.render(19);  // ~101 ms
+        r.gb.pumpUi();
+        if (i == 10) xr += 3;  // tres xruns durante la prueba
+        maxVoices = std::max(maxVoices, r.gb.status().voices);
+        if (r.gb.status().stress.running) {
+            sawRunning = true;
+            CHECK(r.gb.status().stress.left <= firstLeft + 0.001f);
+            CHECK(!r.gb.status().stress.hasReport);  // sin informe hasta que termine
+        }
+    }
+    r.gb.engine().setCpuLoadOverrideForTest(-1.0f);
+    CHECK(sawRunning);
+    const auto s = r.gb.status().stress;
+    CHECK(!s.running && s.hasReport);
+    CHECK_EQ(s.left, 0.0f);
+    CHECK(s.notes >= 16 * 8);        // 1/16 a 90 bpm = 167 ms: ~18 tandas de 16 pads en 3 s
+    CHECK(s.notes % 16 == 0);        // tandas completas de los 16 pads del banco
+    CHECK(maxVoices >= 8);           // suenan de verdad
+    CHECK(s.cpuPeak > 0.9f);         // pico del Engine durante la prueba
+    CHECK(s.overloads > 100u);       // un overload por callback (1,2 > 1)
+    CHECK_EQ(s.xruns, static_cast<std::uint64_t>(3));  // los de la prueba, no los acumulados
+    CHECK(s.guardEvents >= 1u);
+    CHECK(s.minVoiceCap < 32 && s.minVoiceCap >= 16);
+    // no se grabo nada, y los pads no pasaron por el Engine (sin NoteOn en el hook)
+    CHECK_EQ(countNoteOn(r), 0);
+    CHECK(r.gb.status().transport == Transport::Recording);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 0u);
+    // el informe se conserva y otra prueba no lo borra hasta terminar; 0 cancela
+    r.gb.stressTest(5);
+    CHECK(r.gb.status().stress.running);
+    CHECK(r.gb.status().stress.hasReport);  // el informe anterior sigue en el estado (el JSON lo omite mientras corre)
+    r.gb.stressTest(0);
+    CHECK(!r.gb.status().stress.running);
+    CHECK(r.gb.status().stress.hasReport && r.gb.status().stress.xruns == 3u);
+    r.gb.stop();
+}
+
+TEST(m8b_cpu_high_warning_is_limited_to_one_every_five_seconds) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.render(4);
+    // sin carga: nunca avisa
+    for (int s = 0; s < 3; ++s) {
+        r.gb.hostSetRoot(s + 1);
+        r.render(188);
+        r.gb.pumpUi();
+        CHECK(r.gb.status().message != "CPU HIGH");
+    }
+    r.gb.engine().setCpuLoadOverrideForTest(0.95f);
+    r.render(190);
+    CHECK(r.gb.engine().cpuPeak() > 0.9f);
+    int warnings = 0;
+    for (int s = 0; s < 12; ++s) {
+        r.gb.hostSetRoot(s % 12);  // pisa el mensaje anterior: solo un CPU HIGH nuevo lo deja en el estado
+        r.render(188);             // ~1 s
+        r.gb.pumpUi();
+        if (r.gb.status().message == "CPU HIGH") ++warnings;
+    }
+    CHECK_EQ(warnings, 3);  // en 0, 5 y 10 s
+    // al bajar la carga (y recuperar las voces) deja de avisar
+    r.gb.engine().setCpuLoadOverrideForTest(0.1f);
+    r.render(188 * 8);
+    CHECK(r.gb.engine().voiceCap() == 32 && r.gb.engine().cpuPeak() < 0.9f);
+    warnings = 0;
+    for (int s = 0; s < 8; ++s) {
+        r.gb.hostSetRoot(s % 12);
+        r.render(188);
+        r.gb.pumpUi();
+        if (r.gb.status().message == "CPU HIGH") ++warnings;
+    }
+    CHECK_EQ(warnings, 0);
+    // el guard activo tambien cuenta aunque el pico ya hubiese bajado: voiceCap < 32
+    CHECK(r.gb.status().cpu.guardEvents >= 1u);
+}
+
+namespace {
+// Reduce a `keep` valores cada "p": [...] del JSON del proyecto (como lo escribian la v6 y anteriores).
+std::string truncateFxParams(const std::string& text, size_t keep) {
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        const size_t k = text.find("\"p\":", pos);
+        if (k == std::string::npos) break;
+        const size_t a = text.find('[', k);
+        const size_t b = text.find(']', a);
+        out += text.substr(pos, a + 1 - pos);
+        std::string body = text.substr(a + 1, b - a - 1);
+        size_t cut = 0;
+        for (size_t n = 0; n < keep && cut != std::string::npos; ++n) {
+            cut = body.find(',', cut == 0 ? 0 : cut + 1);
+        }
+        if (cut != std::string::npos) body = body.substr(0, cut);
+        out += body + "]";
+        pos = b + 1;
+    }
+    out += text.substr(pos);
+    return out;
+}
+}  // namespace
+
+TEST(m8b_project_v7_saves_the_full_params_and_old_projects_load_with_the_defaults) {
+    Rig r;
+    Lib l("m8b_proj_v7");
+    CHECK(r.attach());
+    r.gb.setMediaLibrary(l.lib);
+    r.gb.loadTestKit(0);
+    r.render(2);
+    settle(r);
+    CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Comp));
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 4, 0.8f);   // ATK
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 5, 0.25f);  // KNEE
+    r.gb.fxSetParam(kChainAux0 + 2, 0, 0, 0.4f);
+    CHECK(r.gb.fxSetType(kChainMaster, 0, FxType::Geq31));
+    r.gb.fxSetParam(kChainMaster, 0, 17, 0.7f);
+    r.gb.fxSetParam(kChainMaster, 0, 31, 0.3f);
+    r.gb.fxSetParam(kChainMaster, 0, 2, 0.9f);
+    CHECK(r.gb.fxSetType(kChainMaster, 1, FxType::Limit));
+    r.gb.fxSetParam(kChainMaster, 1, 2, 0.2f);
+    CHECK(r.gb.fxSetType(kChainAux0 + 3, 0, FxType::Geq10));
+    r.gb.fxSetParam(kChainAux0 + 3, 0, 10, 0.6f);
+    CHECK(r.gb.fxSetType(5, 1, FxType::Comp));  // un insert de pad
+    r.gb.fxSetParam(5, 1, 5, 0.5f);
+    CHECK_EQ(r.gb.saveProject("v7full"), std::string("v7full"));
+    settle(r);
+    const std::string text = readText(fs::path(l.projDir) / "v7full" / "project.json");
+    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"geq31\"") != std::string::npos && text.find("\"limit\"") != std::string::npos);
+    app::ProjectData d;
+    std::string err;
+    CHECK(app::projectFromJson(text, d, err));
+    CHECK(d.aux[2].chain[0].type == FxType::Comp && d.aux[2].chain[0].p[4] == 0.8f && d.aux[2].chain[0].p[5] == 0.25f);
+    CHECK(d.master[0].type == FxType::Geq31 && d.master[0].p[17] == 0.7f && d.master[0].p[31] == 0.3f && d.master[0].p[2] == 0.9f);
+    CHECK(d.master[1].type == FxType::Limit && d.master[1].p[2] == 0.2f);
+    CHECK(d.aux[3].chain[0].type == FxType::Geq10 && d.aux[3].chain[0].p[10] == 0.6f);
+    // el array guardado tiene fxParamCount entradas: 32 para GEQ31 (y 6 para COMP, 3 para LIMIT)
+    {
+        const size_t k = text.find("\"geq31\"");
+        const size_t a = text.find('[', k);
+        const size_t b = text.find(']', a);
+        CHECK_EQ(static_cast<int>(std::count(text.begin() + static_cast<long>(a), text.begin() + static_cast<long>(b), ',') + 1), 32);
+    }
+    // recargar lo deja igual en el Engine
+    r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Off);
+    r.gb.fxSetType(kChainMaster, 0, FxType::Off);
+    CHECK(r.gb.loadProject("v7full"));
+    settle(r);
+    r.render(2);
+    auto& e = r.gb.engine();
+    CHECK(e.fx(kChainAux0 + 2, 0).type == FxType::Comp && e.fx(kChainAux0 + 2, 0).p[4] == 0.8f && e.fx(kChainAux0 + 2, 0).p[5] == 0.25f);
+    CHECK(e.fx(kChainMaster, 0).type == FxType::Geq31 && e.fx(kChainMaster, 0).p[17] == 0.7f && e.fx(kChainMaster, 0).p[31] == 0.3f);
+    CHECK(e.fx(kChainMaster, 1).type == FxType::Limit && e.fx(kChainMaster, 1).p[2] == 0.2f);
+    CHECK(e.fx(5, 1).type == FxType::Comp);
+    // una v6 (o una v7 de M7.2): 4 valores por efecto -> los indices >= 4 toman los de fabrica del tipo
+    for (int version : {6, 7}) {
+        std::string old = truncateFxParams(text, 4);
+        if (version == 6) {
+            const size_t v = old.find("\"version\": 7");
+            CHECK(v != std::string::npos);
+            if (v != std::string::npos) old.replace(v, 12, "\"version\": 6");
+        }
+        app::ProjectData o;
+        CHECK(app::projectFromJson(old, o, err));
+        const FxParams cd = fxDefaults(FxType::Comp), gd = fxDefaults(FxType::Geq31);
+        CHECK(o.aux[2].chain[0].type == FxType::Comp);
+        CHECK_EQ(o.aux[2].chain[0].p[0], 0.4f);  // los 4 primeros se conservan
+        CHECK_EQ(o.aux[2].chain[0].p[4], cd.p[4]);
+        CHECK_EQ(o.aux[2].chain[0].p[5], cd.p[5]);
+        CHECK(std::fabs(o.aux[2].chain[0].p[4] - 0.5663f) < 1e-3f && o.aux[2].chain[0].p[5] == 0.0f);
+        CHECK(o.master[0].type == FxType::Geq31 && o.master[0].p[2] == 0.9f);
+        CHECK_EQ(o.master[0].p[17], gd.p[17]);  // banda a 0 dB
+        CHECK_EQ(o.master[0].p[31], gd.p[31]);
+        CHECK(o.master[1].type == FxType::Limit);
+    }
+    // un array demasiado largo o con algo que no es un numero se rechaza
+    {
+        std::string bad = text;
+        const size_t k = bad.find("\"geq31\"");
+        const size_t a = bad.find('[', k);
+        bad.insert(a + 1, "\"x\",");
+        app::ProjectData o;
+        CHECK(!app::projectFromJson(bad, o, err));
+    }
 }
 
 

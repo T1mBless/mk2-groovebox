@@ -140,12 +140,12 @@ struct Reader {
     }
 };
 
-// Un efecto: {"type", "p":[4], "mix"}.
+// Un efecto: {"type", "p":[fxParamCount(type)], "mix"} (M8: los p[] completos; en v6 y anteriores eran 4).
 void writeFx(json::Writer& w, const FxParams& u) {
     w.beginObject();
     w.kv("type", fxTypeId(u.type));
     w.key("p").beginArray();
-    for (int i = 0; i < kFxPageParams; ++i) w.numF(u.p[i]);
+    for (int i = 0; i < fxParamCount(u.type); ++i) w.numF(u.p[i]);
     w.endArray();
     w.kvF("mix", u.mix);
     w.endObject();
@@ -169,21 +169,19 @@ bool readFx(Reader& r, const Value& e, FxParams& u) {
         return false;
     }
     if (const Value* pv = e.get("p")) {
-        if (!pv->isArray() || pv->items.size() != static_cast<size_t>(kFxPageParams)) {
+        // Un tipo nuevo parte de sus valores de fabrica; el array (v6: 4 valores; v7: fxParamCount) pisa los primeros.
+        x = fxDefaults(x.type);
+        if (!pv->isArray() || pv->items.size() > static_cast<size_t>(kFxParams)) {
             r.fail("fx.p no valido");
             return false;
         }
-        for (int k = 0; k < kFxPageParams; ++k) {
-            const Value& n = pv->items[static_cast<size_t>(k)];
+        for (size_t k = 0; k < pv->items.size(); ++k) {
+            const Value& n = pv->items[k];
             if (!n.isNumber()) {
                 r.fail("fx.p no valido");
                 return false;
             }
             x.p[k] = static_cast<float>(std::min(std::max(n.n, 0.0), 1.0));
-        }
-        {  // p[4..] (COMP: ATTACK y KNEE) no se guardan en este formato: toman los de fabrica del tipo
-            const FxParams def = fxDefaults(x.type);
-            for (int k = kFxPageParams; k < kFxParams; ++k) x.p[k] = def.p[k];
         }
     } else if (x.type != FxType::Off) {
         x = fxDefaults(x.type);

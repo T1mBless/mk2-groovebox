@@ -127,6 +127,7 @@ void shutdownLocked() {
     if (g.gb) g.gb->flushAutosave();
     if (g.gb) g.gb->silence();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (g.gb) g.gb->setXrunSource({});  // el audio se destruye antes que el Groovebox: que su trabajador ya no lo lea
     if (g.audio) g.audio->stop();
     if (g.gb) g.gb->detachController();
     if (g.midi) g.midi->close();
@@ -156,6 +157,7 @@ bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
     auto fail = [&](const std::string& why) {
         g.initError = why;
         logE("init falló: " + why);
+        if (g.gb) g.gb->setXrunSource({});
         if (g.audio) g.audio->stop();
         g.audio.reset();
         g.gb.reset();
@@ -179,6 +181,7 @@ bool initLocked(const std::string& filesDir, const std::string& projectsDir) {
                         " Hz: " + audio->lastError());
     }
     gb->setOutputLatencyMs(audio->outputLatencyMs());
+    gb->setXrunSource([audio] { return audio->xruns(); });  // M8: xruns reales de AAudio (cpu.xruns y la prueba de estres)
     // REC IN: la entrada (AAudio) solo se abre al entrar en la pagina REC IN o al armar con fuente INPUT.
     gb->setAudioInput(std::make_shared<mk2::audio::AAudioInput>());
     gb->setInputDevices(g.inputDevices);
@@ -949,6 +952,20 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetParam(JNIEnv*, j
     if (g.gb) g.gb->fxSetParam(chain, slot, index, value);
 }
 
+// M8: pagina de parametros (1..N), banda seleccionada del GEQ (0..N-1) y prueba de estres (segundos).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSetPage(JNIEnv*, jobject, jint chain, jint slot, jint page) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->fxSetPage(chain, slot, page);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_geqSelectBand(JNIEnv*, jobject, jint band) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->geqSelectBand(band);
+}
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_stressTest(JNIEnv*, jobject, jint seconds) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->stressTest(seconds);
+}
+
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_fxSwap(JNIEnv*, jobject, jint chain, jint a, jint b) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->fxSwap(chain, a, b);
@@ -1084,7 +1101,19 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += ",\"lastVel\":" + std::to_string(s.lastVelocity);
     j += ",\"voices\":" + std::to_string(s.voices);
     j += ",\"cpuPercent\":" + std::to_string(s.cpuPercent);
-    j += ",\"cpu\":" + std::to_string(s.cpuPercent);
+    // M8: "cpu" es un objeto (la tablet tambien acepta el entero antiguo) y "stress" va en el primer nivel
+    j += ",\"cpu\":{\"load\":" + jsonNum(s.cpu.load) + ",\"peak\":" + jsonNum(s.cpu.peak) +
+         ",\"overloads\":" + std::to_string(s.cpu.overloads) + ",\"xruns\":" + std::to_string(s.cpu.xruns) +
+         ",\"voiceCap\":" + std::to_string(s.cpu.voiceCap) + ",\"guardEvents\":" + std::to_string(s.cpu.guardEvents) + "}";
+    {
+        const mk2::app::StressStatus& st = s.stress;
+        j += std::string(",\"stress\":{\"running\":") + jsonBool(st.running) + ",\"left\":" + jsonNum(st.left);
+        if (!st.running && st.hasReport)  // el informe (parseStressInfo: hasReport = existe "cpuPeak") solo de una prueba terminada
+            j += ",\"cpuPeak\":" + jsonNum(st.cpuPeak) + ",\"overloads\":" + std::to_string(st.overloads) +
+                 ",\"xruns\":" + std::to_string(st.xruns) + ",\"minVoiceCap\":" + std::to_string(st.minVoiceCap) +
+                 ",\"guardEvents\":" + std::to_string(st.guardEvents);
+        j += "}";
+    }
     j += ",\"volumeDb\":" + std::to_string(s.volumeDb);
     j += ",\"meterL\":" + jsonNum(s.meterL);
     j += ",\"meterR\":" + jsonNum(s.meterR);
@@ -1355,16 +1384,17 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             const mk2::FxType t = f.type;
             j += std::string(u ? "," : "") + "{\"type\":" + jsonStr(mk2::fxTypeId(t)) + ",\"name\":" + jsonStr(mk2::fxTypeName(t)) +
                  ",\"p\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + jsonNum(f.p[i]);
+            // M8: `count` entradas (fxParamCount; OFF = 0, LIMIT = 3, COMP = 6, GEQ10 = 11, GEQ31 = 32)
+            const int cnt = mk2::fxParamCount(t);
+            for (int i = 0; i < cnt; ++i) j += (i ? "," : "") + jsonNum(f.p[i]);
             j += "],\"pn\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + jsonStr(mk2::fxParamName(t, i));
+            for (int i = 0; i < cnt; ++i) j += (i ? "," : "") + jsonStr(mk2::fxParamName(t, i));
             j += "],\"pv\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i)
-                j += (i ? "," : "") + jsonStr(t == mk2::FxType::Off ? std::string() : mk2::fxParamText(t, i, f.p[i], s.bpm));
+            for (int i = 0; i < cnt; ++i) j += (i ? "," : "") + jsonStr(mk2::fxParamText(t, i, f.p[i], s.bpm));
             j += "],\"steps\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i) j += (i ? "," : "") + std::to_string(mk2::fxParamSteps(t, i));
+            for (int i = 0; i < cnt; ++i) j += (i ? "," : "") + std::to_string(mk2::fxParamSteps(t, i));
             j += "],\"pl\":[";
-            for (int i = 0; i < mk2::kFxParams; ++i) {
+            for (int i = 0; i < cnt; ++i) {
                 j += i ? ",[" : "[";
                 const int n = mk2::fxParamSteps(t, i);
                 for (int k = 0; k < n; ++k)  // etiqueta de cada paso (el valor normalizado del paso k es k / (n - 1))
@@ -1372,7 +1402,21 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
                          jsonStr(mk2::fxParamText(t, i, n > 1 ? static_cast<float>(k) / static_cast<float>(n - 1) : 0.0f, s.bpm));
                 j += "]";
             }
-            j += "],\"mix\":" + jsonNum(f.mix) + "}";
+            j += "],\"count\":" + std::to_string(cnt);
+            j += ",\"page\":" + std::to_string(u < x.selPage.size() ? x.selPage[u] : 1);
+            j += ",\"pages\":" + std::to_string(std::max(1, mk2::fxPageCount(t)));
+            j += ",\"gr\":" + jsonNum(u < x.selGr.size() ? std::max(0.0f, x.selGr[u]) : 0.0f);
+            if (const int nb = mk2::fxGeqBands(t); nb > 0) {  // GEQ: frecuencias, banda seleccionada y curva compuesta (64 puntos, 20 Hz..20 kHz log)
+                float fr[64], db[64];
+                for (int k = 0; k < 64; ++k) fr[k] = 20.0f * std::pow(1000.0f, static_cast<float>(k) / 63.0f);
+                mk2::fxGeqResponse(t, f.p, fr, db, 64, s.sampleRate > 0 ? s.sampleRate : 48000);
+                j += ",\"geq\":{\"freqs\":[";
+                for (int b = 0; b < nb; ++b) j += (b ? "," : "") + jsonNum(mk2::fxGeqBandHz(t, b));
+                j += "],\"band\":" + std::to_string(std::min(std::max(x.geqBand, 0), nb - 1)) + ",\"curve\":[";
+                for (int k = 0; k < 64; ++k) j += (k ? "," : "") + jsonNum(db[k]);
+                j += "]}";
+            }
+            j += ",\"mix\":" + jsonNum(f.mix) + "}";
         }
         j += "]}}";
     }

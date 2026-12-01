@@ -658,6 +658,8 @@ struct Ctl {
     int fxLoc = 2;                         // destino de la pagina FX: 0 PAD, 1 PGM, 2 AUX, 3 MST
     int fxPgm = 0, fxAux = 0;              // programa (banco) y AUX elegidos (PAD sigue al pad seleccionado)
     int fxSlot = 0;                        // slot de la cadena con foco (0-based)
+    int fxPage[kChains][kFxMaxSlots] = {};  // M8: pagina de parametros activa (0 = la 1) de cada slot
+    int geqBand = 0;                       // M8: banda seleccionada del GEQ (la comparten el MK2 y la tablet)
     ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
     // Jog pulsado (nota 111): mantenerlo y girar = paso grueso; "pulsar" actua AL SOLTAR y solo si no se giro.
     bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
@@ -1448,12 +1450,65 @@ struct Groovebox::Impl {
 
     // ---- Destino de la pagina FX ----
     // Orden de los tipos en el campo `type` (el mismo que los chips de la tablet).
-    static constexpr FxType kFxOrder[kFxTypesM6] = {FxType::Off,    FxType::Eq,    FxType::Filter, FxType::Comp, FxType::Drive,
-                                                     FxType::Chorus, FxType::Delay, FxType::Reverb, FxType::Vinyl};
+    // M8: los 12 tipos, en el orden de los chips de la tablet.
+    static constexpr FxType kFxOrder[kFxTypeCount] = {FxType::Off,   FxType::Eq,     FxType::Geq10, FxType::Geq31,  FxType::Comp,   FxType::Limit,
+                                                       FxType::Filter, FxType::Drive, FxType::Chorus, FxType::Delay, FxType::Reverb, FxType::Vinyl};
     static int fxOrderIndex(FxType t) {
-        for (int i = 0; i < kFxTypesM6; ++i)
+        for (int i = 0; i < kFxTypeCount; ++i)
             if (kFxOrder[i] == t) return i;
         return 0;
+    }
+    static constexpr int kFxMixIdx = kFxParams;  // M8: fxSetParam(index = 32) es el mix
+    static bool isGeqType(FxType t) { return t == FxType::Geq10 || t == FxType::Geq31; }
+    // Pagina activa (1..fxPageCount) del slot.
+    int fxPageLocked(int chain, int slot) const {
+        if (chain < 0 || chain >= kChains || slot < 0 || slot >= kFxMaxSlots) return 1;
+        const int pc = std::max(1, fxPageCount(ctl.mx.fxc[chain][slot].type));
+        return std::min(std::max(ctl.fxPage[chain][slot] + 1, 1), pc);
+    }
+    void setFxPageLocked(int chain, int slot, int page) {
+        if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain)) return;
+        const int pc = std::max(1, fxPageCount(ctl.mx.fxc[chain][slot].type));
+        ctl.fxPage[chain][slot] = std::min(std::max(page, 1), pc) - 1;
+    }
+    // GEQ: banda efectiva (0..n-1) para el tipo, y el texto "1k +3.5dB" de la banda (o "OUT +0.0dB" con idx = n).
+    int geqBandLocked(FxType t) const { return std::min(std::max(ctl.geqBand, 0), std::max(fxGeqBands(t), 1) - 1); }
+    static double geqDbOf(float p) { return (static_cast<double>(p) - 0.5) * 24.0; }
+    static std::string geqBandText(const FxParams& fp, int band) {
+        const double hz = static_cast<double>(fxGeqBandHz(fp.type, band));
+        char b[40];
+        if (hz >= 1000.0) std::snprintf(b, sizeof b, "%gk %+.1fdB", hz / 1000.0, geqDbOf(fp.p[band]));
+        else std::snprintf(b, sizeof b, "%g %+.1fdB", hz, geqDbOf(fp.p[band]));
+        return b;
+    }
+    // Paginas genericas del slot con foco (los GEQ tienen su propia vista: 1) y cambio de pagina con SHIFT + < >.
+    int fxPagesHereLocked() const {
+        const FxType t = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type;
+        return isGeqType(t) ? 1 : fxPageCount(t);
+    }
+    void fxPageDeltaLocked(int d) {
+        const int c = fxChainLocked(), s = fxSlotLocked();
+        const int before = fxPageLocked(c, s);
+        setFxPageLocked(c, s, before + d);
+        const int now = fxPageLocked(c, s);
+        say("PAGE " + std::to_string(now) + "/" + std::to_string(fxPageCount(ctl.mx.fxc[c][s].type)));
+    }
+    // El destino con foco de la pagina FX es un GEQ.
+    bool fxGeqActiveLocked() const { return isGeqType(ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type); }
+    // Suma deltaDb (redondeado a 0,1 dB, +-12) al parametro idx de un GEQ (banda u OUT).
+    void geqGainLocked(int chain, int slot, int idx, double deltaDb) {
+        const double db = std::min(12.0, std::max(-12.0, std::round((geqDbOf(ctl.mx.fxc[chain][slot].p[idx]) + deltaDb) * 10.0) / 10.0));
+        setFxParamLocked(chain, slot, idx, db == 0.0 ? 0.5f : static_cast<float>(0.5 + db / 24.0));
+    }
+    // Banda elegida (pad, jog con SHIFT, tablet): se recorta al GEQ del destino y el foco pasa al campo `band`.
+    void geqSelectBandLocked(int band, bool focusIt) {
+        const FxType t = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type;
+        const int n = std::max(fxGeqBands(t), 1);
+        ctl.geqBand = std::min(std::max(band, 0), n - 1);
+        if (focusIt && isGeqType(t)) {
+            const int i = fieldIndex(Mode::Fx, "band");
+            ctl.focus[static_cast<size_t>(Mode::Fx)] = i;
+        }
     }
     static const char* locName(int l) {
         static const char* const n[4] = {"PAD", "PGM", "AUX", "MST"};
@@ -1510,15 +1565,17 @@ struct Groovebox::Impl {
             return false;
         }
         cur = np;
+        ctl.fxPage[chain][slot] = 0;  // M8: un tipo nuevo empieza en su pagina 1 (y un GEQ en la banda 1)
+        if (isGeqType(t)) ctl.geqBand = 0;
         say("FX " + chainLabel(chain) + " " + std::to_string(slot + 1) + ": " + fxTypeName(t));
         return true;
     }
-    // index 0..3 = p, 4 = mix. Los escalonados se ajustan al paso mas cercano.
+    // index 0..31 = p, 32 (kFxMixIdx) = mix. Los escalonados se ajustan al paso mas cercano.
     void setFxParamLocked(int chain, int slot, int index, float v) {
-        if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain) || index < 0 || index > kFxPageParams) return;
+        if (chain < 0 || chain >= kChains || slot < 0 || slot >= chainSlots(chain) || index < 0 || index > kFxMixIdx) return;
         v = !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
         FxParams np = ctl.mx.fxc[chain][slot];
-        if (index == kFxPageParams) {
+        if (index == kFxMixIdx) {
             np.mix = v;
         } else {
             const int n = fxParamSteps(np.type, index);
@@ -1545,6 +1602,7 @@ struct Groovebox::Impl {
         if (chain < 0 || chain >= kChains) return false;
         if (!engine.swapFx(chain, a, b)) return false;
         std::swap(ctl.mx.fxc[chain][a], ctl.mx.fxc[chain][b]);
+        std::swap(ctl.fxPage[chain][a], ctl.fxPage[chain][b]);
         return true;
     }
     // Vol o retorno del destino: PAD = vol del pad, PGM = vol del programa, AUX = retorno, MASTER = vol master (entero).
@@ -1749,7 +1807,7 @@ struct Groovebox::Impl {
     // ---- Touch strip asignable (FX) y THROW (M7 §4b) ----
     bool tgValid(const StripTgt& t) const {
         switch (t.kind) {
-            case kTgFxParam: return t.a >= 0 && t.a < kChains && t.b >= 0 && t.b < chainSlots(t.a) && t.c >= 0 && t.c <= kFxPageParams;
+            case kTgFxParam: return t.a >= 0 && t.a < kChains && t.b >= 0 && t.b < chainSlots(t.a) && t.c >= 0 && t.c <= kFxMixIdx;
             case kTgAuxRet: return t.a >= 0 && t.a < kAux;
             case kTgPgmVol: return t.a >= 0 && t.a < kBanks;
             case kTgMasterVol: return true;
@@ -1763,7 +1821,7 @@ struct Groovebox::Impl {
     // Valor nativo del destino (dB, -1..1, 0..1, Hz...).
     float tgGet(const StripTgt& t) const {
         switch (t.kind) {
-            case kTgFxParam: return t.c == kFxPageParams ? ctl.mx.fxc[t.a][t.b].mix : ctl.mx.fxc[t.a][t.b].p[t.c];
+            case kTgFxParam: return t.c == kFxMixIdx ? ctl.mx.fxc[t.a][t.b].mix : ctl.mx.fxc[t.a][t.b].p[t.c];
             case kTgAuxRet: return ctl.mx.auxRet[t.a];
             case kTgPgmVol: return ctl.mx.pgmVol[t.a];
             case kTgMasterVol: return static_cast<float>(ctl.volDb);
@@ -1829,7 +1887,7 @@ struct Groovebox::Impl {
         switch (t.kind) {
             case kTgFxParam: {
                 const FxParams& fp = ctl.mx.fxc[t.a][t.b];
-                std::string nm = t.c == kFxPageParams ? std::string("MIX") : upperAscii(fxParamName(fp.type, t.c));
+                std::string nm = t.c == kFxMixIdx ? std::string("MIX") : upperAscii(fxParamName(fp.type, t.c));
                 if (nm.empty()) nm = "P" + std::to_string(t.c + 1);
                 return chainLabel(t.a) + (t.b > 0 ? " " + std::to_string(t.b + 1) : std::string()) + " " + nm;
             }
@@ -1864,10 +1922,14 @@ struct Groovebox::Impl {
             const int chain = fxChainLocked(), sl = fxSlotLocked();
             const FxParams& fp = ctl.mx.fxc[chain][sl];
             if (id.size() == 2 && id[0] == 'p' && id[1] >= '1' && id[1] <= '4') {
-                const int k = id[1] - '1';
+                const int k = (fxPageLocked(chain, sl) - 1) * kFxPageParams + (id[1] - '1');  // M8: el de la pagina activa
                 if (fp.type != FxType::Off && fxParamName(fp.type, k)[0] != 0) out = {kTgFxParam, chain, sl, k};
+            } else if (id == "band") {
+                if (isGeqType(fp.type)) out = {kTgFxParam, chain, sl, geqBandLocked(fp.type)};
+            } else if (id == "out") {
+                if (isGeqType(fp.type)) out = {kTgFxParam, chain, sl, fxGeqBands(fp.type)};
             } else if (id == "mix") {
-                if (fp.type != FxType::Off) out = {kTgFxParam, chain, sl, kFxPageParams};
+                if (fp.type != FxType::Off) out = {kTgFxParam, chain, sl, kFxMixIdx};
             } else if (id == "ret") {
                 if (chain < kChainPgm0) out = {kTgPadVol, chain, 0, 0};
                 else if (chain < kChainAux0) out = {kTgPgmVol, chain - kChainPgm0, 0, 0};
@@ -2142,7 +2204,7 @@ struct Groovebox::Impl {
         {
             Field x = mk("type", "Type", fxTypeName(fp.type));
             x.adjust = [this, chain, sl](int d, Gran g) {
-                const int t = std::min(std::max(fxOrderIndex(ctl.mx.fxc[chain][sl].type) + enumStep(d, g), 0), kFxTypesM6 - 1);
+                const int t = std::min(std::max(fxOrderIndex(ctl.mx.fxc[chain][sl].type) + enumStep(d, g), 0), kFxTypeCount - 1);
                 setFxTypeLocked(chain, sl, kFxOrder[t]);
             };
             x.setDefault = [this, chain, sl] {
@@ -2150,30 +2212,67 @@ struct Groovebox::Impl {
                                 sl == 0 && chain == kChainAux0 ? FxType::Reverb : (sl == 0 && chain == kChainAux0 + 1 ? FxType::Delay : FxType::Off));
             };
             x.norm = [this, chain, sl](double v) {
-                setFxTypeLocked(chain, sl, kFxOrder[std::min(kFxTypesM6 - 1, static_cast<int>(v * kFxTypesM6))]);
+                setFxTypeLocked(chain, sl, kFxOrder[std::min(kFxTypeCount - 1, static_cast<int>(v * kFxTypeCount))]);
             };
             f.push_back(std::move(x));
         }
-        for (int i = 0; i < kFxPageParams; ++i) {
-            const std::string nm = fxParamName(fp.type, i);
-            const bool ok = fp.type != FxType::Off && !nm.empty();
-            const char id[3] = {'p', static_cast<char>('1' + i), 0};
-            Field x = mk(id, ok ? nm.c_str() : "-", ok ? fxParamText(fp.type, i, fp.p[i], bpm) : std::string("-"), ok);
-            if (ok) {
-                x.adjust = [this, chain, sl, i](int d, Gran g) { stepFxParamLocked(chain, sl, i, d, g); };
-                x.setDefault = [this, chain, sl, i] { setFxParamLocked(chain, sl, i, fxDefaults(ctl.mx.fxc[chain][sl].type).p[i]); };
-                x.norm = [this, chain, sl, i](double v) { setFxParamLocked(chain, sl, i, static_cast<float>(v)); };
+        const int pages = fxPageCount(fp.type);
+        const int pg = fxPageLocked(chain, sl);
+        if (isGeqType(fp.type)) {
+            // GEQ (M8 §4): una banda seleccionada (`band`: el jog cambia su ganancia, SHIFT + jog recorre las bandas) y OUT.
+            const int nb = fxGeqBands(fp.type);
+            const int band = geqBandLocked(fp.type);
+            {
+                Field x = mk("band", "Band", geqBandText(fp, band));
+                x.adjust = [this, chain, sl, band](int d, Gran g) {
+                    if (g == Gran::Fine) geqSelectBandLocked(band + d, false);
+                    else geqGainLocked(chain, sl, band, d * (g == Gran::Coarse ? 3.0 : 0.5));
+                };
+                x.setDefault = [this, chain, sl, band] { setFxParamLocked(chain, sl, band, 0.5f); };
+                x.norm = [this, chain, sl, band](double v) {
+                    setFxParamLocked(chain, sl, band, static_cast<float>(std::round(std::min(std::max(v, 0.0), 1.0) * 240.0) / 240.0));
+                };
+                f.push_back(std::move(x));
             }
-            f.push_back(std::move(x));
+            {
+                Field x = mk("out", "Out", fxParamText(fp.type, nb, fp.p[nb], bpm));
+                x.adjust = [this, chain, sl, nb](int d, Gran g) { geqGainLocked(chain, sl, nb, d * (g == Gran::Coarse ? 3.0 : (g == Gran::Fine ? 0.1 : 0.5))); };
+                x.setDefault = [this, chain, sl, nb] { setFxParamLocked(chain, sl, nb, 0.5f); };
+                x.norm = [this, chain, sl, nb](double v) {
+                    setFxParamLocked(chain, sl, nb, static_cast<float>(std::round(std::min(std::max(v, 0.0), 1.0) * 240.0) / 240.0));
+                };
+                f.push_back(std::move(x));
+            }
+        } else {
+            if (pages > 1) {  // M8: tipos con mas de 4 parametros (COMP): pagina de parametros
+                Field x = mk("page", "Page", std::to_string(pg) + "/" + std::to_string(pages));
+                x.adjust = [this, chain, sl](int d, Gran g) { setFxPageLocked(chain, sl, fxPageLocked(chain, sl) + enumStep(d, g)); };
+                x.setDefault = [this, chain, sl] { setFxPageLocked(chain, sl, 1); };
+                x.norm = [this, chain, sl, pages](double v) { setFxPageLocked(chain, sl, std::min(pages - 1, static_cast<int>(v * pages)) + 1); };
+                f.push_back(std::move(x));
+            }
+            for (int k = 0; k < kFxPageParams; ++k) {
+                const int i = (pg - 1) * kFxPageParams + k;  // parametro del tipo que muestra el campo pK
+                const std::string nm = fxParamName(fp.type, i);
+                const bool ok = fp.type != FxType::Off && !nm.empty();
+                const char id[3] = {'p', static_cast<char>('1' + k), 0};
+                Field x = mk(id, ok ? nm.c_str() : "-", ok ? fxParamText(fp.type, i, fp.p[i], bpm) : std::string("-"), ok);
+                if (ok) {
+                    x.adjust = [this, chain, sl, i](int d, Gran g) { stepFxParamLocked(chain, sl, i, d, g); };
+                    x.setDefault = [this, chain, sl, i] { setFxParamLocked(chain, sl, i, fxDefaults(ctl.mx.fxc[chain][sl].type).p[i]); };
+                    x.norm = [this, chain, sl, i](double v) { setFxParamLocked(chain, sl, i, static_cast<float>(v)); };
+                }
+                f.push_back(std::move(x));
+            }
         }
         {
             Field x = mk("mix", "Mix", fmt("%.0f%%", static_cast<double>(fp.mix) * 100.0));
             x.adjust = [this, chain, sl](int d, Gran g) {
                 const int pc = static_cast<int>(std::lround(ctl.mx.fxc[chain][sl].mix * 100.0f)) + d * pick(g, 5, 1, 25);
-                setFxParamLocked(chain, sl, kFxPageParams, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
+                setFxParamLocked(chain, sl, kFxMixIdx, static_cast<float>(std::min(100, std::max(0, pc))) / 100.0f);
             };
-            x.setDefault = [this, chain, sl] { setFxParamLocked(chain, sl, kFxPageParams, 1.0f); };
-            x.norm = [this, chain, sl](double v) { setFxParamLocked(chain, sl, kFxPageParams, static_cast<float>(v)); };
+            x.setDefault = [this, chain, sl] { setFxParamLocked(chain, sl, kFxMixIdx, 1.0f); };
+            x.norm = [this, chain, sl](double v) { setFxParamLocked(chain, sl, kFxMixIdx, static_cast<float>(v)); };
             f.push_back(std::move(x));
         }
         {
@@ -4843,6 +4942,23 @@ struct Groovebox::Impl {
                 showStripPos(static_cast<int>(std::lround((padParams[static_cast<size_t>(sl)].gainDb + 60.0f) / 66.0f * 8.0f)), 1);
                 return;
             }
+            if (ctl.mode == Mode::Fx && fxGeqActiveLocked()) {  // M8: GEQ = ganancia de la banda seleccionada, RELATIVA (todo el strip = 24 dB)
+                const int chain = fxChainLocked(), slt = fxSlotLocked();
+                const int band = geqBandLocked(ctl.mx.fxc[chain][slt].type);
+                const int key = 100000 + (chain * 8 + slt) * 32 + band;
+                if (!ctl.autoRefValid || ctl.autoRefKey != key) {
+                    ctl.autoRefValid = true;
+                    ctl.autoRefKey = key;
+                    ctl.autoRefX = x;
+                    ctl.autoRefVal = ctl.mx.fxc[chain][slt].p[band];
+                }
+                float v = ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX);
+                v = std::min(std::max(v, 0.0f), 1.0f);
+                if (std::fabs(v - 0.5f) < 0.002f) v = 0.5f;  // la banda plana queda exactamente a 0 dB
+                setFxParamLocked(chain, slt, band, v);
+                showStripPos(static_cast<int>(std::lround(ctl.mx.fxc[chain][slt].p[band] * 8.0f)), 2);
+                return;
+            }
             if (ctl.mode == Mode::Fx) {  // mix del slot activo, relativo (todo el strip = 0..100 %)
                 const int chain = fxChainLocked(), slt = fxSlotLocked();
                 if (ctl.mx.fxc[chain][slt].type == FxType::Off) return;
@@ -4853,7 +4969,7 @@ struct Groovebox::Impl {
                     ctl.autoRefX = x;
                     ctl.autoRefVal = ctl.mx.fxc[chain][slt].mix;
                 }
-                setFxParamLocked(chain, slt, kFxPageParams, ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX));
+                setFxParamLocked(chain, slt, kFxMixIdx, ctl.autoRefVal + static_cast<float>(x - ctl.autoRefX));
                 showStripPos(static_cast<int>(std::lround(ctl.mx.fxc[chain][slt].mix * 8.0f)), 1);
                 return;
             }
@@ -4953,6 +5069,17 @@ struct Groovebox::Impl {
             const int enc = bfShownPageLocked() == 2 ? p + 16 : p;
             ctl.bfDownEnc[static_cast<size_t>(p)] = enc;  // se suelta en la pagina en que se pulso, aunque SHIFT cambie
             bfPadDownLocked(enc);
+            return false;
+        }
+        if (ctl.mode == Mode::Fx && fxGeqActiveLocked()) {  // M8: con un GEQ de destino los pads eligen la banda y no suenan
+            const FxType gt = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type;
+            const int nb = fxGeqBands(gt);
+            // GEQ10: pads 1..10 = bandas 1..10. GEQ31: pads 1..16 = bandas 1..16 y SHIFT + pad = bandas 17..31.
+            const int band = gt == FxType::Geq10 ? p : p + (shift.load() ? 16 : 0);
+            if (band < nb) {
+                geqSelectBandLocked(band, true);
+                say("BAND " + std::to_string(band + 1) + ": " + geqBandText(ctl.mx.fxc[fxChainLocked()][fxSlotLocked()], band));
+            }
             return false;
         }
         if (ctl.mode == Mode::Song) {  // SONG (M7.2 §6): los pads arman la cancion (pad N = secuencia N); no suenan ni se graban
@@ -5273,11 +5400,13 @@ struct Groovebox::Impl {
             case Button::NUDGE_LEFT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brUpLocked();
                 else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(-1);  // STEP: pagina; SHIFT = foco
+                else if (ctl.mode == Mode::Fx && !ctl.modeHeld && sh && fxPagesHereLocked() > 1) fxPageDeltaLocked(-1);  // M8: SHIFT + < >
                 else moveFocus(-1);
                 break;
             case Button::NUDGE_RIGHT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brEnterLocked();
                 else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(1);
+                else if (ctl.mode == Mode::Fx && !ctl.modeHeld && sh && fxPagesHereLocked() > 1) fxPageDeltaLocked(1);
                 else moveFocus(1);
                 break;
             case Button::MAIN:
@@ -5572,9 +5701,29 @@ struct Groovebox::Impl {
         const int sl = fxSlotLocked();
         const FxParams& fp = ctl.mx.fxc[chain][sl];
         lcdc::Model& m = ps.sm;
+        const int cnt = fxParamCount(fp.type);
+        const int base = (fxPageLocked(chain, sl) - 1) * kFxPageParams;  // M8: los 4 parametros de la pagina activa
         for (int i = 0; i < kFxPageParams; ++i)
             m.fxBar[static_cast<size_t>(i)] =
-                fp.type == FxType::Off ? 0 : static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[i] * 100.0f), 0L), 100L));
+                fp.type == FxType::Off || base + i >= cnt
+                    ? 0
+                    : static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[base + i] * 100.0f), 0L), 100L));
+        m.fxGeqN = 0;
+        m.fxGr = -1;
+        m.fxGrTxt.clear();
+        if (isGeqType(fp.type)) {
+            const int nb = fxGeqBands(fp.type);
+            m.fxGeqN = nb;
+            m.fxGeqSel = geqBandLocked(fp.type);
+            m.fxGeqBar.fill(50);
+            for (int i = 0; i < nb; ++i)
+                m.fxGeqBar[static_cast<size_t>(i)] = static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[i] * 100.0f), 0L), 100L));
+            m.fxGeqOut = static_cast<std::uint8_t>(std::min(std::max(std::lround(fp.p[nb] * 100.0f), 0L), 100L));
+        } else if (fp.type == FxType::Limit || fp.type == FxType::Comp) {
+            const float gr = std::max(engine.fxGr(chain, sl), 0.0f);
+            m.fxGr = static_cast<int>(std::min(std::max(std::lround(gr / 24.0f * 100.0f), 0L), 100L));
+            m.fxGrTxt = fmt("-%.1fdB", static_cast<double>(std::min(gr, 99.9f)));
+        }
         m.fxChain.clear();
         for (int i = 0; i < chainSlots(chain); ++i) {
             const FxType t = ctl.mx.fxc[chain][i].type;
@@ -5614,6 +5763,9 @@ struct Groovebox::Impl {
         } else if (ctl.strip == StripMode::Auto && ctl.mode == Mode::Mixer) {  // AUTO: LEDs = nivel actual del canal
             ps.stripFxValid = true;
             ps.stripFxNorm = std::min(std::max((padParams[static_cast<size_t>(ctl.selectedSlot)].gainDb + 60.0) / 66.0, 0.0), 1.0);
+        } else if (ctl.strip == StripMode::Auto && ctl.mode == Mode::Fx && fxGeqActiveLocked()) {
+            ps.stripFxValid = true;  // M8: GEQ = ganancia de la banda seleccionada
+            ps.stripFxNorm = ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].p[geqBandLocked(ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type)];
         } else if (ctl.strip == StripMode::Auto && ctl.mode == Mode::Fx &&
                    ctl.mx.fxc[fxChainLocked()][fxSlotLocked()].type != FxType::Off) {
             ps.stripFxValid = true;
@@ -5727,6 +5879,7 @@ struct Groovebox::Impl {
     }
 
     void uiStep(std::deque<QItem>& batch) {
+        controlTick();  // M8: prueba de estres y CPU HIGH (antes de uiMu: ctlMu va antes que uiMu)
         std::lock_guard<std::mutex> lk(uiMu);
         Sampler& sampler = engine.sampler();
         const std::int64_t now = clock();
@@ -6118,6 +6271,97 @@ struct Groovebox::Impl {
         }
     }
 
+    // ---- M8: xruns, prueba de estres y aviso CPU HIGH ----
+    std::uint64_t xrunsNow() const {
+        std::function<std::uint64_t()> fn;
+        {
+            std::lock_guard<std::mutex> sl(statusMu);
+            fn = xrunFn;
+        }
+        return fn ? fn() : 0;
+    }
+    void stressStartLocked(int seconds) {
+        if (seconds <= 0) {  // cancela (sin informe nuevo)
+            if (stress.running) say("STRESS TEST CANCELLED");
+            stress.running = false;
+            stressOn = false;
+            return;
+        }
+        const std::int64_t now = clock();
+        StressRun s;
+        s.running = true;
+        s.endAt = now + static_cast<std::int64_t>(std::min(seconds, 60)) * kSec;
+        s.nextHit = now;
+        s.over0 = engine.overloads();
+        s.guard0 = engine.guardEvents();
+        s.xr0 = xrunsNow();
+        s.peak = engine.cpuPeak();
+        s.minCap = engine.voiceCap();
+        s.hasReport = stress.hasReport;  // el informe anterior se conserva hasta que acabe esta
+        s.rPeak = stress.rPeak;
+        s.rOver = stress.rOver;
+        s.rGuard = stress.rGuard;
+        s.rXr = stress.rXr;
+        s.rMinCap = stress.rMinCap;
+        stress = s;
+        stressOn = true;
+        startWorker();  // sin biblioteca tampoco hay hilo de control: lo avanza el trabajador (o pumpUi)
+        say("STRESS TEST " + std::to_string(std::min(seconds, 60)) + "s");
+    }
+    void stressFinishLocked() {
+        StressRun& s = stress;
+        s.running = false;
+        s.hasReport = true;
+        s.rPeak = std::max(s.peak, engine.cpuPeak());
+        s.rOver = engine.overloads() - s.over0;
+        s.rGuard = engine.guardEvents() - s.guard0;
+        const std::uint64_t xr = xrunsNow();
+        s.rXr = xr >= s.xr0 ? xr - s.xr0 : 0;
+        s.rMinCap = std::min(s.minCap, engine.voiceCap());
+        stressOn = false;
+        const int bk = bank.load();
+        for (int i = 0; i < kPadsPerBank; ++i) engine.sampler().noteOn(bk * kPadsPerBank + i, 0);  // suelta los pads en modo NOTE ON
+        say("STRESS DONE");
+    }
+    void stressTickLocked(std::int64_t now) {
+        StressRun& s = stress;
+        if (!s.running) {
+            stressOn = false;
+            return;
+        }
+        s.peak = std::max(s.peak, engine.cpuPeak());
+        s.minCap = std::min(s.minCap, engine.voiceCap());
+        if (now >= s.endAt) {
+            stressFinishLocked();
+            return;
+        }
+        const double bpm = std::max(currentBpm(now), 30.0);
+        const std::int64_t step = std::max<std::int64_t>(1, static_cast<std::int64_t>(60.0e9 / bpm / 4.0));  // 1/16
+        for (int guard = 0; now >= s.nextHit && guard < 8; ++guard) {
+            const int bk = bank.load();
+            for (int i = 0; i < kPadsPerBank; ++i)  // directo al Sampler: suena pero no pasa por el Engine, asi que no se graba
+                if (engine.sampler().noteOn(bk * kPadsPerBank + i, 100)) ++s.notes;
+            s.nextHit += step;
+        }
+        if (now >= s.nextHit) s.nextHit = now + step;
+    }
+    // CPU HIGH: pico > 0,9 o el guard de voces activo; como mucho un aviso cada 5 s.
+    void cpuHighTick(std::int64_t now) {
+        if (!(engine.cpuPeak() > 0.9f || engine.voiceCap() < kMaxVoices)) return;
+        std::int64_t until = cpuWarnUntil.load();
+        if (now < until) return;
+        if (cpuWarnUntil.compare_exchange_strong(until, now + 5 * kSec)) say("CPU HIGH");
+    }
+    // Tick de control (trabajador y pumpUi / hilo de UI): sin ctlMu en la entrada.
+    void controlTick() {
+        const std::int64_t now = clock();
+        cpuHighTick(now);
+        if (stressOn.load()) {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            stressTickLocked(now);
+        }
+    }
+
     int cpuPercent() const {
         return std::min(std::max(static_cast<int>(std::lround(load.load() * 100.0f)), 0), 100);
     }
@@ -6165,6 +6409,12 @@ struct Groovebox::Impl {
         s.shift = shift.load();
         s.voices = engine.sampler().activeVoices();
         s.cpuPercent = cpuPercent();
+        s.cpu.load = engine.cpuLoad();
+        s.cpu.peak = engine.cpuPeak();
+        s.cpu.overloads = engine.overloads();
+        s.cpu.xruns = xrunsNow();
+        s.cpu.voiceCap = engine.voiceCap();
+        s.cpu.guardEvents = engine.guardEvents();
         s.audioOk = audioOk.load();
         s.sampleRate = rate.load();
         s.bufferFrames = bufFrames.load();
@@ -6259,6 +6509,18 @@ struct Groovebox::Impl {
             for (int i = 0; i < 16; ++i) s.padMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(bank.load() * 16 + i)];
             for (int i = 0; i < kSlots; ++i) s.slotMutes[static_cast<size_t>(i)] = ctl.muted[static_cast<size_t>(i)];
             fillMixerStatusLocked(s.mixer);
+            {
+                const StressRun& r = stress;
+                s.stress.running = r.running;
+                s.stress.left = r.running ? static_cast<float>(std::max<std::int64_t>(0, r.endAt - clock())) * 1e-9f : 0.0f;
+                s.stress.hasReport = r.hasReport;
+                s.stress.cpuPeak = r.rPeak;
+                s.stress.overloads = r.rOver;
+                s.stress.xruns = r.rXr;
+                s.stress.minVoiceCap = r.rMinCap;
+                s.stress.guardEvents = r.rGuard;
+                s.stress.notes = r.notes;
+            }
             fillBrowseStatusLocked(s.browse);
             s.project.name = curProject;
             s.project.dirty = dirtyLocked();
@@ -6304,7 +6566,15 @@ struct Groovebox::Impl {
         mx.selLabel = chainLabel(chain);
         mx.selVol = fxReturnLocked(chain);
         mx.selSlots.clear();
-        for (int k = 0; k < chainSlots(chain); ++k) mx.selSlots.push_back(ctl.mx.fxc[chain][k]);
+        mx.selPage.clear();
+        mx.selGr.clear();
+        for (int k = 0; k < chainSlots(chain); ++k) {
+            mx.selSlots.push_back(ctl.mx.fxc[chain][k]);
+            mx.selPage.push_back(fxPageLocked(chain, k));
+            const FxType t = ctl.mx.fxc[chain][k].type;
+            mx.selGr.push_back(t == FxType::Limit || t == FxType::Comp ? std::max(engine.fxGr(chain, k), 0.0f) : 0.0f);
+        }
+        mx.geqBand = std::min(std::max(ctl.geqBand, 0), 30);  // cada slot GEQ lo recorta a sus bandas
     }
 
     // =========================================================================
@@ -6367,6 +6637,7 @@ struct Groovebox::Impl {
                 std::lock_guard<std::mutex> lk(ctlMu);
                 rampTickLocked(clock());
             }
+            controlTick();  // M8: prueba de estres y CPU HIGH
             if (have) {
                 runJob(job);
                 setBusy(false);
@@ -7278,6 +7549,9 @@ struct Groovebox::Impl {
                 if (by[static_cast<size_t>(i)])
                     for (int k = 0; k < 2; ++k) place(i, k, by[static_cast<size_t>(i)]->ins[k]);
             ctl.mx = nm;
+            for (auto& row : ctl.fxPage)
+                for (int& pgn : row) pgn = 0;  // M8: las paginas de parametros y la banda del GEQ empiezan de nuevo
+            ctl.geqBand = 0;
             ctl.fxSlot = fxSlotLocked();
             applyMixAllLocked();
             loadFxDropped = dropped;  // doLoadProject lo avisa (su "LOADED" pisaria un say() de aqui)
@@ -7645,6 +7919,24 @@ struct Groovebox::Impl {
     std::thread uiThread;
     std::atomic<bool> uiRun{false};
 
+    // M8: prueba de estres (ctlMu; stressOn avisa al trabajador sin tomar el lock) y aviso "CPU HIGH" (1 cada 5 s)
+    struct StressRun {
+        bool running = false;
+        std::int64_t endAt = 0, nextHit = 0;
+        std::uint32_t over0 = 0, guard0 = 0;
+        std::uint64_t xr0 = 0;
+        float peak = 0.0f;
+        int minCap = 32, notes = 0;
+        bool hasReport = false;
+        float rPeak = 0.0f;
+        std::uint32_t rOver = 0, rGuard = 0;
+        std::uint64_t rXr = 0;
+        int rMinCap = 32;
+    } stress;
+    std::atomic<bool> stressOn{false};
+    std::atomic<std::int64_t> cpuWarnUntil{0};
+    std::function<std::uint64_t()> xrunFn;  // statusMu
+
     mutable std::mutex statusMu;
     UiCache cache;
     std::string hostMsg;  // mensaje temporal sin controlador
@@ -7831,6 +8123,22 @@ bool Groovebox::fxSetTypeById(int chain, int slot, const std::string& id) {
 void Groovebox::fxSetParam(int chain, int slot, int index, float value) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->setFxParamLocked(chain, slot, index, value);
+}
+void Groovebox::fxSetPage(int chain, int slot, int page) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->setFxPageLocked(chain, slot, page);
+}
+void Groovebox::geqSelectBand(int band) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->geqSelectBandLocked(band, p_->ctl.mode == Mode::Fx);
+}
+void Groovebox::stressTest(int seconds) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->stressStartLocked(seconds);
+}
+void Groovebox::setXrunSource(std::function<std::uint64_t()> fn) {
+    std::lock_guard<std::mutex> lk(p_->statusMu);
+    p_->xrunFn = std::move(fn);
 }
 void Groovebox::fxSwap(int chain, int a, int b) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
