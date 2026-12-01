@@ -36,7 +36,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import dev.mk2.groovebox.ui.components.AboutDialog
 import dev.mk2.groovebox.ui.components.HardKey
+import dev.mk2.groovebox.ui.components.ScreenSaverLayer
 import dev.mk2.groovebox.ui.components.Led
 import dev.mk2.groovebox.ui.components.Mode
 import dev.mk2.groovebox.ui.components.ModeMapOverlay
@@ -58,6 +60,7 @@ import dev.mk2.groovebox.ui.screens.SampleEditScreen
 import dev.mk2.groovebox.ui.screens.previewUi
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.PageState
+import dev.mk2.groovebox.ui.state.ScreenSaver
 import dev.mk2.groovebox.ui.state.UiMenu
 import dev.mk2.groovebox.ui.theme.Mk2Colors
 import dev.mk2.groovebox.ui.theme.chassis
@@ -87,6 +90,20 @@ fun Mk2App(ui: Mk2Ui) {
     }
     DisposableEffect(ui) { onDispose { ui.close() } }
 
+    // Reposo (M7.1): cada segundo mira si hubo entrada en el MK2 (inputSeq cambia) y si ya pasaron 5 min sin actividad.
+    LaunchedEffect(ui) {
+        var seq = ui.core.inputSeq
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            val s = ui.core.inputSeq
+            if (s != seq) {
+                seq = s
+                ScreenSaver.markActivity()
+            }
+            ScreenSaver.checkIdle()
+        }
+    }
+
     val page = ui.core.page
     val modeId = page?.mode ?: localMode
     val pick: (String) -> Unit = { id ->
@@ -107,7 +124,7 @@ fun Mk2App(ui: Mk2Ui) {
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 val full = Modifier.fillMaxSize()
                 if (diag) {
-                    Surface(full, color = Color(0xFF0F1115)) { DiagScreen() }
+                    Surface(full, color = Color(0xFF0F1115)) { DiagScreen(onAbout = { ui.openAbout() }) }
                 } else {
                     when (modeId) {
                         "main" -> PadsScreen(ui, full)
@@ -135,6 +152,8 @@ fun Mk2App(ui: Mk2Ui) {
             )
         }
         if (!diag) MenuLayer(ui)
+        AboutDialog(ui)
+        ScreenSaverLayer()  // siempre encima de todo
         }
     }
 }

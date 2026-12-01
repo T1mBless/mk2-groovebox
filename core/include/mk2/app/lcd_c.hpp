@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "mk2/app/groovebox.hpp"
+#include "mk2/app/logo_timbless.hpp"
 #include "mk2/app/mk2play_ui.hpp"
 #include "mk2/framebuffer.hpp"
 
@@ -105,6 +106,8 @@ struct Model {
     int bfActive = -1, bfPending = -1;
     int bfPage = 1;
     bool bfBlink = false;
+    // Pantalla de creditos (AJUSTES > ACERCA DE): logo + redes; sustituye a la pagina mientras este abierta
+    bool about = false;
 
     bool operator==(const Model& o) const {
         if (fields.size() != o.fields.size()) return false;
@@ -130,7 +133,7 @@ struct Model {
                sgPlay == o.sgPlay && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
                mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
                fxUsed == o.fxUsed && fxMax == o.fxMax && bfActive == o.bfActive && bfPending == o.bfPending &&
-               bfPage == o.bfPage && bfBlink == o.bfBlink;
+               bfPage == o.bfPage && bfBlink == o.bfBlink && about == o.about;
     }
     bool operator!=(const Model& o) const { return !(*this == o); }
 };
@@ -807,6 +810,32 @@ inline void drawBeatFx(Ctx& c, const Model& m) {
     if (looper) seg(c, x, 63, "L" + val(m, "len"), focused(m, "len"));
 }
 
+// Logo TIMBLESS con su esquina superior izquierda en (x0, y0). `limit` = pixeles visibles segun el orden de aparicion
+// (logo::revealRank); < 0 = todos.
+inline void drawLogo(Framebuffer& fb, int x0, int y0, Rgb col, int limit = -1) {
+    const std::vector<int>& rank = logo::revealRank();
+    for (int y = 0; y < logo::kH; ++y)
+        for (int x = 0; x < logo::kW; ++x) {
+            if (!logo::on(x, y)) continue;
+            if (limit >= 0 && rank[static_cast<size_t>(y * logo::kW + x)] >= limit) continue;
+            fb.setPixel(x0 + x, y0 + y, col);
+        }
+}
+
+inline void centerText(Ctx& c, int y, const std::string& t) {
+    c.fb.drawText((160 - Framebuffer::textWidth(t, 1)) / 2, y, t, c.ink, 1);
+}
+
+// Creditos: logo centrado, "@timbless98" y "github T1mBless". Cualquier boton vuelve.
+inline void drawAbout(Ctx& c) {
+    c.fb.drawRect(0, 0, 160, 80, c.ink);
+    drawLogo(c.fb, (160 - logo::kW) / 2, 8, c.ink);
+    centerText(c, 30, "POR YIMER SANABRIA");
+    centerText(c, 42, "@timbless98");
+    centerText(c, 52, "github T1mBless");
+    centerText(c, 66, "CUALQUIER BOTON = VOLVER");
+}
+
 inline void drawStub(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, "");
     const char* t = "EN CONSTRUCCION";
@@ -821,6 +850,10 @@ inline void draw(Framebuffer& fb, const Model& m) {
     const Palette p = palette(m.palette);
     fb.clear(p.bg);
     detail::Ctx c{fb, p.bg, p.ink};
+    if (m.about) {
+        detail::drawAbout(c);
+        return;
+    }
     if (m.modeMenu) detail::drawMenu(c, m);
     else if (m.mode == Mode::Main) detail::drawMain(c, m);
     else if (m.mode == Mode::PadMute) detail::drawPadMute(c, m);
@@ -837,6 +870,51 @@ inline void draw(Framebuffer& fb, const Model& m) {
     else if (!m.fields.empty()) detail::drawList(c, m);
     else detail::drawStub(c, m);
     detail::message(c, m.message);
+}
+
+// Arranque (al conectar el MK2): el logo se enciende pixel a pixel con progreso 0..1000 (permille), centrado, y a partir del 70 %
+// aparece "MK2 GROOVEBOX" debajo.
+inline void drawIntro(Framebuffer& fb, int pal, int permille) {
+    const Palette p = palette(pal);
+    fb.clear(p.bg);
+    const int lit = logo::litCount();
+    const int shown = std::min(std::max(permille, 0), 1000) * lit / 1000;
+    detail::drawLogo(fb, (160 - logo::kW) / 2, 26, p.ink, shown);
+    if (permille >= 700) {
+        const char* t = "MK2 GROOVEBOX";
+        fb.drawText((160 - Framebuffer::textWidth(t, 1)) / 2, 44, t, p.ink, 1);
+    }
+}
+
+// Salvapantallas del LCD: el logo rebota 1 px por paso (DVD). Cada rebote alterna normal / invertido; en una esquina parpadea
+// (`blink` pasos restantes, alternando el inverso en cada paso). `step` es puro y determinista (se prueba sin dispositivo).
+struct SaverState {
+    static constexpr int kMaxX = 160 - logo::kW;
+    static constexpr int kMaxY = 80 - logo::kH;
+    int x = 20, y = 10, dx = 1, dy = 1;
+    bool inverted = false;
+    int blink = 0;  // pasos de parpadeo que quedan
+    void step() {
+        x += dx;
+        y += dy;
+        bool bx = false, by = false;
+        if (x <= 0) { x = 0; dx = 1; bx = true; }
+        if (x >= kMaxX) { x = kMaxX; dx = -1; bx = true; }
+        if (y <= 0) { y = 0; dy = 1; by = true; }
+        if (y >= kMaxY) { y = kMaxY; dy = -1; by = true; }
+        if (bx || by) inverted = !inverted;
+        if (bx && by) blink = 16;
+        else if (blink > 0) --blink;
+        if (blink > 0 && !(bx && by)) inverted = !inverted;  // durante el parpadeo alterna en cada paso
+    }
+};
+
+inline void drawSaver(Framebuffer& fb, int pal, const SaverState& s) {
+    const Palette p = palette(pal);
+    const Rgb bg = s.inverted ? p.ink : p.bg;
+    const Rgb ink = s.inverted ? p.bg : p.ink;
+    fb.clear(bg);
+    detail::drawLogo(fb, s.x, s.y, ink);
 }
 
 inline void drawSplash(Framebuffer& fb, int pal) {

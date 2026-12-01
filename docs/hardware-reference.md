@@ -63,9 +63,20 @@ F0 47 47 4A 65 00 04 00 7F 00 00 F7
 
 ## Botones
 
-Note on (vel 127) al pulsar y note off (vel 0) al soltar, canal 1. El **LED** de cada botón se controla con un CC del mismo número en canal 1: 0 apagado, 1 tenue, 2 encendido (los bicolor llegan hasta 4).
+Note on (vel 127) al pulsar y note off (vel 0) al soltar, canal 1. El **LED** de cada botón se controla con un CC del mismo número en canal 1: 0 apagado, 1 tenue, 2 encendido (los bicolor llegan hasta 4; ver la tabla de `BANK_*` más abajo).
 
-Estado: los **LEDs** (CC) están CONFIRMED en conjunto (`leds` enciende todos los botones; los valores 3/4 de los bicolor faltan por detallar). **Observado por el usuario** en los botones de banco (`BANK_AE`..`BANK_DH`): el valor **2** da **rojo claro** y el valor **4** da **rojo oscuro** (no blanco/rojo, como suponía la documentación de terceros); el resto de valores (1, 3, 5...) y el color del segundo LED del bicolor siguen UNCONFIRMED. Para descubrirlos hay un **probador de LEDs en la pantalla DIAG** de la tablet ("PROBAR LEDS DE BANCO"): pone el mismo valor 0..127 en los 4 botones de banco, o en modo ESCALERA `valor + i` (AE = v, BF = v+1, CG = v+2, DH = v+3), para anotar el color real de cada valor. Mientras no se confirmen, la app usa de forma provisional el valor 2 fijo en los bancos A-D y el valor 2 parpadeando (~1 Hz) en E-H (`kBankLedLow` / `kBankLedHigh` en `core/app/groovebox.cpp`). La **entrada** (notas) y la correspondencia nombre ↔ botón físico están **UNCONFIRMED**: la tabla procede de la documentación de terceros y aún no se ha comprobado botón a botón con `monitor`.
+Estado: los **LEDs** (CC) están CONFIRMED. **Confirmado por el usuario en hardware** (probador de LEDs de DIAG) en los botones de banco `BANK_AE`..`BANK_DH`, que son **bicolor blanco/rojo**:
+
+| Valor CC | Color en `BANK_*` | Estado |
+|---|---|---|
+| 0 | apagado | CONFIRMED |
+| 1 | blanco tenue | CONFIRMED |
+| 2 | rojo tenue | CONFIRMED |
+| 3 | blanco pleno | CONFIRMED |
+| 4 | rojo pleno | CONFIRMED |
+| 5 a 8 | igual que 4 (rojo pleno); observado hasta 8, es decir, >= 4 = rojo pleno | CONFIRMED |
+
+Es probable que los demás botones bicolor sigan el mismo esquema (sin confirmar). La app usa blanco pleno (3) en los bancos A-D y rojo pleno (4) en E-H, fijos y sin parpadeo (`kBankLedLow` / `kBankLedHigh` en `core/app/groovebox.cpp`), y solo el botón del banco actual se enciende. El **probador de LEDs de DIAG** de la tablet ("PROBAR LEDS DE BANCO") sigue disponible: pone el mismo valor 0..127 en los 4 botones de banco, o en modo ESCALERA `valor + i`. La **entrada** (notas) y la correspondencia nombre ↔ botón físico están **UNCONFIRMED**: la tabla procede de la documentación de terceros y aún no se ha comprobado botón a botón con `monitor`.
 
 | Nota / CC | Nombre | Nota / CC | Nombre |
 |---|---|---|---|
@@ -97,14 +108,14 @@ Estado: los **LEDs** (CC) están CONFIRMED en conjunto (`leds` enciende todos lo
 Mensaje de LED de botón (canal 1 = status `B0`):
 
 ```
-B0 <nota> <valor>      valor: 00 apagado, 01 tenue, 02 encendido (bicolor hasta 04)
+B0 <nota> <valor>      valor: 00 apagado, 01 tenue, 02 encendido (bicolor hasta 04; en BANK_*: 1 blanco tenue, 2 rojo tenue, 3 blanco pleno, >=4 rojo pleno)
 ```
 
 | Mensaje | Estado |
 |---|---|
 | Entrada: note on/off de botones, canal 1 | UNCONFIRMED |
 | LED: CC canal 1 = nº de nota, valores 0/1/2 | CONFIRMED |
-| LED bicolor: valores 3/4 | UNCONFIRMED (observado en BANK_*: 2 = rojo claro, 4 = rojo oscuro; probador en DIAG) |
+| LED bicolor: valores 3/4 en BANK_* | CONFIRMED (3 = blanco pleno, 4 y hasta 8 = rojo pleno); en otros botones bicolor UNCONFIRMED (probablemente igual) |
 
 ## Jog
 

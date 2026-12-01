@@ -329,6 +329,11 @@ struct GrooveboxStatus {
     double latencyMs = 0.0;
     // Controlador y mensaje temporal del LCD (vacío = ninguno)
     bool controllerConnected = false;
+    // M7.1 (reposo): inputSeq = entradas recibidas del MK2 (contador que crece; la tablet lo compara para reiniciar su reposo),
+    // idleMs = ms sin entrada del MK2 ni de la tablet (userActivity; 0 sin controlador), saverActive = el LCD muestra el salvapantallas.
+    std::uint32_t inputSeq = 0;
+    int idleMs = 0;
+    bool saverActive = false;
     std::string message;
     // Paginas y pads
     int selectedSlot = 0;                 // slot seleccionado (absoluto 0..127)
@@ -406,6 +411,9 @@ public:
     // Un paso del bucle de UI (cola de eventos, LEDs, pads, LCD) con el reloj de las opciones.
     // Solo para attachController(t, false); sin controlador solo actualiza el estado.
     void pumpUi();
+    // La tablet avisa de un toque: reinicia el reposo (5 min) y quita el salvapantallas del LCD del MK2. Cualquier hilo; barata
+    // (la tablet la limita a 1 por segundo).
+    void userActivity();
 
     // Para el transporte y corta las notas (primer paso del apagado; el anfitrión deja pasar
     // ~100 ms antes de parar el audio).

@@ -145,6 +145,7 @@ Cada fase termina en algo que puedes **tocar con el MK2**.
   - En la mini pantalla del MK2 también rebota: alterna normal e invertido y parpadea en las esquinas.
 - **Arranque en el MK2**: al conectarlo, el logo se dibuja en ~1,5 s y luego pasa a MAIN.
 - **Página de créditos en el MK2**, dentro de AJUSTES.
+- **Estado: implementado (pendiente de validar en la tablet y el MK2).** Detalles en `docs/mk2-workflow.md` (Arranque, reposo y créditos). El logo vive en `core/include/mk2/app/logo_timbless.hpp` y su copia en Kotlin (`TimblessLogo.kt`); deben mantenerse iguales.
 
 ### Pulido pedido por el usuario (2026-12-01, después de M7)
 La app ya es funcional. Estos son ajustes de flujo que el usuario irá detallando:

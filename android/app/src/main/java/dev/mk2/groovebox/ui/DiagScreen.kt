@@ -136,7 +136,7 @@ private val Warn = Color(0xFFFFB74D)
 private val Muted = Color(0xFF9AA3AE)
 
 @Composable
-fun DiagScreen() {
+fun DiagScreen(onAbout: () -> Unit = {}) {
     val ctx = LocalContext.current
     var status by remember { mutableStateOf(Status()) }
     var kitMsg by remember { mutableStateOf("") }
@@ -187,7 +187,12 @@ fun DiagScreen() {
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("MK2 Groovebox", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("MK2 Groovebox", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = onAbout, modifier = Modifier.height(44.dp)) {
+                    Text("ACERCA DE", fontWeight = FontWeight.Bold)
+                }
+            }
             if (!status.initialized) EngineOffCard(status.initError) { GrooveboxService.start(ctx) }
             if (wide) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

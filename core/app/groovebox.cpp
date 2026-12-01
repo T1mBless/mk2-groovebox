@@ -365,14 +365,17 @@ constexpr int kPreviewDebounceMs = 150;
 constexpr int kMaxLoadSeconds = 300;  // limite de carga: 5 minutos de audio
 constexpr std::int64_t kAutosaveNs = 60 * kSec;
 constexpr std::int64_t kConfirmNs = 10 * kSec;
-// LEDs bicolor de los botones de banco: banco A-D = primer color (blanco esperado), E-H = segundo (rojo esperado).
-// Pendiente de confirmar en hardware: si los colores salen al reves, intercambiar.
-// Los valores 2 y 4 dan "rojo claro" y "rojo oscuro" en el MK2 real (observado; no son blanco/rojo): hasta confirmar los colores
-// con el probador de DIAG (docs/hardware-reference.md), solucion provisional distinguible: A-D = valor 2 fijo, E-H = valor 2
-// parpadeando lento (~1 Hz).
-constexpr int kBankLedLow = 2;
-constexpr int kBankLedHigh = 2;
-constexpr std::int64_t kBankLedBlinkHalfMs = 500;  // E-H: 500 ms encendido, 500 ms apagado
+// LEDs bicolor de los botones de banco (CONFIRMED en hardware con el probador de DIAG): 0 apagado, 1 blanco tenue, 2 rojo tenue,
+// 3 blanco pleno, 4 rojo pleno. Banco A-D = blanco pleno, E-H = rojo pleno, fijos (sin parpadeo).
+constexpr int kBankLedLow = 3;
+constexpr int kBankLedHigh = 4;
+
+// M7.1: arranque, reposo y creditos del LCD del MK2.
+constexpr std::int64_t kIntroMs = 1500;          // el logo se dibuja pixel a pixel al conectar
+constexpr std::int64_t kIntroStepMs = 66;        // ~15 fps durante el arranque (cada frame son 6 SysEx de < 1 KB)
+constexpr std::int64_t kIdleMs = 5 * 60 * 1000;  // sin entrada (MK2 ni tablet) durante 5 min = salvapantallas
+constexpr std::int64_t kSaverStepMs = 100;       // el logo avanza 1 px por frame a la tasa normal de refresco del LCD (100 ms)
+constexpr float kSaverPadDim = 0.06f;            // LEDs de pads tenues durante el reposo (se restauran al despertar)
 
 std::string upperAscii(std::string s) {
     for (char& c : s)
@@ -644,6 +647,7 @@ struct Ctl {
     ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
     // Jog pulsado (nota 111): mantenerlo y girar = paso grueso; "pulsar" actua AL SOLTAR y solo si no se giro.
     bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
+    bool aboutOpen = false;  // AJUSTES > ACERCA DE: el LCD muestra los creditos; cualquier boton o pad vuelve
     std::array<std::int64_t, 8> jogT{};  // instantes de los ultimos pasos del jog (anillo) para la aceleracion
     int jogTN = 0;                       // pasos registrados (acumulado; indice = jogTN % 8)
     // BAKE (pagina PROGRAM): que hornear (kBk*), normalizar y calidad rapida elegida (0..3)
@@ -725,6 +729,11 @@ struct UiRt {
     std::uint64_t lastClipped = 0;
     std::int64_t clipUntil = 0;
     std::int64_t lastLoop = 0, lastGc = 0, lastDraw = 0, splashEnd = 0;
+    bool introOn = false;           // animacion de arranque en curso
+    std::int64_t introStart = 0;
+    bool saverWasOn = false;        // salvapantallas mostrado en el paso anterior
+    std::int64_t saverLast = 0;
+    lcdc::SaverState saver;
     bool helpShown = false;
     bool skippedWarned = false;
 };
@@ -743,6 +752,7 @@ struct PageSnap {
     PadParams selParams;
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
+    bool about = false;                 // creditos abiertos
     int bfActive = -1, bfPending = -1;  // BEAT FX: id de efecto (0..16) que suena / espera
     int bfPage = 1;                     // BEAT FX: pagina mostrada (2 con SHIFT)
     bool stripFxValid = false;          // modo FX con destino: los LEDs del strip muestran su valor
@@ -1210,6 +1220,7 @@ struct Groovebox::Impl {
         if (ctl.mode == Mode::SampleEdit) engine.previewStop();  // la audicion de slices acaba al salir de la pagina
         if (ctl.mode == Mode::BeatFx) bfLeaveLocked();           // lo mantenido se para; lo enganchado sigue
         const bool wasRec = ctl.mode == Mode::RecIn;
+        ctl.aboutOpen = false;
         ctl.prevMode = ctl.mode;
         ctl.mode = m;
         ctl.copyA = -1;
@@ -2663,6 +2674,13 @@ struct Groovebox::Impl {
     }
 
     void nextSeqFields(std::vector<Field>& f) { f.push_back(seqSelectField()); }
+
+    // AJUSTES (MODE + 16): por ahora solo los creditos; el jog (pulsar) abre la pantalla ACERCA DE en el LCD del MK2.
+    void settingsFields(std::vector<Field>& f) {
+        Field x = mk("about", "Acerca", "TIMBLESS");
+        x.enter = [this] { ctl.aboutOpen = true; };
+        f.push_back(std::move(x));
+    }
 
     void songFields(std::vector<Field>& f) {
         const int n = static_cast<int>(ctl.song.size());
@@ -4478,6 +4496,7 @@ struct Groovebox::Impl {
         else if (m == Mode::StepSeq) stepFields(f);
         else if (m == Mode::NextSeq) nextSeqFields(f);
         else if (m == Mode::Song) songFields(f);
+        else if (m == Mode::Settings) settingsFields(f);
         return f;
     }
 
@@ -4805,6 +4824,16 @@ struct Groovebox::Impl {
 
     // Devuelve true si el evento debe pasar al hilo de UI (ver QItem).
     bool handle(const Event& e, QItem& it) {
+        if (ctl.aboutOpen) {  // creditos en el LCD: cualquier boton o pad (al pulsar) vuelve; el resto se ignora (las sueltas pasan)
+            const bool press = (e.kind == EventKind::Button || e.kind == EventKind::Pad) && e.pressed;
+            if (press) {
+                ctl.aboutOpen = false;
+                return false;
+            }
+            if (e.kind == EventKind::Jog || e.kind == EventKind::Strip || e.kind == EventKind::PadPressure ||
+                e.kind == EventKind::ChannelPressure)
+                return false;
+        }
         if (e.kind == EventKind::Button && e.button == Button::JOG_PRESS && e.pressed) {
             ctl.jogHeld = true;  // la accion de "pulsar" se ejecuta al soltar (y solo si no se giro)
             ctl.jogTurned = false;
@@ -5152,6 +5181,10 @@ struct Groovebox::Impl {
 
     void onEvent(const Event& e) {
         std::lock_guard<std::mutex> lk(ctlMu);
+        lastInputNs.store(clock());
+        inputSeq.fetch_add(1);
+        introSkip.store(true);                // una entrada salta la animacion de arranque (y se procesa con normalidad)
+        if (saverOn.exchange(false)) return;  // reposo: la primera entrada solo despierta (no dispara pad ni accion)
         QItem it;
         it.e = e;
         if (handle(e, it)) enqueue(std::move(it));
@@ -5186,7 +5219,7 @@ struct Groovebox::Impl {
             dev->onEvent([this](const Event& e) { onEvent(e); });
             dev->allPadsOff();
             dev->allLedsOff();
-            lcdc::drawSplash(fb, splashPalette);
+            lcdc::drawIntro(fb, splashPalette, 0);
             sendFrame();
 
             const std::int64_t now = clock();
@@ -5195,7 +5228,12 @@ struct Groovebox::Impl {
             rt.lastLoop = now;
             rt.lastGc = now;
             rt.lastDraw = now - 10 * kSec;
-            rt.splashEnd = now + 1000 * kMs;
+            rt.splashEnd = now + kIntroMs * kMs;
+            rt.introOn = true;
+            rt.introStart = now;
+            introSkip = false;
+            saverOn = false;
+            lastInputNs = now;
             connected = true;
         }
         if (startUiThread) {
@@ -5355,6 +5393,7 @@ struct Groovebox::Impl {
         ps.scaleLen = scaleLength(ctl.scale);
         ps.tuneHeld = ctl.tuneHeld;
         ps.copyHeld = ctl.copyHeld;
+        ps.about = ctl.aboutOpen;
         ps.recThreshDb = ctl.rp.threshDb;
         ps.recDevIdx = std::min(std::max(ctl.rp.devIdx, 0), static_cast<int>(recDevListLocked().size()) - 1);
         ps.muted = ctl.muted;
@@ -5472,6 +5511,14 @@ struct Groovebox::Impl {
         rt.lastLoop = now;
         auto& vis = rt.vis;
 
+        // Fin del arranque: por tiempo o porque llego una entrada (la animacion se salta).
+        if (rt.introOn && (introSkip.exchange(false) || now >= rt.introStart + kIntroMs * kMs)) {
+            rt.introOn = false;
+            rt.splashEnd = now;
+            rt.haveDrawn = false;
+            rt.lastDraw = now - 10 * kSec;
+        }
+
         if (!rt.helpShown && now >= rt.splashEnd) {
             rt.helpShown = true;
             showMsg("MODE+PAD = PAGINA", now, 2000);
@@ -5537,15 +5584,14 @@ struct Groovebox::Impl {
         // LEDs de botones.
         {
             static const Button bankBtn[4] = {Button::BANK_AE, Button::BANK_BF, Button::BANK_CG, Button::BANK_DH};
-            // Solo el boton del banco actual se enciende: A-D fijo, E-H parpadeando lento (ver kBankLedLow / kBankLedHigh).
+            // Solo el boton del banco actual se enciende: A-D blanco pleno, E-H rojo pleno (ver kBankLedLow / kBankLedHigh).
             // El probador de DIAG manda sobre esa logica: los 4 botones muestran el mismo valor (o value + i en escalera).
             const int probe = ledProbeValue.load();
             const bool stair = ledProbeStair.load();
-            const bool bankOn = curBank < 4 || (now / kMs / kBankLedBlinkHalfMs) % 2 == 0;
             for (int i = 0; i < 4; ++i) {
                 int v;
                 if (probe >= 0) v = std::min(127, probe + (stair ? i : 0));
-                else v = i == curBank % 4 ? (curBank < 4 ? kBankLedLow : (bankOn ? kBankLedHigh : 0)) : 0;
+                else v = i == curBank % 4 ? (curBank < 4 ? kBankLedLow : kBankLedHigh) : 0;
                 setLed(bankBtn[i], v);
             }
             setLed(Button::SHIFT, shift.load() ? 2 : 0);
@@ -5601,6 +5647,8 @@ struct Groovebox::Impl {
                     cols[static_cast<size_t>(p)] = padColor(ps, curBank, p, false, Rgb{}, lvHas, lvHue);
             bool changed = rt.padsForce;
             for (size_t p = 0; p < 16 && !changed; ++p) changed = !sameRgb(cols[p], rt.lastPads[p]);
+            if (saverOn.load())  // reposo: pads tenues (no apagados, para ver que el MK2 sigue vivo); al despertar vuelven
+                for (auto& c : cols) c = scaled(c, kSaverPadDim);
             if (changed && dev) dev->setPads(cols);
             rt.lastPads = cols;
             rt.padsForce = false;
@@ -5689,6 +5737,7 @@ struct Groovebox::Impl {
         m.padName = nameAt(ps.selectedSlot);
         m.vel = rt.lastVel;
         m.levels16 = ps.levels16;
+        m.about = ps.about;
         m.message = !ps.confirm.empty() ? ps.confirm
                     : (baking.load() ? std::string("BAKING...") : (now < rt.msgUntil ? rt.tempMsg : std::string()));
         if (m.mode == Mode::Browse) {
@@ -5790,7 +5839,34 @@ struct Groovebox::Impl {
             }
         }
 
-        if (now >= rt.splashEnd) {
+        // Arranque: el logo aparece pixel a pixel (se salta con una entrada) y despues pasa a la pagina actual.
+        if (rt.introOn && now - rt.lastDraw >= kIntroStepMs * kMs) {
+            lcdc::drawIntro(fb, ps.palette, static_cast<int>((now - rt.introStart) * 1000 / (kIntroMs * kMs)));
+            sendFrame();
+            rt.lastDraw = clock();
+        }
+        // Reposo: tras 5 min sin entrada (MK2 ni tablet) el logo rebota en el LCD; la entrada lo quita (ver onEvent).
+        if (!rt.introOn && !saverOn.load() && connected.load() && now - lastInputNs.load() >= kIdleMs * kMs) {
+            saverOn = true;
+            rt.saver = lcdc::SaverState{};
+            rt.saverLast = 0;
+        }
+        const bool saver = saverOn.load();
+        if (rt.saverWasOn && !saver) {  // despertar: repinta la pagina y los pads ya
+            rt.haveDrawn = false;
+            rt.lastDraw = now - 10 * kSec;
+            rt.padsForce = true;
+            rt.lastPadSend = now - 100 * kMs;
+        }
+        rt.saverWasOn = saver;
+        if (saver) {
+            if (now - rt.saverLast >= kSaverStepMs * kMs) {
+                rt.saver.step();
+                lcdc::drawSaver(fb, ps.palette, rt.saver);
+                sendFrame();
+                rt.saverLast = now;
+            }
+        } else if (now >= rt.splashEnd) {
             const std::int64_t since = now - rt.lastDraw;
             const bool changed = !rt.haveDrawn || m != rt.drawn;
             if ((changed && since >= 100 * kMs) || since >= kSec) {
@@ -5863,6 +5939,12 @@ struct Groovebox::Impl {
         s.bufferFrames = bufFrames.load();
         s.latencyMs = latency.load();
         s.controllerConnected = connected.load();
+        s.inputSeq = inputSeq.load();
+        s.saverActive = saverOn.load();
+        {
+            const std::int64_t idle = (clock() - lastInputNs.load()) / kMs;
+            s.idleMs = connected.load() ? static_cast<int>(std::min<std::int64_t>(std::max<std::int64_t>(idle, 0), 2000000000LL)) : 0;
+        }
         {
             std::lock_guard<std::mutex> lk(ctlMu);
             s.volumeDb = ctl.volDb;
@@ -7280,6 +7362,12 @@ struct Groovebox::Impl {
     std::atomic<double> latency{0.0};
     std::atomic<bool> audioOk{true};
     std::atomic<bool> connected{false};
+    // M7.1: reposo. lastInputNs = ultima entrada (MK2 o tablet); inputSeq cuenta solo las del MK2; saverOn lo pone el hilo de UI
+    // y lo quita cualquier entrada (la primera solo despierta); introSkip: una entrada salta la animacion de arranque.
+    std::atomic<std::int64_t> lastInputNs{0};
+    std::atomic<std::uint32_t> inputSeq{0};
+    std::atomic<bool> saverOn{false};
+    std::atomic<bool> introSkip{false};
 
     std::mutex ctlMu;  // Ctl + padParams + llamadas de control al Engine desde MIDI/anfitrión
     Ctl ctl;
@@ -7345,6 +7433,10 @@ void Groovebox::detachController(bool deviceGone) {
     p_->detach(deviceGone);
 }
 void Groovebox::pumpUi() { p_->pump(); }
+void Groovebox::userActivity() {
+    p_->lastInputNs.store(p_->clock());
+    p_->saverOn.store(false);
+}
 void Groovebox::silence() { p_->silence(); }
 
 void Groovebox::play() {

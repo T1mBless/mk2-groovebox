@@ -22,6 +22,7 @@
 #include "mk2/app/groovebox.hpp"
 #include "fs_media_library.hpp"
 #include "mk2/app/lcd_c.hpp"
+#include "mk2/app/logo_timbless.hpp"
 #include "mk2/app/media_library.hpp"
 #include "project_io.hpp"
 #include "mk2/engine/sample.hpp"
@@ -891,7 +892,7 @@ TEST(mode_names_roundtrip_and_page_fields) {
     CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
     CHECK_EQ(fieldValue(r, "end"), fieldValue(r, "len"));
     // Paginas provisionales: sin campos
-    for (const char* id : {"browse", "trackmute", "settings", "padmute"}) {
+    for (const char* id : {"browse", "trackmute", "padmute"}) {
         CHECK(r.gb.setModeById(id));
         pg = r.gb.page();
         CHECK(pg.fields.empty());
@@ -1465,10 +1466,10 @@ TEST(lcd_refresh_is_throttled_and_only_when_changed) {
     Rig r;
     r.gb.loadTestKit(0);
     CHECK(r.attach());
-    r.advanceMs(1100);  // pasa el splash
+    r.advanceMs(1600);  // pasa la animacion de arranque (1,5 s)
     r.gb.pumpUi();
     const int n1 = lcdSysexCount(r);
-    CHECK(n1 >= 12);  // splash + primera pagina
+    CHECK(n1 >= 12);  // arranque + primera pagina
     r.advanceMs(50);
     r.gb.pumpUi();
     CHECK_EQ(lcdSysexCount(r), n1);  // nada cambio
@@ -7910,39 +7911,34 @@ TEST(m7_bank_button_leds_only_light_the_current_bank_with_two_colors) {
     CHECK(r.attach());
     auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
     r.gb.pumpUi();
-    CHECK_EQ(led(Button::BANK_AE), 2);
+    CHECK_EQ(led(Button::BANK_AE), 3);  // blanco pleno
     CHECK_EQ(led(Button::BANK_BF), 0);
     CHECK_EQ(led(Button::BANK_CG), 0);
     CHECK_EQ(led(Button::BANK_DH), 0);
     r.press(Button::BANK_BF);  // banco B
     r.gb.pumpUi();
     CHECK_EQ(led(Button::BANK_AE), 0);
-    CHECK_EQ(led(Button::BANK_BF), 2);
+    CHECK_EQ(led(Button::BANK_BF), 3);
     CHECK_EQ(led(Button::BANK_CG), 0);
     CHECK_EQ(led(Button::BANK_DH), 0);
-    r.down(Button::SHIFT);  // banco F: mismo valor 2, parpadeando lento (~1 Hz), para distinguirlo de A-D
+    r.down(Button::SHIFT);  // banco F: rojo pleno (4) fijo, sin parpadeo
     r.press(Button::BANK_BF);
     r.up(Button::SHIFT);
     CHECK_EQ(r.gb.status().bank, 5);
-    bool sawOn = false, sawOff = false, sawOther = false;
-    for (int k = 0; k < 24; ++k) {  // 2,4 s en pasos de 100 ms
+    for (int k = 0; k < 24; ++k) {  // 2,4 s en pasos de 100 ms: siempre 4
         r.advanceMs(100);
         r.gb.pumpUi();
-        const int v = led(Button::BANK_BF);
-        sawOn = sawOn || v == 2;
-        sawOff = sawOff || v == 0;
-        sawOther = sawOther || (v != 0 && v != 2);
+        CHECK_EQ(led(Button::BANK_BF), 4);
         CHECK_EQ(led(Button::BANK_AE), 0);
         CHECK_EQ(led(Button::BANK_CG), 0);
         CHECK_EQ(led(Button::BANK_DH), 0);
     }
-    CHECK(sawOn && sawOff && !sawOther);
     // A-D: fijo, sin parpadeo
     r.press(Button::BANK_CG);
     for (int k = 0; k < 15; ++k) {
         r.advanceMs(100);
         r.gb.pumpUi();
-        CHECK_EQ(led(Button::BANK_CG), 2);
+        CHECK_EQ(led(Button::BANK_CG), 3);
     }
 }
 
@@ -7951,7 +7947,7 @@ TEST(m8_led_probe_shows_the_same_value_or_a_staircase_on_the_bank_buttons_and_cl
     CHECK(r.attach());
     auto led = [&](Button b) { return std::max(0, r.lastLed(static_cast<int>(b))); };
     r.gb.pumpUi();
-    CHECK_EQ(led(Button::BANK_AE), 2);
+    CHECK_EQ(led(Button::BANK_AE), 3);
     r.gb.setLedProbe(5);
     r.gb.pumpUi();
     CHECK_EQ(led(Button::BANK_AE), 5);
@@ -7976,7 +7972,7 @@ TEST(m8_led_probe_shows_the_same_value_or_a_staircase_on_the_bank_buttons_and_cl
     CHECK_EQ(led(Button::BANK_AE), 127);
     r.gb.clearLedProbe();  // vuelve la logica normal: banco A encendido, el resto apagado
     r.gb.pumpUi();
-    CHECK_EQ(led(Button::BANK_AE), 2);
+    CHECK_EQ(led(Button::BANK_AE), 3);
     CHECK_EQ(led(Button::BANK_BF), 0);
     CHECK_EQ(led(Button::BANK_CG), 0);
     CHECK_EQ(led(Button::BANK_DH), 0);
@@ -8198,6 +8194,223 @@ TEST(m8_beat_fx_lcd_page_indicator_looper_line_and_page2_grid) {
     b.bfPage = 1;
     CHECK(!(a == b));  // el cambio de pagina fuerza el redibujado
     CHECK_EQ(p2.toLcdMessages().size(), static_cast<size_t>(6));
+}
+
+
+// ---------------------------------------------------------------------------
+// M7.1: creditos, arranque y salvapantallas
+// ---------------------------------------------------------------------------
+namespace {
+int countNoteOns(const Rig& r) {
+    int n = 0;
+    for (const auto& h : r.hits)
+        if (h.kind == Engine::HookKind::NoteOn) ++n;
+    return n;
+}
+// Dos tonos exactos, 6 mensajes SysEx dentro del limite y PNG por debajo del tope de las otras paginas.
+void checkTwoToneSmall(const Framebuffer& fb, size_t tones = 2) {
+    const auto msgs = fb.toLcdMessages();
+    CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+    std::size_t png = 0;
+    for (const auto& s : msgs) {
+        CHECK(s.size() <= kLcdMaxSysexSafe);
+        const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+        if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+    }
+    CHECK(png < 2400);
+    std::vector<std::array<std::uint8_t, 3>> colors;
+    for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
+        const std::array<std::uint8_t, 3> c3{fb.data()[i * 3], fb.data()[i * 3 + 1], fb.data()[i * 3 + 2]};
+        if (std::find(colors.begin(), colors.end(), c3) == colors.end()) colors.push_back(c3);
+    }
+    CHECK_EQ(colors.size(), tones);
+}
+}  // namespace
+
+TEST(m71_logo_has_the_expected_size_and_is_not_empty) {
+    CHECK_EQ(app::logo::kW, 82);
+    CHECK_EQ(app::logo::kH, 12);
+    int lit = 0;
+    for (int y = 0; y < app::logo::kH; ++y) {
+        CHECK_EQ(std::strlen(app::logo::kRows[y]), static_cast<size_t>(app::logo::kW));
+        for (int x = 0; x < app::logo::kW; ++x) {
+            const char ch = app::logo::kRows[y][x];
+            CHECK(ch == '#' || ch == '.');
+            lit += ch == '#' ? 1 : 0;
+        }
+    }
+    CHECK(lit > 100);
+    CHECK_EQ(lit, app::logo::litCount());
+    CHECK(app::logo::kW <= 160 && app::logo::kH <= 80);
+    // el orden de aparicion es una permutacion de los pixeles encendidos
+    std::vector<int> seen(static_cast<size_t>(lit), 0);
+    for (int v : app::logo::revealRank())
+        if (v >= 0) ++seen[static_cast<size_t>(v)];
+    for (int c : seen) CHECK_EQ(c, 1);
+}
+
+TEST(m71_lcd_intro_about_and_saver_frames_are_two_tone_and_small) {
+    for (int pal = 0; pal < 3; ++pal) {
+        for (int pm : {0, 350, 700, 1000}) {
+            Framebuffer fb;
+            app::lcdc::drawIntro(fb, pal, pm);
+            checkTwoToneSmall(fb, pm == 0 ? 1 : 2);  // al empezar solo hay fondo
+        }
+        app::lcdc::Model m;
+        m.palette = pal;
+        m.about = true;
+        Framebuffer a;
+        app::lcdc::draw(a, m);
+        checkTwoToneSmall(a);
+        app::lcdc::SaverState s;
+        for (int i = 0; i < 400; ++i) {
+            s.step();
+            if (i % 97 == 0) {
+                Framebuffer fb;
+                app::lcdc::drawSaver(fb, pal, s);
+                checkTwoToneSmall(fb);
+            }
+        }
+    }
+    // el arranque empieza vacio y acaba con todo el logo
+    Framebuffer f0, f1;
+    app::lcdc::drawIntro(f0, 0, 0);
+    app::lcdc::drawIntro(f1, 0, 1000);
+    CHECK(std::memcmp(f0.data(), f1.data(), static_cast<size_t>(kLcdWidth * kLcdHeight * 3)) != 0);
+}
+
+TEST(m71_saver_bounces_inside_the_screen_inverts_on_each_bounce_and_blinks_in_a_corner) {
+    app::lcdc::SaverState s;
+    int bounces = 0;
+    bool prevInv = s.inverted;
+    bool sawBlink = false;
+    for (int i = 0; i < 20000; ++i) {
+        s.step();
+        CHECK(s.x >= 0 && s.x <= app::lcdc::SaverState::kMaxX);
+        CHECK(s.y >= 0 && s.y <= app::lcdc::SaverState::kMaxY);
+        if (s.inverted != prevInv) ++bounces;
+        prevInv = s.inverted;
+        sawBlink = sawBlink || s.blink > 0;
+    }
+    CHECK(bounces > 10);
+    // una esquina exacta dispara el parpadeo
+    app::lcdc::SaverState c;
+    c.x = app::lcdc::SaverState::kMaxX - 1;
+    c.y = app::lcdc::SaverState::kMaxY - 1;
+    c.dx = c.dy = 1;
+    c.step();
+    CHECK(c.blink > 0);
+    CHECK(sawBlink || c.blink > 0);
+}
+
+TEST(m71_about_in_settings_opens_with_the_jog_and_any_button_returns_without_acting) {
+    Rig r;
+    CHECK(r.attach());
+    r.down(Button::MODE);
+    r.padHit(15, 100);  // pad 16 = AJUSTES
+    r.up(Button::MODE);
+    CHECK(r.gb.page().mode == Mode::Settings);
+    const auto pg = r.gb.page();
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(1));
+    CHECK_EQ(pg.fields[0].id, std::string("about"));
+    r.press(Button::JOG_PRESS);  // abre los creditos
+    r.advanceMs(150);
+    r.gb.pumpUi();
+    const int n = lcdSysexCount(r);
+    r.press(Button::PLAY);  // vuelve y no arranca el transporte
+    r.render(2);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    r.advanceMs(150);
+    r.gb.pumpUi();
+    CHECK(lcdSysexCount(r) > n);  // la pagina se repinta
+    r.press(Button::PLAY);  // ya sin creditos: actua
+    r.render(2);
+    CHECK(r.gb.status().transport != Transport::Stopped);
+}
+
+TEST(m71_startup_animation_draws_progressively_and_any_input_skips_it) {
+    Rig r;
+    CHECK(r.attach());
+    CHECK_EQ(lcdSysexCount(r), 6);  // el primer frame del arranque
+    r.advanceMs(400);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), 12);  // un frame mas
+    r.advanceMs(400);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), 18);
+    // una entrada salta la animacion (y se procesa con normalidad: el pad suena)
+    r.padHit(0, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOns(r), 1);
+    r.advanceMs(120);
+    r.gb.pumpUi();
+    const int n = lcdSysexCount(r);
+    CHECK(n > 18);  // paso a la pagina
+    r.advanceMs(70);
+    r.gb.pumpUi();
+    CHECK(lcdSysexCount(r) - n <= 6);  // sin mas frames de animacion
+    // sin entradas, a los 1,5 s termina sola
+    Rig q;
+    CHECK(q.attach());
+    q.advanceMs(1600);
+    q.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(q), 12);
+}
+
+TEST(m71_idle_screensaver_after_5_minutes_wakes_without_acting_and_user_activity_resets_it) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.advanceMs(1600);
+    r.gb.pumpUi();
+    r.advanceMs(297 * 1000);  // 298,6 s desde que se conecto
+    r.gb.pumpUi();
+    CHECK(!r.gb.status().saverActive);
+    CHECK(r.gb.status().idleMs >= 297000);
+    r.advanceMs(2000);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().saverActive);
+    // el logo rebota: cada 100 ms un frame nuevo
+    const int n0 = lcdSysexCount(r);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n0 + 6);
+    r.advanceMs(100);
+    r.gb.pumpUi();
+    CHECK_EQ(lcdSysexCount(r), n0 + 12);
+    // la primera entrada solo despierta: ni suena ni cambia el estado
+    const std::uint32_t seq = r.gb.status().inputSeq;
+    r.padHit(3, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOns(r), 0);
+    CHECK(!r.gb.status().saverActive);
+    CHECK(r.gb.status().inputSeq > seq);
+    r.advanceMs(120);
+    r.gb.pumpUi();
+    const int n1 = lcdSysexCount(r);
+    CHECK(n1 > n0 + 12);  // se repinta la pagina
+    r.padHit(3, 100);  // la siguiente ya suena
+    r.render(2);
+    CHECK_EQ(countNoteOns(r), 1);
+    // un boton tambien solo despierta
+    r.advanceMs(301 * 1000);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().saverActive);
+    r.press(Button::PLAY);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    // userActivity() (toques en la tablet) reinicia la cuenta y quita el salvapantallas
+    r.advanceMs(250 * 1000);
+    r.gb.userActivity();
+    r.advanceMs(250 * 1000);
+    r.gb.pumpUi();
+    CHECK(!r.gb.status().saverActive);
+    r.advanceMs(60 * 1000);
+    r.gb.pumpUi();
+    CHECK(r.gb.status().saverActive);
+    r.gb.userActivity();
+    CHECK(!r.gb.status().saverActive);
+    r.gb.pumpUi();
+    CHECK(!r.gb.status().saverActive);
 }
 
 

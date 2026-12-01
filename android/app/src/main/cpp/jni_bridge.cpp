@@ -968,6 +968,11 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbe(JNIEnv*, job
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->setLedProbe(value, staircase == JNI_TRUE);
 }
+// Toque en la tablet (reposo, M7.1): reinicia la cuenta de 5 min del MK2 y quita su salvapantallas.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_userActivity(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->userActivity();
+}
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_ledProbeOff(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->clearLedProbe();
@@ -1060,6 +1065,9 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
     j += std::string(",\"clip\":") + jsonBool(s.clip);
     j += std::string(",\"audioOk\":") + jsonBool(s.audioOk);
     j += std::string(",\"controllerConnected\":") + jsonBool(s.controllerConnected);
+    j += ",\"inputSeq\":" + std::to_string(s.inputSeq);
+    j += ",\"idleMs\":" + std::to_string(s.idleMs);
+    j += std::string(",\"saverActive\":") + jsonBool(s.saverActive);
     j += ",\"message\":" + jsonStr(s.message);
 
     const mk2::app::PageView pg = g.gb->page();

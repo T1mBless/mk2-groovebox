@@ -248,6 +248,8 @@ object NativeBridge {
     external fun ledProbe(value: Int, staircase: Boolean)
     /** Apaga el probador: vuelven los LEDs de banco normales. */
     external fun ledProbeOff()
+    /** Toque en la tablet: reinicia el reposo del MK2 y quita su salvapantallas (la UI lo limita a 1 por segundo). */
+    external fun userActivity()
     /** 0 OFF, 1 1/16, 2 1/8, 3 1/4, 4 BAR. */
     external fun beatFxSetQuant(index: Int)
     external fun beatFxSetLatch(on: Boolean)

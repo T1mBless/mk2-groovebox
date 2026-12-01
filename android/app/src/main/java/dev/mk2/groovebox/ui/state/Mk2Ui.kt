@@ -82,6 +82,14 @@ class Mk2Ui(
 
     fun openMenu(m: UiMenu) { menu = m }
 
+    /** Ventana ACERCA DE (logo, autor, enlaces); la pinta AboutDialog en la raiz, tambien sobre DIAG. */
+    var aboutOpen by mutableStateOf(false)
+        private set
+
+    fun openAbout() { menu = UiMenu.NONE; aboutOpen = true }
+
+    fun closeAbout() { aboutOpen = false }
+
     fun closeMenus() { if (menu != UiMenu.NONE) menu = UiMenu.NONE }
 
     /** Marco (en ventana) del LCD principal visible; los menús se colocan sobre él dejando libre la fila de etiquetas F. */

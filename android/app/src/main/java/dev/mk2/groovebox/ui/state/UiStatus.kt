@@ -64,6 +64,8 @@ data class UiStatus(
     val redoAvailable: Boolean = false,
     /** 0 verde, 1 ámbar, 2 azul, -1 si no se informa. */
     val lcdPalette: Int = -1,
+    /** Contador de entradas recibidas del MK2 (reposo: un cambio = actividad en el controlador). */
+    val inputSeq: Long = 0,
     /** Bloque `machine` (preset del modo MACHINE); null si el núcleo no lo informa. */
     val machine: MachineInfo? = null,
     /** Bloque `sampleEdit` (modo SAMPLE); null si el núcleo no lo informa. */
@@ -886,6 +888,7 @@ fun parseUiStatus(json: String): ParsedStatus = try {
             redoDepth = o.optInt("redoDepth", 0).coerceAtLeast(0),
             redoAvailable = o.optBoolean("redoAvailable"),
             lcdPalette = o.optInt("lcdPalette", -1),
+            inputSeq = o.optLong("inputSeq", 0),
             machine = parseMachine(o.optJSONObject("machine")),
             sampleEdit = parseSampleEdit(o.optJSONObject("sampleEdit")),
             recIn = parseRecIn(o.optJSONObject("recIn")),

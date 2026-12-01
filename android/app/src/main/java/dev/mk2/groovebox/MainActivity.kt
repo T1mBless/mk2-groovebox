@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -21,6 +23,7 @@ import dev.mk2.groovebox.library.LibraryManager
 import dev.mk2.groovebox.ui.Mk2App
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.NativeBackend
+import dev.mk2.groovebox.ui.state.ScreenSaver
 
 class MainActivity : ComponentActivity() {
     private val notifPermission =
@@ -81,8 +84,16 @@ class MainActivity : ComponentActivity() {
         c.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    // Reposo / salvapantallas (M7.1): cada toque reinicia la cuenta; con el salvapantallas activo, el toque se consume.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean =
+        if (ScreenSaver.filterTouch(ev)) true else super.dispatchTouchEvent(ev)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        if (ScreenSaver.filterKey()) true else super.dispatchKeyEvent(event)
+
     override fun onStart() {
         super.onStart()
+        ScreenSaver.markActivity()  // volver a primer plano no cuenta como tiempo de reposo
         AudioInputManager.publishPermission()  // se pudo cambiar en Ajustes mientras estaba en segundo plano
     }
 
