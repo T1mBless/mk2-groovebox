@@ -4674,6 +4674,7 @@ TEST(live_chop_hits_drop_markers_at_the_playhead_replace_and_keep_time_order) {
     CHECK_EQ(se.playhead, static_cast<std::int64_t>(-1));
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     // parado, un pad sin marcador avisa y no coloca nada
     r.gb.sampleLiveHit(3);
     r.gb.pumpUi();
@@ -4754,6 +4755,7 @@ TEST(live_chop_mk2_play_stop_and_pads_work_without_touching_the_transport_or_all
     r.gb.sampleChop("live", 8, 50, 1);
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     r.render(4);
     CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
     r.press(Button::PLAY);  // en SAMPLE + LIVE: lanza la preescucha, no el transporte
@@ -4854,6 +4856,7 @@ TEST(manual_chop_is_sequential_every_pad_hit_adds_a_cut_and_renumbers_and_undo_r
     r.gb.sliceClear();
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     CHECK_EQ(fieldValue(r, "snap"), std::string("OFF"));
     auto se = r.gb.status().sampleEdit;
     CHECK_EQ(se.slices.size(), static_cast<size_t>(1));  // la region 1 empieza en start desde el principio
@@ -4925,6 +4928,7 @@ TEST(live_chop_first_pad_claims_start_and_a_rehit_moves_it_to_the_playhead) {
     r.gb.sampleChop("live", 8, 50, 1);
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     r.gb.sampleLiveToggle();
     r.render(1);
     liveRenderTo(r, 10000);
@@ -5020,6 +5024,7 @@ TEST(live_chop_snap_moves_the_marker_to_the_onset_in_the_window_or_to_a_zero_cro
     r.gb.sampleChop("live", 8, 50, 1);
     CHECK(r.gb.status().sampleEdit.snap);  // por defecto ON
     r.gb.setPreviewLatencyMs(0.0);
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     r.gb.sampleLiveToggle();
     r.render(1);
     r.gb.sampleLiveHit(15);  // el primer pad reclama start
@@ -5041,6 +5046,7 @@ TEST(live_chop_snap_moves_the_marker_to_the_onset_in_the_window_or_to_a_zero_cro
     // con SNAP OFF el marcador queda donde estaba el cabezal
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     const int h3 = liveHit(r, 2, static_cast<int>(2.5 * kSeRate) + 882);
     se = r.gb.status().sampleEdit;
     CHECK_EQ(static_cast<int>(se.slices[3]), h3);
@@ -5059,6 +5065,7 @@ TEST(live_chop_undo_removes_the_last_marker_and_restores_a_replaced_one) {
     r.gb.sampleChop("live", 8, 50, 1);
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     CHECK(!r.gb.sampleLiveUndo());  // nada que deshacer
     r.gb.sampleLiveToggle();
     r.render(1);
@@ -5105,6 +5112,7 @@ TEST(live_chop_apply_sends_each_marker_to_its_pad_in_pads_and_new_modes_with_und
     r.gb.sampleChop("live", 8, 50, 1);
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     // sin marcadores no hay nada que aplicar
     CHECK(r.gb.sampleApply(-1, "pads"));
     r.gb.pumpUi();
@@ -5197,6 +5205,125 @@ TEST(live_chop_compensates_the_output_latency_so_the_marker_lands_where_it_was_h
     CHECK(playOn > playOff && playOff > 0);
 }
 
+// MPC: con la preescucha PARADA, en MANUAL / LIVE un pad la lanza desde su region y sigue hasta end (pads = THRU)
+TEST(thru_pads_start_the_play_through_from_the_pad_region_in_manual_and_live) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(200000));
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);
+    CHECK(r.gb.sampleChop("manual", 8, 50, 1));
+    r.gb.sliceClear();
+    r.gb.sliceAdd(30000);
+    r.gb.sliceAdd(60000);
+    CHECK_EQ(fieldValue(r, "pads"), std::string("THRU"));  // por defecto
+    CHECK(r.gb.status().sampleEdit.thru);
+    r.render(4);
+    // MANUAL parado: el pad 2 (slice 2 = desde 30000) lanza el play-through y NO se para al acabar su region
+    auto st = r.gb.engine().previewStartCount();
+    r.padHit(1, 100);
+    r.render(4);
+    CHECK_EQ(r.gb.engine().previewStartCount(), st + 1);
+    auto se = r.gb.status().sampleEdit;
+    CHECK(se.livePlaying);
+    CHECK(se.playhead >= 30000);
+    CHECK_EQ(se.sel, 1);
+    CHECK(r.gb.status().transport == Transport::Stopped);
+    r.render(160);  // pasa de 60000 (fin de la region 2) y sigue sonando hasta end
+    se = r.gb.status().sampleEdit;
+    CHECK(se.livePlaying);
+    CHECK(se.playhead > 60000);
+    // soltar el pad no para nada; con la barra sonando, cada golpe anade un corte
+    r.padHit(0, 100);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
+    r.press(Button::STOP);
+    r.render(40);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    // pad sin slice: aviso y no arranca
+    st = r.gb.engine().previewStartCount();
+    r.padHit(9, 100);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO SLICE 10"));
+    CHECK_EQ(r.gb.engine().previewStartCount(), st);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    // SHIFT + pad parado: solo su region (sin play-through)
+    r.down(Button::SHIFT);
+    r.padHit(1, 100);
+    r.up(Button::SHIFT);
+    r.render(2);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    CHECK(r.gb.engine().previewActive());
+    r.render(160);
+    CHECK(!r.gb.engine().previewActive());  // acabo con su region
+    // tablet: sampleAuditionSlice = solo la region
+    r.gb.sampleAuditionSlice(2);
+    r.render(2);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    CHECK(r.gb.engine().previewActive());
+    r.render(200);
+    // pads = SLICE: parado el pad solo audiciona su region (comportamiento anterior)
+    r.gb.adjustField(fieldIdx(r, "pads"), -1, false);
+    CHECK_EQ(fieldValue(r, "pads"), std::string("SLICE"));
+    CHECK(!r.gb.status().sampleEdit.thru);
+    r.padHit(1, 100);
+    r.render(2);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    CHECK(r.gb.engine().previewActive());
+    r.render(200);
+    r.gb.sampleSetThru(true);
+    CHECK_EQ(fieldValue(r, "pads"), std::string("THRU"));
+
+    // LIVE sin pads asignados: el primer pad reclama start Y lanza el play-through desde start
+    CHECK(r.gb.sampleChop("live", 8, 50, 1));
+    r.gb.sampleSetThru(true);
+    r.render(4);
+    CHECK_EQ(fieldValue(r, "pads"), std::string("THRU"));
+    r.padHit(3, 100);
+    r.render(4);
+    se = r.gb.status().sampleEdit;
+    CHECK(se.livePlaying);
+    CHECK_EQ(se.slicePad[0], 3);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK(se.playhead >= 0 && se.playhead < 20000);
+    // sonando: otro pad pone un corte en el cabezal
+    r.render(60);
+    r.padHit(9, 100);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(2));
+    CHECK_EQ(se.slicePad[1], 9);
+    const int m9 = static_cast<int>(se.slices[1]);
+    r.press(Button::STOP);
+    r.render(40);
+    // parado: un pad libre con otros asignados no hace nada
+    st = r.gb.engine().previewStartCount();
+    r.padHit(15, 100);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO SLICE 16"));
+    CHECK_EQ(r.gb.engine().previewStartCount(), st);
+    CHECK_EQ(r.gb.status().sampleEdit.liveCount, 2);
+    // parado: el pad 9 arranca el play-through desde su corte y sigue
+    r.padHit(9, 100);
+    r.render(4);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(r.gb.engine().previewStartCount(), st + 1);
+    CHECK(se.livePlaying);
+    CHECK(se.playhead >= m9);
+    r.render(200);
+    CHECK(r.gb.status().sampleEdit.playhead > m9 + 20000 || !r.gb.status().sampleEdit.livePlaying);
+    r.press(Button::STOP);
+    r.render(40);
+    // SHIFT + pad (LIVE): solo su region
+    r.down(Button::SHIFT);
+    r.padHit(3, 100);
+    r.up(Button::SHIFT);
+    r.render(2);
+    CHECK(!r.gb.status().sampleEdit.livePlaying);
+    CHECK(r.gb.engine().previewActive());
+    // EQUAL no tiene el campo pads ni play-through
+    CHECK(r.gb.sampleChop("equal", 8, 50, 1));
+    CHECK_EQ(fieldValue(r, "pads"), std::string("<no existe>"));
+}
+
 TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     Rig r;
     seLoad(r, 5, synthRamp(80000));
@@ -5208,7 +5335,7 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     CHECK(r.gb.sampleChop("trans", 4, 50, 1));
     CHECK(r.gb.sampleChop("manual", 4, 50, 1));
     CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("manual"));
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(15));  // MANUAL muestra snap (corte secuencial)
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(16));  // MANUAL muestra snap (corte secuencial)
     CHECK_EQ(fieldValue(r, "snap"), std::string("ON"));
     r.gb.sliceAdd(20000);
     r.gb.sliceAdd(40000);
@@ -5217,7 +5344,7 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     r.gb.adjustField(fieldIdx(r, "chop"), 1, false);
     CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
     const auto livePg = r.gb.page();
-    CHECK_EQ(livePg.fields.size(), static_cast<size_t>(15));
+    CHECK_EQ(livePg.fields.size(), static_cast<size_t>(16));
     CHECK_EQ(livePg.fields[static_cast<size_t>(fieldIdx(r, "chop")) + 1].id, std::string("snap"));
     CHECK_EQ(fieldValue(r, "snap"), std::string("ON"));
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
@@ -5252,7 +5379,7 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
     CHECK(se.slicePad.empty());
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(15));
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(16));
     CHECK(r.gb.sampleChop("equal", 8, 50, 1));
     CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(14));
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
@@ -5266,6 +5393,7 @@ TEST(live_chop_pads_light_with_the_sample_hue_and_the_lcd_shows_markers_and_play
     r.gb.sampleChop("live", 8, 50, 1);
     r.gb.sampleSetSnap(false);
     r.gb.setPreviewLatencyMs(0.0);  // sin compensacion: marcador == cabezal
+    r.gb.sampleSetThru(false);  // comportamiento SLICE: parado, el pad solo audiciona
     r.gb.sampleLiveToggle();
     r.render(1);
     liveHit(r, 4, 20000);

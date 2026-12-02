@@ -79,6 +79,8 @@ interface Mk2Backend {
     fun sampleLiveHit(pad: Int)
     fun sampleLiveUndo()
     fun sampleSetSnap(on: Boolean)
+    fun sampleSetThru(on: Boolean)
+    fun sampleAuditionSlice(index: Int)
     /** Picos 0..1 de [fromFrame, toFrame) en [buckets] bloques. */
     fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
 
@@ -216,6 +218,8 @@ object NativeBackend : Mk2Backend {
     override fun sampleLiveHit(pad: Int) { NativeBridge.sampleLiveHit(pad) }
     override fun sampleLiveUndo() { NativeBridge.sampleLiveUndo() }
     override fun sampleSetSnap(on: Boolean) { NativeBridge.sampleSetSnap(on) }
+    override fun sampleSetThru(on: Boolean) { NativeBridge.sampleSetThru(on) }
+    override fun sampleAuditionSlice(index: Int) { NativeBridge.sampleAuditionSlice(index) }
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
         NativeBridge.slotPeaksRange(slot, fromFrame, toFrame, buckets)
     override fun recArm() { NativeBridge.recArm() }
@@ -334,6 +338,8 @@ object FakeBackend : Mk2Backend {
     override fun sampleLiveHit(pad: Int) {}
     override fun sampleLiveUndo() {}
     override fun sampleSetSnap(on: Boolean) {}
+    override fun sampleSetThru(on: Boolean) {}
+    override fun sampleAuditionSlice(index: Int) {}
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
         FakeData.rangePeaks(fromFrame, toFrame, buckets, FakeData.SAMPLE_FRAMES)
     override fun recArm() {}

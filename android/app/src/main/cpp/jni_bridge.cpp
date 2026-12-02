@@ -606,6 +606,17 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleLiveUndo(JNIEnv
     if (g.gb) g.gb->sampleLiveUndo();
 }
 
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetThru(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetThru(on != JNI_FALSE);
+}
+
+// Como sampleAudition pero SOLO la region (sin play-through); en LIVE index = pad 0..15.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleAuditionSlice(JNIEnv*, jobject, jint index) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleAuditionSlice(index);
+}
+
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetSnap(JNIEnv*, jobject, jboolean on) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->sampleSetSnap(on != JNI_FALSE);
@@ -1317,6 +1328,7 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             j += std::string(",\"cropUndo\":") + jsonBool(e.cropUndo);
             j += std::string(",\"applyUndo\":") + jsonBool(e.applyUndo);
             j += std::string(",\"snap\":") + jsonBool(e.snap);
+            j += std::string(",\"thru\":") + jsonBool(e.thru);
             j += ",\"slicePad\":[";
             for (size_t i = 0; i < e.slicePad.size(); ++i) j += (i ? "," : "") + std::to_string(e.slicePad[i]);
             j += "],\"liveCount\":" + std::to_string(e.liveCount);

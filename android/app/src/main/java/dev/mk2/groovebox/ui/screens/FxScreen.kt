@@ -51,12 +51,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.ui.components.DragControl
 import dev.mk2.groovebox.ui.components.FaderCurve
+import dev.mk2.groovebox.ui.components.Knob
 import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.LcdChoice
 import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
+import dev.mk2.groovebox.ui.components.LedMeter
 import dev.mk2.groovebox.ui.components.MeterBar
+import dev.mk2.groovebox.ui.components.MeterKind
 import dev.mk2.groovebox.ui.components.MetersEffect
 import dev.mk2.groovebox.ui.components.StereoMeter
 import dev.mk2.groovebox.ui.components.slotLabel
@@ -172,12 +175,10 @@ private fun FxBody(ui: Mk2Ui, mixer: MixerInfo, sel: FxSelInfo) {
                             VolRow(ui, mixer, sel.vol, chain, Modifier.weight(1f).fillMaxHeight(), compact = true)
                         }
                     } else if (cur.type == "limit") {
-                        LimitView(ui, chain, slot, cur, Modifier.fillMaxWidth().weight(1f))
-                        MixRow(ui, chain, slot, cur, Modifier.fillMaxWidth().weight(0.7f).heightIn(min = 44.dp, max = 84.dp))
-                        VolRow(ui, mixer, sel.vol, chain, Modifier.fillMaxWidth().weight(0.7f).heightIn(min = 44.dp, max = 84.dp))
+                        LimitView(ui, chain, slot, cur, Modifier.fillMaxWidth().weight(4f))
+                        VolRow(ui, mixer, sel.vol, chain, Modifier.fillMaxWidth().weight(1f).heightIn(min = 44.dp, max = 84.dp))
                     } else {
                         GenericParams(ui, chain, slot, cur, Modifier.fillMaxWidth().weight(4f))
-                        MixRow(ui, chain, slot, cur, Modifier.fillMaxWidth().weight(1f).heightIn(min = 44.dp, max = 84.dp))
                         VolRow(ui, mixer, sel.vol, chain, Modifier.fillMaxWidth().weight(1f).heightIn(min = 44.dp, max = 84.dp))
                     }
                 }
@@ -311,9 +312,9 @@ private fun MixRow(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modifier: M
 }
 
 /**
- * Tipos genéricos: 4 controles de la página activa con sus índices reales (`fx.storedAt((page - 1) * 4 + i)`) y, si el tipo tiene
- * más de 4 parámetros (COMP), el selector P1..PN que manda `fxSetPage`. La página mostrada es la pedida aquí hasta que
- * el núcleo la confirma (máx. 800 ms). Si el tipo es COMP, a la derecha del selector se ve la GR en dB.
+ * Tipos genéricos: 4 knobs de la página activa con sus índices reales (`fx.storedAt((page - 1) * 4 + i)`) más el knob MIX
+ * y, si el tipo tiene más de 4 parámetros (COMP), el selector P1..PN que manda `fxSetPage`. La página mostrada es la
+ * pedida aquí hasta que el núcleo la confirma (máx. 800 ms). El COMP lleva a la derecha el medidor de GR en vivo.
  */
 @Composable
 private fun GenericParams(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modifier: Modifier) {
@@ -324,79 +325,78 @@ private fun GenericParams(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modi
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (fx.pages > 1) {
             Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                LcdText("PAGINA", Modifier.width(190.dp), size = 28.sp)
+                LcdText("PAGINA", Modifier.width(150.dp), size = 28.sp)
                 for (pg in 1..fx.pages) {
                     LcdChoice("P$pg", page == pg, { pendingPage = pg; ui.cmd { fxSetPage(chain, slot, pg) } }, Modifier.width(84.dp), size = 26.sp)
                 }
-                Box(Modifier.weight(1f))
-                if (fx.type == "comp") {
-                    LcdText("GR " + String.format(Locale.US, "%.1f", fx.gr) + " dB", size = 28.sp)
-                }
             }
         }
-        for (i in 0 until 4) {
-            val slotPos = (page - 1) * 4 + i  // posición de presentación; `idx` es el índice almacenado (COMP: THR RATIO ATK REL | GAIN KNEE)
-            val idx = fx.storedAt(slotPos)
-            val rowMod = Modifier.fillMaxWidth().weight(1f).heightIn(min = 44.dp, max = 84.dp)
-            if (slotPos >= fx.count) {
-                Box(rowMod)
-                continue
-            }
-            key(idx) {
-                if (fx.steps.getOrElse(idx) { 0 } > 1) {
-                    StepRow(ui, chain, slot, idx, fx, rowMod)
+        Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (i in 0 until 4) {
+                val slotPos = (page - 1) * 4 + i  // posición de presentación; `idx` es el índice almacenado (COMP: THR RATIO ATK REL | GAIN KNEE)
+                val idx = fx.storedAt(slotPos)
+                val cell = Modifier.weight(1f).fillMaxHeight()
+                if (slotPos >= fx.count) {
+                    Box(cell)
                 } else {
-                    ParamRow(
-                        fx.pn.getOrElse(idx) { "" }.ifEmpty { "P${idx + 1}" }, fx.p.getOrElse(idx) { 0.5f }, { fx.pv.getOrElse(idx) { "" } },
-                        absentDefault = null, onSend = { v -> ui.cmd { fxSetParam(chain, slot, idx, v) } }, modifier = rowMod,
-                    )
+                    key(idx) { ParamKnob(ui, chain, slot, idx, fx, cell) }
                 }
             }
+            MixKnob(ui, chain, slot, fx, Modifier.weight(1f).fillMaxHeight())
+            if (fx.type == "comp") GrMeter(fx.gr, Modifier.width(GR_COL_WIDTH).fillMaxHeight())
         }
     }
 }
 
-/** Escala del medidor de GR en dB (el LIMIT puede recortar hasta ~18 dB con GAIN al máximo). */
-private const val GR_RANGE_DB = 18f
+private val GR_COL_WIDTH = 84.dp
 
-/** LIMIT: GAIN, CEIL y RELEASE grandes (p0..p2) y el medidor de GR en vivo a la derecha. */
+/** Knob de un parámetro del procesador: continuo (texto `pv` del núcleo) o escalonado (ajuste a pasos, texto de la etiqueta). */
+@Composable
+private fun ParamKnob(ui: Mk2Ui, chain: Int, slot: Int, idx: Int, fx: FxSlotInfo, modifier: Modifier, fallback: String = "P${idx + 1}") {
+    val name = fx.pn.getOrElse(idx) { "" }.ifEmpty { fallback }
+    val n = fx.steps.getOrElse(idx) { 0 }
+    val send: (Float) -> Unit = { v -> ui.cmd { fxSetParam(chain, slot, idx, v) } }
+    if (n > 1) {
+        val labels = remember(fx.type, idx, n, fx.pl) { stepLabels(fx.type, idx, n, fx.pl.getOrElse(idx) { emptyList() }) }
+        Knob(
+            name, fx.p.getOrElse(idx) { 0.5f }, send, modifier, steps = n,
+            textFor = { f -> labels[(f * (n - 1)).roundToInt().coerceIn(0, n - 1)] },
+        )
+    } else {
+        Knob(name, fx.p.getOrElse(idx) { 0.5f }, send, modifier, valueText = fx.pv.getOrElse(idx) { "" })
+    }
+}
+
+/** Knob MIX (índice 32 de `fxSetParam`). */
+@Composable
+private fun MixKnob(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modifier: Modifier) {
+    Knob(
+        "MIX", fx.mix, { v -> ui.cmd { fxSetParam(chain, slot, MIX_INDEX, v) } }, modifier,
+        textFor = { f -> String.format(Locale.US, "%d%%", (f * 100f).roundToInt()) },
+    )
+}
+
+/** LIMIT: knobs GAIN, CEIL y REL (p0..p2), MIX y el medidor de GR en vivo a la derecha. */
 @Composable
 private fun LimitView(ui: Mk2Ui, chain: Int, slot: Int, fx: FxSlotInfo, modifier: Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (idx in 0 until 3) {
-                key(idx) {
-                    ParamRow(
-                        fx.pn.getOrElse(idx) { "" }.ifEmpty { listOf("GAIN", "CEIL", "RELEASE")[idx] },
-                        fx.p.getOrElse(idx) { 0.5f }, { fx.pv.getOrElse(idx) { "" } }, absentDefault = null,
-                        onSend = { v -> ui.cmd { fxSetParam(chain, slot, idx, v) } },
-                        modifier = Modifier.fillMaxWidth().weight(1f).heightIn(min = 56.dp, max = 120.dp),
-                        textSize = 40.sp,
-                    )
-                }
-            }
+    val names = listOf("GAIN", "CEIL", "REL")
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (idx in 0 until 3) {
+            key(idx) { ParamKnob(ui, chain, slot, idx, fx, Modifier.weight(1f).fillMaxHeight(), fallback = names[idx]) }
         }
-        GrMeter(fx.gr, Modifier.width(96.dp).fillMaxHeight())
+        MixKnob(ui, chain, slot, fx, Modifier.weight(1f).fillMaxHeight())
+        GrMeter(fx.gr, Modifier.width(GR_COL_WIDTH).fillMaxHeight())
     }
 }
 
-/** Medidor de reducción de ganancia: barra que crece desde arriba, 0..[GR_RANGE_DB] dB, con marcas cada 3 dB. */
+/** Medidor de reducción de ganancia: barra LED con balística que crece desde arriba, 0..[GR_RANGE_DB] dB. */
 @Composable
 private fun GrMeter(gr: Float, modifier: Modifier) {
     val p = LocalLcdPalette.current
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        LcdText("GR", size = 28.sp)
-        Canvas(Modifier.weight(1f).width(44.dp).padding(vertical = 4.dp).border(2.dp, p.ink)) {
-            val frac = (gr / GR_RANGE_DB).coerceIn(0f, 1f)
-            drawRect(p.ink, Offset.Zero, Size(size.width, size.height * frac))
-            var db = 3f
-            while (db < GR_RANGE_DB) {
-                val y = size.height * db / GR_RANGE_DB
-                drawLine(p.ink.copy(alpha = 0.5f), Offset(size.width * 0.6f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
-                db += 3f
-            }
-        }
-        LcdText(if (gr < 0.05f) "0.0" else "-" + String.format(Locale.US, "%.1f", gr), size = 28.sp)
+        LcdText("GR", size = 26.sp)
+        LedMeter(MeterKind.GR, { gr }, Modifier.weight(1f).width(40.dp).padding(vertical = 4.dp).border(2.dp, p.ink))
+        LcdText(if (gr < 0.05f) "0.0" else "-" + String.format(Locale.US, "%.1f", gr), size = 26.sp)
     }
 }
 
@@ -697,42 +697,6 @@ private fun ParamRow(
             )
         }
     }
-}
-
-/** Fila de un parámetro escalonado: una casilla por paso (tocar = elegir); la elegida va en vídeo inverso. */
-@Composable
-private fun StepRow(ui: Mk2Ui, chain: Int, slot: Int, index: Int, fx: FxSlotInfo, modifier: Modifier) {
-    val n = fx.steps[index]
-    val fromCore = (fx.p[index] * (n - 1)).roundToInt().coerceIn(0, n - 1)
-    var local by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(fromCore) { local = null }
-    LaunchedEffect(local) { if (local != null) { delay(600); local = null } }
-    val sel = local ?: fromCore
-    val labels = remember(fx.type, index, n, fx.pl) { stepLabels(fx.type, index, n, fx.pl[index]) }
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        LcdText(fx.pn[index].ifEmpty { "P${index + 1}" }, Modifier.width(190.dp), size = 32.sp)
-        Row(Modifier.weight(1f).fillMaxHeight().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (s in 0 until n) {
-                StepCell(labels[s], s == sel, Modifier.weight(1f).fillMaxHeight()) {
-                    local = s
-                    val v = s / (n - 1).toFloat()
-                    ui.cmd { fxSetParam(chain, slot, index, v) }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StepCell(label: String, on: Boolean, modifier: Modifier, onTap: () -> Unit) {
-    val p = LocalLcdPalette.current
-    Box(
-        modifier
-            .border(2.dp, p.ink)
-            .then(if (on) Modifier.background(p.ink) else Modifier)
-            .pointerInput(Unit) { detectTapGestures(onPress = { onTap() }) },
-        contentAlignment = Alignment.Center,
-    ) { LcdText(label, inverse = on, size = if (label.length > 4) 22.sp else 28.sp) }
 }
 
 /**

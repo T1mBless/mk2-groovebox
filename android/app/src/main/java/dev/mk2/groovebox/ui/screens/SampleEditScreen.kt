@@ -185,6 +185,7 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                     Modifier.width(190.dp), inverse = info.livePlaying, size = 34.sp,
                 )
                 LcdChoice(if (info.snap) "SNAP ON" else "SNAP OFF", info.snap, { ui.cmd { sampleSetSnap(!info.snap) } }, Modifier.width(150.dp))
+                LcdChoice(if (info.thru) "THRU" else "SLICE", info.thru, { ui.cmd { sampleSetThru(!info.thru) } }, Modifier.width(100.dp))
                 LcdButton("DESHACER", { ui.cmd { sampleLiveUndo() } }, Modifier.width(150.dp), enabled = info.liveUndo, size = 24.sp)
                 LcdText("MARC ${info.liveCount}/16  TOCA LA ONDA", Modifier.padding(start = 6.dp), size = 22.sp)
             } else if (info.isManual) {
@@ -195,6 +196,7 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                 )
                 LcdButton("CHOP", { ui.cmd { sampleLiveHit(-1) } }, Modifier.width(150.dp), enabled = info.livePlaying, size = 34.sp)
                 LcdChoice(if (info.snap) "SNAP ON" else "SNAP OFF", info.snap, { ui.cmd { sampleSetSnap(!info.snap) } }, Modifier.width(140.dp))
+                LcdChoice(if (info.thru) "THRU" else "SLICE", info.thru, { ui.cmd { sampleSetThru(!info.thru) } }, Modifier.width(100.dp))
                 LcdButton("DESHACER", { ui.cmd { sampleLiveUndo() } }, Modifier.width(140.dp), enabled = info.liveUndo, size = 24.sp)
                 LcdText("CORTES ${info.slices.size}", Modifier.padding(start = 6.dp), size = 22.sp)
             } else {
@@ -704,7 +706,7 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
         val idx = if (sel !in 0 until n) (if (delta > 0) 0 else n - 1) else (sel + delta + n) % n
         // En LIVE el slice 0 es start (sin pad) y la audición se pide por pad
         val a = if (info != null && info.isLive) info.slicePad.getOrElse(idx) { -1 } else idx
-        ui.cmd { sampleSelectSlice(idx); if (a >= 0) sampleAudition(a) }
+        ui.cmd { sampleSelectSlice(idx); if (a >= 0) sampleAuditionSlice(a) }
     }
     FKeyRow(
         listOf(

@@ -497,8 +497,10 @@ inline void drawSample(Ctx& c, const Model& m) {
         if (chop == "LIVE") {
             x += seg(c, x, 53, "SN " + val(m, "snap"), focused(m, "snap"));
             x += seg(c, x, 53, "M" + std::to_string(m.seLiveCount), false);
+            x += seg(c, x, 53, val(m, "pads") == "THRU" ? "THRU" : "SLC", focused(m, "pads"));
         } else if (chop == "MANUAL") {
             x += seg(c, x, 53, "SN " + val(m, "snap"), focused(m, "snap"));
+            x += seg(c, x, 53, val(m, "pads") == "THRU" ? "THRU" : "SLC", focused(m, "pads"));
         } else {
             x += seg(c, x, 53, "N" + val(m, "count"), focused(m, "count"));
         }

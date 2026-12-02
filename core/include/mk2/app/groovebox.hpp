@@ -186,6 +186,7 @@ struct SampleEditStatus {
     // primer elemento es start (sin pad: -1); slicePad es paralelo a slices (pad 0..15 del banco).
     std::vector<int> slicePad;
     bool snap = true;                    // ajuste de cada golpe al transitorio
+    bool thru = true;                    // MANUAL / LIVE: pad parado = play desde su region hasta end (false = solo su region)
     int liveCount = 0;                   // marcadores colocados
     bool livePlaying = false;            // suena la preescucha LIVE
     std::int64_t playhead = -1;          // cabezal de la preescucha, en frames del sample (-1 = parada)
@@ -660,6 +661,11 @@ public:
     void sampleLiveHit(int pad);
     bool sampleLiveUndo();
     void sampleSetSnap(bool on);
+    //   sampleSetThru: campo `pads` (MANUAL / LIVE): true = THRU (un pad con la preescucha parada la lanza desde su
+    //                  region y sigue hasta end, como MPC), false = SLICE (solo suena su region).
+    //   sampleAuditionSlice: como sampleAudition(index) pero SIEMPRE solo esa region (no lanza el play-through).
+    void sampleSetThru(bool on);
+    void sampleAuditionSlice(int index);
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
     // Todo es asincrono: las llamadas encolan trabajo para el hilo trabajador y vuelven. El resultado se lee en

@@ -180,19 +180,13 @@ fun DragControl(
 private const val SEND_MS = 30L
 private const val SETTLE_MS = 800L
 
-/** Medidor vertical de un canal: lee `ui.meters[index]` al dibujar (no recompone). 0 dB marcado al 75 %. */
+/**
+ * Medidor LED vertical de un canal con balística, retención de pico, clip y dither (ver [LedMeter]): lee `ui.meters[index]`
+ * en el bucle de fotogramas, no recompone. 0 dB marcado al 75 %.
+ */
 @Composable
 fun MeterBar(ui: Mk2Ui, index: Int, modifier: Modifier = Modifier) {
-    val p = LocalLcdPalette.current
-    Canvas(modifier) {
-        if (ui.meterTick.intValue < 0) return@Canvas // leído al dibujar: invalida solo este lienzo
-        val v = FaderCurve.meterPos(ui.meters.getOrElse(index) { 0f })
-        drawRect(p.ink.copy(alpha = 0.14f), Offset.Zero, size)
-        val h = size.height * v
-        drawRect(p.ink, Offset(0f, size.height - h), Size(size.width, h))
-        val y0 = size.height * (1f - FaderCurve.ZERO_POS)
-        drawLine(p.ink.copy(alpha = 0.9f), Offset(0f, y0), Offset(size.width, y0), strokeWidth = 1.dp.toPx())
-    }
+    LedMeter(MeterKind.LEVEL, { ui.meters.getOrElse(index) { 0f } }, modifier)
 }
 
 /** Dos medidores L/R pegados (índices [index] y [index] + 1 de `ui.meters`). */

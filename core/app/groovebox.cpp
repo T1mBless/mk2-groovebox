@@ -491,6 +491,8 @@ struct SeState {
     // 0..15 del banco, solo con chop == Live): el de start vale -1 hasta que el primer pad golpeado reclama esa region.
     std::vector<int> slicePad;
     bool snap = true;              // ajuste de cada golpe al transitorio / cruce por cero
+    bool thru = true;              // MANUAL / LIVE: un pad con la preescucha parada la lanza desde su region y sigue hasta end
+    std::int64_t liveFrom = 0;     // frame donde arranco la preescucha en curso
     bool liveOn = false;           // la preescucha de la region completa la lanzo LIVE y sigue sonando
     std::uint32_t liveStarts = 0;  // previewStartCount() al lanzarla (para saber si el audio ya la arranco)
     struct LiveHit {
@@ -3936,7 +3938,7 @@ struct Groovebox::Impl {
     }
     std::int64_t seLivePlayheadRawLocked() {
         if (!se.liveOn) return -1;
-        if (engine.previewStartCount() == se.liveStarts) return se.start;
+        if (engine.previewStartCount() == se.liveStarts) return se.liveFrom;
         const std::int64_t p = engine.previewPlayhead();
         if (p < 0 || !engine.previewActive()) {
             se.liveOn = false;
@@ -3945,7 +3947,7 @@ struct Groovebox::Impl {
         // Lo que el usuario OYE ahora: el cabezal de lectura menos la latencia de salida (en frames del sample; la
         // preescucha no cambia de tono, asi que ms * frecuencia del sample)
         const std::int64_t back = static_cast<std::int64_t>(std::llround(seLiveLatencyMsLocked() * 0.001 * (se.smp ? se.smp->sampleRate : 0)));
-        return std::max<std::int64_t>(p - back, se.start);
+        return std::max<std::int64_t>(p - back, se.liveFrom);
     }
     double seLiveLatencyMsLocked() const {
         const double l = liveLatMs.load();
@@ -3970,11 +3972,53 @@ struct Groovebox::Impl {
             say("EMPTY PAD");
             return;
         }
+        seLivePlayFromLocked(se.start);
+        say("PLAY");
+    }
+    // Lanza la preescucha desde `from` hasta end (no se para al acabar la region del pad) con cabezal.
+    void seLivePlayFromLocked(std::int64_t from) {
         const std::int64_t fr = seFramesLocked();
+        se.liveFrom = std::min(std::max(from, se.start), std::max<std::int64_t>(se.start, se.end - 1));
         se.liveStarts = engine.previewStartCount();
         se.liveOn = true;
-        engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(se.start), se.end >= fr ? 0u : static_cast<std::uint32_t>(se.end));
-        say("PLAY");
+        engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(se.liveFrom), se.end >= fr ? 0u : static_cast<std::uint32_t>(se.end));
+    }
+    // MANUAL / LIVE con la preescucha PARADA y pads = THRU (como MPC): el pad lanza la preescucha desde el inicio de su
+    // region y sigue hasta end (el cabezal se queda en marcha; STOP o PLAY la paran). Devuelve true si lo gestiona.
+    //  MANUAL: pad n con slice n -> desde su inicio.
+    //  LIVE: sin pads asignados el primero reclama start y arranca desde start; con pads, el asignado arranca desde
+    //        su corte; un pad libre no hace nada ("NO SLICE n").
+    bool seLiveThruLocked(int pad) {
+        if (!se.smp || (se.chop != SeChop::Live && se.chop != SeChop::Manual)) return false;
+        const std::string none = "NO SLICE " + std::to_string(pad + 1);
+        if (se.chop == SeChop::Manual) {
+            if (pad >= static_cast<int>(se.slices.size())) {
+                say(none);
+                return true;
+            }
+            seSelectLocked(pad);
+            seLivePlayFromLocked(se.slices[static_cast<size_t>(pad)]);
+            return true;
+        }
+        if (se.slicePad.size() != se.slices.size()) se.slicePad.assign(se.slices.size(), -1);
+        if (seLiveCountLocked() == 0 && !se.slices.empty()) {  // primer pad: reclama start y arranca
+            se.slicePad[0] = pad;
+            SeState::LiveHit h;
+            h.pad = pad;
+            h.kind = 1;
+            seLivePushHistLocked(h);
+            seSelectLocked(0);
+            seLivePlayFromLocked(se.slices[0]);
+            return true;
+        }
+        const int i = seLivePadAtLocked(pad);
+        if (i < 0) {
+            say(none);
+            return true;
+        }
+        seSelectLocked(i);
+        seLivePlayFromLocked(se.slices[static_cast<size_t>(i)]);
+        return true;
     }
     void seLivePushHistLocked(const SeState::LiveHit& h) {
         se.liveHist.push_back(h);
@@ -4164,7 +4208,7 @@ struct Groovebox::Impl {
     }
 
     // ---- Audicion por el canal de preescucha del Engine (no toca slots ni secuencia ni grabacion) ----
-    void seAuditionLocked(int index) {
+    void seAuditionLocked(int index, bool sliceOnly = false) {
         if (index == -2) {
             se.liveOn = false;
             engine.previewStop();
@@ -4176,6 +4220,7 @@ struct Groovebox::Impl {
             return;
         }
         if (index >= 0 && seLiveHitLocked(index)) return;  // MANUAL / LIVE con la preescucha sonando: el golpe corta
+        if (index >= 0 && !sliceOnly && se.thru && seLiveThruLocked(index)) return;  // parada + THRU: pad = play desde ahi
         if (se.chop == SeChop::Live && index >= 0) {  // LIVE: el indice es un pad del banco; parado = audiciona su region
             const int i = seLivePadAtLocked(index);
             if (i < 0) {
@@ -4198,7 +4243,7 @@ struct Groovebox::Impl {
         }
         engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(a), b >= fr ? 0u : static_cast<std::uint32_t>(b));
     }
-    void seAuditionPadLocked(int pad) { seAuditionLocked(pad); }
+    void seAuditionPadLocked(int pad, bool sliceOnly = false) { seAuditionLocked(pad, sliceOnly); }
 
     // ---- Apply / crop / undo ----
     bool seUndoAvailableLocked() {
@@ -4566,6 +4611,14 @@ struct Groovebox::Impl {
             x.enter = [this] { se.snap = !se.snap; };
             f.push_back(std::move(x));
         }
+        if (se.chop == SeChop::Live || se.chop == SeChop::Manual) {  // pad parado: THRU = play desde su region hasta end; SLICE = solo su region
+            Field x = mk("pads", "Pads", se.thru ? "THRU" : "SLICE");
+            x.adjust = [this](int d, Gran) { se.thru = d > 0; };
+            x.setDefault = [this] { se.thru = true; };
+            x.norm = [this](double v) { se.thru = v < 0.5; };
+            x.enter = [this] { se.thru = !se.thru; };
+            f.push_back(std::move(x));
+        }
         {
             Field x = mk("count", "Count", std::to_string(se.count));
             x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count + d * pick(g, 1, 1, 4), se.sens, se.bars); };
@@ -4661,6 +4714,7 @@ struct Groovebox::Impl {
         o.busy = seBusyLocked();
         o.applyUndo = se.applyUndo.valid;
         o.snap = se.snap;
+        o.thru = se.thru;
         o.playhead = seLivePlayheadLocked();  // PLAY de la pagina SAMPLE: vale en cualquier troceo
         o.livePlaying = o.playhead >= 0;
         o.liveUndo = !se.liveHist.empty();
@@ -5444,7 +5498,7 @@ struct Groovebox::Impl {
             return false;
         }
         if (ctl.mode == Mode::SampleEdit) {  // SAMPLE: los pads tocan los slices (preescucha); no suenan ni se graban
-            seAuditionPadLocked(p);
+            seAuditionPadLocked(p, shift.load());  // SHIFT + pad: audiciona solo su slice (comprobacion rapida)
             return false;
         }
         if (ctl.mode == Mode::Browse &&
@@ -8358,6 +8412,14 @@ Groovebox::~Groovebox() = default;
 
 void Groovebox::prepareAudio(int sampleRate, int maxBlockFrames, double outputLatencyMs) {
     p_->prepareAudio(sampleRate, maxBlockFrames, outputLatencyMs);
+}
+void Groovebox::sampleAuditionSlice(int index) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seAuditionLocked(index, true);
+}
+void Groovebox::sampleSetThru(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->se.thru = on;
 }
 void Groovebox::setPreviewLatencyMs(double ms) { p_->liveLatMs = ms; }
 void Groovebox::setOutputLatencyMs(double ms) {

@@ -146,6 +146,10 @@ object NativeBridge {
     external fun sampleLiveUndo()
     /** Ajuste de cada golpe al transitorio / cruce por cero (por defecto true). */
     external fun sampleSetSnap(on: Boolean)
+    /** MANUAL / LIVE: true = THRU (pad parado = play desde su region hasta end), false = SLICE (solo su region). */
+    external fun sampleSetThru(on: Boolean)
+    /** Como sampleAudition pero solo esa region, sin play-through (en LIVE index = pad 0..15). */
+    external fun sampleAuditionSlice(index: Int)
     /** Picos absolutos 0..1 por bucket de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo. */
     external fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray
 
