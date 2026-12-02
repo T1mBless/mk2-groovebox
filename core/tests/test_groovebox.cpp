@@ -4936,6 +4936,105 @@ TEST(manual_chop_is_sequential_free_pads_add_cuts_assigned_pads_jump_and_undo_re
     CHECK(r.gb.sampleChop("manual", 8, 50, 1));
 }
 
+// MANUAL / LIVE: START y END editan el slice del ultimo pad golpeado (cortes enlazados); EQUAL sigue con la region
+TEST(sample_start_end_edit_the_selected_chop_in_manual_and_live) {
+    auto label = [](Rig& r, const char* id) {
+        for (const auto& f : r.gb.page().fields)
+            if (f.id == id) return f.label;
+        return std::string("<no existe>");
+    };
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 5, synthRamp(200000));
+    CHECK(r.gb.sampleChop("manual", 8, 50, 1));
+    r.gb.sliceClear();
+    r.gb.sliceAdd(50000);
+    r.gb.sliceAdd(100000);
+    r.gb.sampleSetThru(false);
+    r.render(4);
+    r.padHit(1, 100);  // selecciona el slice 2 (50000..100000)
+    r.render(2);
+    CHECK_EQ(r.gb.status().sampleEdit.sel, 1);
+    r.press(Button::SAMPLE_START);
+    CHECK_EQ(focusId(r), std::string("start"));
+    CHECK_EQ(label(r, "start"), std::string("Start 2"));
+    CHECK(std::abs(num(fieldValue(r, "start")) - 50000.0 / kSeRate) < 0.0011);
+    r.jog(3);
+    auto se = r.gb.status().sampleEdit;
+    CHECK(se.slices[1] > 50000u);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK_EQ(se.start, static_cast<std::int64_t>(0));  // la region no se toca
+    CHECK_EQ(se.sel, 1);
+    CHECK_EQ(se.chop, std::string("manual"));
+    // End del slice 2 = inicio del 3 (enlazados); la region no cambia
+    r.press(Button::SAMPLE_END);
+    CHECK_EQ(label(r, "end"), std::string("End 2"));
+    r.jog(-3);
+    se = r.gb.status().sampleEdit;
+    CHECK(se.slices[2] < 100000u);
+    CHECK_EQ(se.end, static_cast<std::int64_t>(200000));
+    CHECK_EQ(se.sel, 1);
+    for (int i = 0; i < 40; ++i) r.jog(-60);  // no pasa por encima de su propio inicio
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK_EQ(se.slices[2], se.slices[1] + 1);
+    // slice 1: su Start es el de la region, pero no puede pisar el corte siguiente
+    r.padHit(0, 100);
+    r.render(2);
+    r.press(Button::SAMPLE_START);
+    CHECK_EQ(label(r, "start"), std::string("Start 1"));
+    for (int i = 0; i < 40; ++i) r.jog(60);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK_EQ(se.start + 1, static_cast<std::int64_t>(se.slices[1]));
+    CHECK_EQ(static_cast<std::int64_t>(se.slices[0]), se.start);
+    // ultimo slice: su End es el de la region, sin borrar cortes
+    r.padHit(2, 100);
+    r.render(2);
+    r.press(Button::SAMPLE_END);
+    for (int i = 0; i < 40; ++i) r.jog(-60);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
+    CHECK_EQ(se.end, static_cast<std::int64_t>(se.slices[2]) + 1);
+    // LIVE: el pad golpeado elige el slice por su pad, no por su posicion
+    CHECK(r.gb.sampleChop("live", 8, 50, 1));
+    r.gb.sampleSetSnap(false);
+    r.gb.setPreviewLatencyMs(0.0);
+    r.gb.sampleSetThru(false);
+    r.press(Button::SAMPLE_END);
+    for (int i = 0; i < 40; ++i) r.jog(60);  // region entera otra vez
+    r.gb.sampleLiveToggle();
+    r.render(1);
+    r.gb.sampleLiveHit(9);  // reclama start
+    const int h = liveHit(r, 4, 60000);
+    r.gb.sampleLiveToggle();
+    r.render(60);
+    r.padHit(4, 100);  // parado + SLICE: audiciona y selecciona la region del pad 5
+    r.render(2);
+    CHECK_EQ(r.gb.status().sampleEdit.sel, 1);
+    r.press(Button::SAMPLE_START);
+    CHECK_EQ(label(r, "start"), std::string("Start 2"));
+    r.jog(-2);
+    se = r.gb.status().sampleEdit;
+    CHECK(static_cast<int>(se.slices[1]) < h);
+    CHECK_EQ(se.slicePad[1], 4);
+    CHECK_EQ(se.chop, std::string("live"));
+    // EQUAL: Start / End siguen siendo la region (y se vuelve a trocear)
+    CHECK(r.gb.sampleChop("equal", 8, 50, 1));
+    settle(r);
+    r.padHit(3, 100);
+    r.render(2);
+    r.press(Button::SAMPLE_START);
+    CHECK_EQ(label(r, "start"), std::string("Start"));
+    const auto st0 = r.gb.status().sampleEdit.start;
+    r.jog(2);
+    se = r.gb.status().sampleEdit;
+    CHECK(se.start > st0);
+    CHECK_EQ(se.chop, std::string("equal"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(static_cast<std::int64_t>(se.slices[0]), se.start);
+}
+
 // LIVE: el primer pad golpeado reclama la region de start; volver a golpearlo salta a start (no lo mueve)
 TEST(live_chop_first_pad_claims_start_and_a_rehit_jumps_back_to_it) {
     Rig r;

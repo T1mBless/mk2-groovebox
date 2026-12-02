@@ -3851,6 +3851,69 @@ struct Groovebox::Impl {
             seRecomputeLocked(false);
         }
     }
+    // ---- Start / End del slice seleccionado (el ultimo pad golpeado, o el campo slice) ----
+    // En MANUAL / LIVE con cortes (2+ slices), los campos Start y End editan los bordes del slice seleccionado (cortes
+    // enlazados: mover el final de uno mueve el inicio del siguiente). El inicio del 1.º y el final del ultimo son la
+    // region entera, sin poder pasar por encima de otro corte. En EQUAL/TRANS/BPM los cortes salen de la region, asi
+    // que Start / End siguen siendo la region (y se vuelve a trocear); para retocar uno, pasar a MANUAL los conserva.
+    bool seChoppedLocked() const {
+        return se.smp && seFreeFormLocked() && se.slices.size() >= 2 && se.sel >= 0 && se.sel < static_cast<int>(se.slices.size());
+    }
+    bool seSelInnerStartLocked() const { return seChoppedLocked() && se.sel > 0; }
+    bool seSelInnerEndLocked() const { return seChoppedLocked() && se.sel + 1 < static_cast<int>(se.slices.size()); }
+    std::int64_t seSelStartLocked() const { return seSelInnerStartLocked() ? static_cast<std::int64_t>(se.slices[static_cast<size_t>(se.sel)]) : se.start; }
+    std::int64_t seSelEndLocked() const { return seSelInnerEndLocked() ? static_cast<std::int64_t>(se.slices[static_cast<size_t>(se.sel) + 1]) : se.end; }
+    // Rango valido del borde: Start entre el inicio del slice anterior y el final del propio; End entre el inicio
+    // propio y el final del siguiente. Sin trocear (o en el borde exterior de EQUAL/TRANS/BPM) = la region de siempre.
+    std::pair<std::int64_t, std::int64_t> seSelStartRangeLocked() const {
+        if (seSelInnerStartLocked()) return {static_cast<std::int64_t>(se.slices[static_cast<size_t>(se.sel) - 1]) + 1, seSelEndLocked() - 1};
+        if (seChoppedLocked()) return {0, static_cast<std::int64_t>(se.slices[1]) - 1};  // no borra cortes
+        return {0, se.end - 1};
+    }
+    std::pair<std::int64_t, std::int64_t> seSelEndRangeLocked() {
+        const std::int64_t fr = seFramesLocked();
+        if (seSelInnerEndLocked()) {
+            const size_t n = static_cast<size_t>(se.sel) + 2;
+            return {seSelStartLocked() + 1, (n < se.slices.size() ? static_cast<std::int64_t>(se.slices[n]) : se.end) - 1};
+        }
+        if (seChoppedLocked()) return {static_cast<std::int64_t>(se.slices.back()) + 1, fr};
+        return {se.start + 1, fr};
+    }
+    void seSetSelStartLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        const auto [lo, hi] = seSelStartRangeLocked();
+        if (hi < lo) return;
+        f = std::min(std::max(f, lo), hi);
+        if (!seSelInnerStartLocked()) {
+            const int keep = se.sel;
+            seSetStartLocked(f);
+            se.sel = std::min(std::max(keep, 0), std::max(0, static_cast<int>(se.slices.size()) - 1));
+            se.cursor = se.start;
+            return;
+        }
+        const int i = se.sel;
+        seMoveLocked(i, f);
+        se.cursor = se.slices[static_cast<size_t>(i)];
+    }
+    void seSetSelEndLocked(std::int64_t f) {
+        seSyncLocked();
+        if (!se.smp) return;
+        const auto [lo, hi] = seSelEndRangeLocked();
+        if (hi < lo) return;
+        f = std::min(std::max(f, lo), hi);
+        if (!seSelInnerEndLocked()) {
+            const int keep = se.sel;
+            seSetEndLocked(f);
+            se.sel = std::min(std::max(keep, 0), std::max(0, static_cast<int>(se.slices.size()) - 1));
+            se.cursor = se.end;
+            return;
+        }
+        const int i = se.sel;
+        seMoveLocked(i + 1, f);
+        se.sel = i;  // sigue seleccionado el mismo slice
+        se.cursor = se.slices[static_cast<size_t>(i) + 1];
+    }
     void seSetCursorLocked(std::int64_t f) {
         seSyncLocked();
         if (!se.smp) return;
@@ -4584,19 +4647,32 @@ struct Groovebox::Impl {
             x.norm = [this](double v) { ctl.selectedSlot = bank.load() * kPadsPerBank + std::min(15, static_cast<int>(v * 16)); };
             f.push_back(std::move(x));
         }
+        // Start / End: en MANUAL / LIVE con cortes editan el slice seleccionado (el ultimo pad golpeado); la etiqueta
+        // lleva su numero ("Start 3")
+        const std::string selTag = seChoppedLocked() ? " " + std::to_string(se.sel + 1) : std::string();
         {
-            Field x = mk("start", "Start", secs(se.start));
-            x.adjust = [this](int d, Gran g) { seSetStartLocked(se.start + d * seStep(g)); };
-            x.setDefault = [this] { seSetStartLocked(0); };
-            x.norm = [this](double v) { seSetStartLocked(static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, se.end - 1)) * v)); };
+            Field x = mk("start", "Start", secs(seSelStartLocked()));
+            x.label += selTag;
+            x.adjust = [this](int d, Gran g) { seSetSelStartLocked(seSelStartLocked() + d * seStep(g)); };
+            x.setDefault = [this] {
+                if (!seSelInnerStartLocked()) seSetSelStartLocked(0);  // borde interior: sin valor por defecto
+            };
+            x.norm = [this](double v) {
+                const auto [lo, hi] = seSelStartRangeLocked();
+                seSetSelStartLocked(lo + static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, hi - lo)) * v));
+            };
             f.push_back(std::move(x));
         }
         {
-            Field x = mk("end", "End", secs(se.end));
-            x.adjust = [this](int d, Gran g) { seSetEndLocked(se.end + d * seStep(g)); };
-            x.setDefault = [this] { seSetEndLocked(seFramesLocked()); };
+            Field x = mk("end", "End", secs(seSelEndLocked()));
+            x.label += selTag;
+            x.adjust = [this](int d, Gran g) { seSetSelEndLocked(seSelEndLocked() + d * seStep(g)); };
+            x.setDefault = [this] {
+                if (!seSelInnerEndLocked()) seSetSelEndLocked(seFramesLocked());
+            };
             x.norm = [this](double v) {
-                seSetEndLocked(se.start + 1 + static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, seFramesLocked() - se.start - 1)) * v));
+                const auto [lo, hi] = seSelEndRangeLocked();
+                seSetSelEndLocked(lo + static_cast<std::int64_t>(static_cast<double>(std::max<std::int64_t>(0, hi - lo)) * v));
             };
             f.push_back(std::move(x));
         }
