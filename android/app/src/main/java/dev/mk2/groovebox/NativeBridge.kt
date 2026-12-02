@@ -148,6 +148,7 @@ object NativeBridge {
     external fun sampleSetSnap(on: Boolean)
     /** MANUAL / LIVE: true = THRU (pad parado = play desde su region hasta end), false = SLICE (solo su region). */
     external fun sampleSetThru(on: Boolean)
+    external fun sampleSetChoke(on: Boolean)
     /** Como sampleAudition pero solo esa region, sin play-through (en LIVE index = pad 0..15). */
     external fun sampleAuditionSlice(index: Int)
     /** Picos absolutos 0..1 por bucket de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo. */

@@ -4213,9 +4213,9 @@ TEST(sample_page_has_the_contract_fields_and_status_values) {
     Rig r;
     seLoad(r, 5, synthRamp(121000));
     const auto pg = r.gb.page();
-    const char* ids[] = {"pad", "start", "end", "chop", "count", "sens", "bars", "slice", "zoom", "dest", "amode", "apply", "crop", "undo"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(14));
-    for (size_t i = 0; i < pg.fields.size() && i < 14; ++i) {
+    const char* ids[] = {"pad", "start", "end", "chop", "count", "sens", "bars", "slice", "zoom", "dest", "amode", "choke", "apply", "crop", "undo"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(15));
+    for (size_t i = 0; i < pg.fields.size() && i < 15; ++i) {
         CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
         CHECK(pg.fields[i].editable);
     }
@@ -4403,7 +4403,7 @@ TEST(sample_apply_pads_mode_shares_the_sample_and_sets_start_end_per_pad) {
     const auto src = r.gb.slotSample(5);
     CHECK(r.gb.sampleApply(-1, "pads"));
     settle(r);
-    CHECK_EQ(r.gb.status().message, std::string("APPLIED 8>B01"));
+    CHECK_EQ(r.gb.status().message, std::string("APPLIED 8>B01 CHK1"));
     for (int i = 0; i < 8; ++i) {
         CHECK(r.gb.slotSample(16 + i) == src);
         CHECK_EQ(r.gb.slotName(16 + i), std::string("amen #") + std::to_string(i + 1));
@@ -5231,6 +5231,62 @@ TEST(live_chop_undo_removes_the_markers_in_reverse_order_and_ignores_jumps) {
     CHECK(!r.gb.status().sampleEdit.livePlaying);
 }
 
+// APPLY con choke = ON (por defecto): los pads de los cortes comparten un grupo de choke libre y van en MONO, asi un
+// trozo corta al anterior; OFF conserva el POLY / choke del pad de origen. UNDO devuelve los parametros.
+TEST(sample_apply_with_choke_puts_the_chops_in_a_free_choke_group_and_mono) {
+    Rig r;
+    CHECK(r.attach());
+    r.gb.loadTestKit(0);  // banco A: los hats (pads 5 y 6) ya usan el grupo 1
+    seLoad(r, 2, synthRamp(80000));
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));
+    settle(r);
+    CHECK(r.gb.status().sampleEdit.choke);
+    CHECK_EQ(fieldValue(r, "choke"), std::string("ON"));
+    CHECK(r.gb.sampleApply(16, "pads"));
+    settle(r);
+    for (int s = 16; s < 20; ++s) {
+        r.gb.selectSlot(s);
+        r.gb.setMode(Mode::Program);
+        CHECK_EQ(fieldValue(r, "choke"), std::string("2"));
+        CHECK_EQ(fieldValue(r, "poly"), std::string("MONO"));
+    }
+    r.gb.selectSlot(2);
+    r.gb.setMode(Mode::SampleEdit);
+    // el golpe de un trozo corta al que sonaba
+    r.gb.setMode(Mode::Main);
+    r.gb.setBank(1);
+    r.render(8);
+    r.padHit(0, 100);
+    r.render(4);
+    CHECK_EQ(r.gb.engine().sampler().activeVoices(), 1);
+    r.padHit(1, 100);
+    r.render(8);
+    CHECK_EQ(r.gb.engine().sampler().activeVoices(), 1);
+    r.padHit(1, 100);  // MONO: el mismo pad tambien se corta a si mismo
+    r.render(8);
+    CHECK_EQ(r.gb.engine().sampler().activeVoices(), 1);
+    // UNDO devuelve los parametros de antes
+    r.gb.selectSlot(2);
+    r.gb.setMode(Mode::SampleEdit);
+    r.gb.focusField(fieldIdx(r, "undo"));
+    r.gb.pressEnter();
+    r.gb.selectSlot(17);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "choke"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "poly"), std::string("POLY"));
+    r.gb.selectSlot(2);
+    r.gb.setMode(Mode::SampleEdit);
+    // OFF: los pads heredan POLY y sin choke del pad de origen
+    r.gb.sampleSetChoke(false);
+    CHECK_EQ(fieldValue(r, "choke"), std::string("OFF"));
+    CHECK(r.gb.sampleApply(32, "pads"));
+    settle(r);
+    r.gb.selectSlot(33);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "choke"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "poly"), std::string("POLY"));
+}
+
 TEST(live_chop_apply_sends_each_marker_to_its_pad_in_pads_and_new_modes_with_undo) {
     Rig r;
     seLoad(r, 5, synthRamp(80000));
@@ -5253,7 +5309,7 @@ TEST(live_chop_apply_sends_each_marker_to_its_pad_in_pads_and_new_modes_with_und
     const auto src = r.gb.slotSample(5);
     CHECK(r.gb.sampleApply(-1, "pads"));  // destino automatico: banco B (16..31), pad P -> 16 + P
     settle(r);
-    CHECK_EQ(r.gb.status().message, std::string("APPLIED 4>B01"));
+    CHECK_EQ(r.gb.status().message, std::string("APPLIED 4>B01 CHK1"));
     CHECK(r.gb.slotSample(18) == src);
     CHECK(r.gb.slotSample(20) == src);
     CHECK(r.gb.slotSample(17) == src);
@@ -5452,7 +5508,7 @@ TEST(thru_pads_start_the_play_through_from_the_pad_region_in_manual_and_live) {
 TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     Rig r;
     seLoad(r, 5, synthRamp(80000));
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(14));
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(15));
     CHECK(r.gb.sampleChop("equal", 8, 50, 1));
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
     CHECK(r.gb.status().sampleEdit.slicePad.empty());
@@ -5460,7 +5516,7 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     CHECK(r.gb.sampleChop("trans", 4, 50, 1));
     CHECK(r.gb.sampleChop("manual", 4, 50, 1));
     CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("manual"));
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(16));  // MANUAL muestra snap (corte secuencial)
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(17));  // MANUAL muestra snap (corte secuencial)
     CHECK_EQ(fieldValue(r, "snap"), std::string("ON"));
     r.gb.sliceAdd(20000);
     r.gb.sliceAdd(40000);
@@ -5469,7 +5525,7 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     r.gb.adjustField(fieldIdx(r, "chop"), 1, false);
     CHECK_EQ(fieldValue(r, "chop"), std::string("LIVE"));
     const auto livePg = r.gb.page();
-    CHECK_EQ(livePg.fields.size(), static_cast<size_t>(16));
+    CHECK_EQ(livePg.fields.size(), static_cast<size_t>(17));
     CHECK_EQ(livePg.fields[static_cast<size_t>(fieldIdx(r, "chop")) + 1].id, std::string("snap"));
     CHECK_EQ(fieldValue(r, "snap"), std::string("ON"));
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
@@ -5504,9 +5560,9 @@ TEST(live_chop_keeps_legacy_modes_and_the_snap_field_exists_only_in_live) {
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
     CHECK(se.slicePad.empty());
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(16));
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(17));
     CHECK(r.gb.sampleChop("equal", 8, 50, 1));
-    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(14));
+    CHECK_EQ(r.gb.page().fields.size(), static_cast<size_t>(15));
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(8));
     CHECK(!r.gb.sampleChop("loop", 8, 50, 1));
 }

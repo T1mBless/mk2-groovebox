@@ -187,6 +187,7 @@ struct SampleEditStatus {
     std::vector<int> slicePad;
     bool snap = true;                    // ajuste de cada golpe al transitorio
     bool thru = true;                    // MANUAL / LIVE: pad parado = play desde su region hasta end (false = solo su region)
+    bool choke = true;                   // apply: los pads de los cortes comparten grupo de choke y van en MONO
     int liveCount = 0;                   // marcadores colocados
     bool livePlaying = false;            // suena la preescucha LIVE
     std::int64_t playhead = -1;          // cabezal de la preescucha, en frames del sample (-1 = parada)
@@ -665,6 +666,9 @@ public:
     //                  region y sigue hasta end, como MPC), false = SLICE (solo suena su region).
     //   sampleAuditionSlice: como sampleAudition(index) pero SIEMPRE solo esa region (no lanza el play-through).
     void sampleSetThru(bool on);
+    //   sampleSetChoke: campo `choke` (apply): true = los pads que reciben los cortes comparten un grupo de choke libre
+    //                   (o el del pad de origen) y van en MONO, asi un trozo corta al anterior; false = POLY sin choke.
+    void sampleSetChoke(bool on);
     void sampleAuditionSlice(int index);
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---

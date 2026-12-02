@@ -130,6 +130,7 @@ data class SampleEditInfo(
     // LIVE CHOP (chop = "live"): [slicePad] paralelo a [slices] (pad 0..15; el corte 0 = start lleva -1)
     val snap: Boolean = true,
     val thru: Boolean = true,
+    val choke: Boolean = true,
     val slicePad: List<Int> = emptyList(),
     val liveCount: Int = 0,
     val livePlaying: Boolean = false,
@@ -180,6 +181,7 @@ private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
         applyUndo = o.optBoolean("applyUndo"),
         snap = o.optBoolean("snap", true),
         thru = o.optBoolean("thru", true),
+        choke = o.optBoolean("choke", true),
         slicePad = o.optJSONArray("slicePad").let { a -> if (a == null) emptyList() else List(a.length()) { a.optInt(it, -1) } },
         liveCount = o.optInt("liveCount"),
         livePlaying = o.optBoolean("livePlaying"),

@@ -64,6 +64,7 @@ fun SampleApplyDialog(ui: Mk2Ui) {
     var dest by remember { mutableIntStateOf(initial) }
     var bank by remember { mutableIntStateOf(initial / 16) }
     var mode by remember { mutableStateOf(if (info?.amode == "new") "new" else "pads") }
+    var choke by remember { mutableStateOf(info?.choke ?: true) }
     val n = info?.slices?.size ?: 0
     Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         LcdText("- APLICAR SLICES -", size = 28.sp)
@@ -102,6 +103,10 @@ fun SampleApplyDialog(ui: Mk2Ui) {
                     if (mode == "pads") "APUNTAN A CADA TROZO" else "SAMPLE NUEVO",
                     size = 20.sp,
                 )
+                LcdChoice(
+                    if (choke) "CHOKE: UN TROZO A LA VEZ" else "CHOKE OFF: SE PISAN", choke, { choke = !choke },
+                    Modifier.fillMaxWidth(),
+                )
                 LcdText("$n SLICES DESDE ${slotLabel(dest)}", size = 22.sp)
                 LcdText("* = PAD CON SAMPLE", size = 18.sp)
             }
@@ -110,7 +115,11 @@ fun SampleApplyDialog(ui: Mk2Ui) {
             LcdButton("APLICAR", {
                 val d = dest
                 val m = mode
-                ui.cmd { sampleApply(d, m) }
+                val c = choke
+                ui.cmd {
+                    sampleSetChoke(c)
+                    sampleApply(d, m)
+                }
                 ui.closeMenus()
             }, Modifier.weight(1f), enabled = n > 0)
             LcdButton("CANCELAR", { ui.closeMenus() }, Modifier.weight(1f))

@@ -492,6 +492,7 @@ struct SeState {
     std::vector<int> slicePad;
     bool snap = true;              // ajuste de cada golpe al transitorio / cruce por cero
     bool thru = true;              // MANUAL / LIVE: un pad con la preescucha parada la lanza desde su region y sigue hasta end
+    bool choke = true;             // apply: los pads de los cortes comparten grupo de choke y van en MONO (un trozo a la vez)
     std::int64_t liveFrom = 0;     // frame donde arranco la preescucha en curso
     bool liveOn = false;           // la preescucha de la region completa la lanzo LIVE y sigue sonando
     std::uint32_t liveStarts = 0;  // previewStartCount() al lanzarla (para saber si el audio ya la arranco)
@@ -591,6 +592,7 @@ struct Job {
     std::int64_t rangeEnd = 0;
     int dest = 0;
     bool amodeNew = false;
+    bool choke = false;       // SeApply: los pads de destino comparten un grupo de choke libre y van en MONO
     std::vector<int> padOff;  // LIVE: pad (0..15) de cada corte de pts; vacio = pads consecutivos desde dest
 };
 
@@ -4340,6 +4342,7 @@ struct Groovebox::Impl {
         j.slot = se.slot;
         j.dest = seDestLocked();
         j.amodeNew = newMode;
+        j.choke = se.choke;
         if (se.chop == SeChop::Live) {  // cada marcador va a SU pad del banco de destino; el tramo start..1er marcador no se usa
             if (seLiveCountLocked() == 0) {
                 say("NO MARKERS");
@@ -4527,7 +4530,29 @@ struct Groovebox::Impl {
                 say("APPLY CANCELLED");
                 return;
             }
-            const PadParams tpl = padParams[static_cast<size_t>(j.slot)];
+            PadParams tpl = padParams[static_cast<size_t>(j.slot)];
+            if (j.choke) {
+                // Los trozos se cortan entre si (y cada uno a si mismo): grupo de choke compartido + MONO. Se usa el
+                // grupo del pad de origen si ya tiene uno; si no, el primero (1..8) que no use ningun otro pad.
+                int grp = tpl.chokeGroup;
+                if (grp <= 0) {
+                    std::array<bool, 9> used{};
+                    std::vector<bool> isDest(kSlots, false);
+                    for (std::size_t i = 0; i < n; ++i) isDest[static_cast<size_t>(slotOf(i))] = true;
+                    for (int s = 0; s < kSlots; ++s) {
+                        const int g = padParams[static_cast<size_t>(s)].chokeGroup;
+                        if (!isDest[static_cast<size_t>(s)] && g >= 1 && g <= 8) used[static_cast<size_t>(g)] = true;
+                    }
+                    grp = 8;
+                    for (int g = 1; g <= 8; ++g)
+                        if (!used[static_cast<size_t>(g)]) {
+                            grp = g;
+                            break;
+                        }
+                }
+                tpl.chokeGroup = grp;
+                tpl.poly = false;
+            }
             const std::string base = nameAt(j.slot);
             const Rgb hue = hueAt(j.slot);
             std::string srcPath;
@@ -4584,7 +4609,8 @@ struct Groovebox::Impl {
             u.valid = done > 0;
             u.seq = ++seOpSeq;
             se.applyUndo = std::move(u);
-            say("APPLIED " + std::to_string(done) + ">" + slotLabel(j.dest));
+            say("APPLIED " + std::to_string(done) + ">" + slotLabel(j.dest) +
+                (j.choke && done > 0 ? " CHK" + std::to_string(tpl.chokeGroup) : std::string()));
         }
         engine.sampler().collectGarbage();
     }
@@ -4755,6 +4781,14 @@ struct Groovebox::Impl {
             x.norm = [this](double v) { se.amodeNew = v >= 0.5; };
             f.push_back(std::move(x));
         }
+        {  // apply: ON = los trozos se cortan entre si (grupo de choke compartido + MONO), OFF = se pisan (POLY del origen)
+            Field x = mk("choke", "Choke", se.choke ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { se.choke = d > 0; };
+            x.setDefault = [this] { se.choke = true; };
+            x.norm = [this](double v) { se.choke = v >= 0.5; };
+            x.enter = [this] { se.choke = !se.choke; };
+            f.push_back(std::move(x));
+        }
         {
             Field x = mk("apply", "Apply", seBusyLocked() ? "WORKING..." : "JOG=APPLY");
             x.enter = [this] { seAskLocked(5); };
@@ -4799,6 +4833,7 @@ struct Groovebox::Impl {
         o.applyUndo = se.applyUndo.valid;
         o.snap = se.snap;
         o.thru = se.thru;
+        o.choke = se.choke;
         o.playhead = seLivePlayheadLocked();  // PLAY de la pagina SAMPLE: vale en cualquier troceo
         o.livePlaying = o.playhead >= 0;
         o.liveUndo = !se.liveHist.empty();
@@ -8504,6 +8539,10 @@ void Groovebox::sampleAuditionSlice(int index) {
 void Groovebox::sampleSetThru(bool on) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->se.thru = on;
+}
+void Groovebox::sampleSetChoke(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->se.choke = on;
 }
 void Groovebox::setPreviewLatencyMs(double ms) { p_->liveLatMs = ms; }
 void Groovebox::setOutputLatencyMs(double ms) {
