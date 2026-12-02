@@ -4714,22 +4714,25 @@ TEST(live_chop_hits_drop_markers_at_the_playhead_replace_and_keep_time_order) {
     CHECK_EQ(se.slicePad[2], 1);
     CHECK_EQ(se.slicePad[3], 9);
     CHECK_EQ(se.sel, 3);  // el ultimo colocado queda seleccionado
-    // volver a golpear un pad con marcador lo MUEVE (reemplaza), sin duplicar
-    const int h4b = liveHit(r, 4, 80000);
+    // volver a golpear un pad con marcador SALTA a su corte (la preescucha sigue desde ahi): no lo mueve ni duplica
+    liveRenderTo(r, 80000);
+    r.gb.sampleLiveHit(4);
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.liveCount, 4);
     CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
-    CHECK_EQ(static_cast<int>(se.slices[1]), h1);
-    CHECK_EQ(static_cast<int>(se.slices[2]), h9);
-    CHECK_EQ(static_cast<int>(se.slices[3]), h4b);
-    CHECK_EQ(se.slicePad[1], 1);
-    CHECK_EQ(se.slicePad[2], 9);
-    CHECK_EQ(se.slicePad[3], 4);
-    for (size_t i = 1; i < se.slices.size(); ++i) CHECK(se.slices[i] > se.slices[i - 1]);
+    CHECK_EQ(static_cast<int>(se.slices[1]), h4);
+    CHECK_EQ(static_cast<int>(se.slices[2]), h1);
+    CHECK_EQ(static_cast<int>(se.slices[3]), h9);
+    CHECK_EQ(se.slicePad[1], 4);
+    CHECK_EQ(se.sel, 1);
+    CHECK(se.livePlaying);
+    CHECK_EQ(static_cast<int>(se.playhead), h4);
     // un golpe en el mismo instante que otro marcador no lo pisa: se desplaza
     r.gb.sampleLiveHit(12);
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.liveCount, 5);
+    CHECK_EQ(se.slicePad[2], 12);
+    CHECK_EQ(static_cast<int>(se.slices[2]), h4 + 1);
     for (size_t i = 1; i < se.slices.size(); ++i) CHECK(se.slices[i] > se.slices[i - 1]);
     // PLAY otra vez (toggle) para: la preescucha acaba y deja de haber cabezal
     r.gb.sampleLiveToggle();
@@ -4847,8 +4850,8 @@ TEST(sample_page_play_runs_the_preview_with_a_playhead_in_every_chop_mode_withou
     CHECK(r.gb.status().transport == Transport::Stopped);
 }
 
-// MANUAL secuencial (MPC): cada golpe de cualquier pad con PLAY sonando anade un corte en el cabezal
-TEST(manual_chop_is_sequential_every_pad_hit_adds_a_cut_and_renumbers_and_undo_removes_it) {
+// MANUAL secuencial (MPC): con PLAY sonando, un pad sin slice anade un corte en el cabezal y uno con slice salta a el
+TEST(manual_chop_is_sequential_free_pads_add_cuts_assigned_pads_jump_and_undo_removes_them) {
     Rig r;
     CHECK(r.attach());
     seLoad(r, 5, synthRamp(200000));
@@ -4868,22 +4871,34 @@ TEST(manual_chop_is_sequential_every_pad_hit_adds_a_cut_and_renumbers_and_undo_r
     r.press(Button::PLAY);
     r.render(2);
     CHECK(r.gb.status().sampleEdit.livePlaying);
-    // el MISMO pad una y otra vez: cada golpe anade un corte (pad 1 = ultima region de la tabla de pads)
+    // pads sin slice (2, 3, 4): cada golpe anade el corte siguiente
     r.render(30);
     const int a = liveHead(r);
-    r.padHit(0, 100);
+    r.padHit(1, 100);
     r.render(60);
     const int b2 = liveHead(r);
-    r.padHit(0, 100);
+    r.padHit(2, 100);
     r.render(60);
     const int c = liveHead(r);
-    r.padHit(0, 100);
+    r.padHit(3, 100);
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
     CHECK_EQ(static_cast<int>(se.slices[1]), a);
     CHECK_EQ(static_cast<int>(se.slices[2]), b2);
     CHECK_EQ(static_cast<int>(se.slices[3]), c);
     CHECK(se.slicePad.empty());
+    // un pad que YA tiene slice no corta: salta a su inicio y la preescucha sigue desde ahi
+    r.render(20);
+    r.padHit(1, 100);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
+    CHECK_EQ(se.sel, 1);
+    CHECK(se.livePlaying);
+    CHECK_EQ(static_cast<int>(se.playhead), a);
+    r.render(20);
+    r.padHit(0, 100);  // el pad 1 vuelve a start
+    CHECK_EQ(static_cast<int>(r.gb.status().sampleEdit.playhead), 0);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
     CHECK_EQ(countNoteOn(r), 0);
     CHECK(r.gb.status().transport == Transport::Stopped);
     // insertar en medio renumera los siguientes: un corte entre a y b2 pasa a ser el slice 3 (pad 3); b2 -> slice 4
@@ -4921,8 +4936,8 @@ TEST(manual_chop_is_sequential_every_pad_hit_adds_a_cut_and_renumbers_and_undo_r
     CHECK(r.gb.sampleChop("manual", 8, 50, 1));
 }
 
-// LIVE: el primer pad golpeado reclama la region de start; volver a golpearlo la mueve al cabezal
-TEST(live_chop_first_pad_claims_start_and_a_rehit_moves_it_to_the_playhead) {
+// LIVE: el primer pad golpeado reclama la region de start; volver a golpearlo salta a start (no lo mueve)
+TEST(live_chop_first_pad_claims_start_and_a_rehit_jumps_back_to_it) {
     Rig r;
     seLoad(r, 5, synthRamp(200000));
     r.gb.sampleChop("live", 8, 50, 1);
@@ -4944,22 +4959,27 @@ TEST(live_chop_first_pad_claims_start_and_a_rehit_moves_it_to_the_playhead) {
     CHECK_EQ(static_cast<int>(se.slices[1]), h2);
     CHECK_EQ(se.slicePad[0], 6);
     CHECK_EQ(se.slicePad[1], 2);
-    // re-golpear el primero lo mueve del inicio al cabezal; start queda sin pad
-    const int h6 = liveHit(r, 6, 70000);
-    se = r.gb.status().sampleEdit;
-    CHECK_EQ(se.slices.size(), static_cast<size_t>(3));
-    CHECK_EQ(se.slicePad[0], -1);
-    CHECK_EQ(se.slicePad[1], 2);
-    CHECK_EQ(se.slicePad[2], 6);
-    CHECK_EQ(static_cast<int>(se.slices[2]), h6);
-    CHECK_EQ(se.liveCount, 2);
-    // UNDO devuelve el pad 6 a start, luego quita el marcador del pad 2 y por ultimo el reclamo
-    CHECK(r.gb.sampleLiveUndo());
+    // re-golpear el primero salta a start y sigue sonando; los cortes no cambian
+    liveRenderTo(r, 70000);
+    r.gb.sampleLiveHit(6);
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.slices.size(), static_cast<size_t>(2));
     CHECK_EQ(se.slicePad[0], 6);
+    CHECK_EQ(se.slicePad[1], 2);
+    CHECK_EQ(se.liveCount, 2);
+    CHECK_EQ(se.sel, 0);
+    CHECK(se.livePlaying);
+    CHECK_EQ(static_cast<int>(se.playhead), 0);
+    // el pad 2 salta a su corte
+    r.render(10);
+    r.gb.sampleLiveHit(2);
+    CHECK_EQ(static_cast<int>(r.gb.status().sampleEdit.playhead), h2);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(2));
+    // UNDO quita el marcador del pad 2 y luego el reclamo (los saltos no entran en el historial)
     CHECK(r.gb.sampleLiveUndo());
-    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK_EQ(se.slicePad[0], 6);
     CHECK(r.gb.sampleLiveUndo());
     CHECK_EQ(r.gb.status().sampleEdit.slicePad[0], -1);
     CHECK(!r.gb.sampleLiveUndo());
@@ -5059,7 +5079,7 @@ TEST(live_chop_snap_moves_the_marker_to_the_onset_in_the_window_or_to_a_zero_cro
     CHECK(std::abs(static_cast<int>(se.slices[4]) - h4) <= 132);
 }
 
-TEST(live_chop_undo_removes_the_last_marker_and_restores_a_replaced_one) {
+TEST(live_chop_undo_removes_the_markers_in_reverse_order_and_ignores_jumps) {
     Rig r;
     seLoad(r, 5, synthRamp(200000));
     r.gb.sampleChop("live", 8, 50, 1);
@@ -5072,13 +5092,19 @@ TEST(live_chop_undo_removes_the_last_marker_and_restores_a_replaced_one) {
     r.gb.sampleLiveHit(15);  // reclamo de start
     const int a = liveHit(r, 0, 10000);
     const int b = liveHit(r, 1, 30000);
-    const int c = liveHit(r, 0, 50000);  // reemplaza el del pad 0
+    liveHit(r, 0, 50000);  // el pad 0 ya tiene corte: salta a `a`, no lo reemplaza
     auto se = r.gb.status().sampleEdit;
     CHECK_EQ(se.liveCount, 3);
     CHECK(se.liveUndo);
-    CHECK_EQ(static_cast<int>(se.slices[1]), b);
+    CHECK_EQ(static_cast<int>(se.slices[1]), a);
+    CHECK_EQ(static_cast<int>(se.slices[2]), b);
+    CHECK_EQ(static_cast<int>(se.playhead), a);
+    const int c = liveHit(r, 2, 20000);  // desde `a`, un pad libre corta entre a y b
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.liveCount, 4);
     CHECK_EQ(static_cast<int>(se.slices[2]), c);
-    CHECK(r.gb.sampleLiveUndo());  // deshace el reemplazo: el pad 0 vuelve a `a`
+    CHECK_EQ(se.slicePad[2], 2);
+    CHECK(r.gb.sampleLiveUndo());  // quita el del pad 2
     se = r.gb.status().sampleEdit;
     CHECK_EQ(se.liveCount, 3);
     CHECK_EQ(static_cast<int>(se.slices[1]), a);
@@ -5233,8 +5259,8 @@ TEST(thru_pads_start_the_play_through_from_the_pad_region_in_manual_and_live) {
     se = r.gb.status().sampleEdit;
     CHECK(se.livePlaying);
     CHECK(se.playhead > 60000);
-    // soltar el pad no para nada; con la barra sonando, cada golpe anade un corte
-    r.padHit(0, 100);
+    // soltar el pad no para nada; con la barra sonando, un pad sin slice (el 4) anade un corte
+    r.padHit(3, 100);
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
     r.press(Button::STOP);
     r.render(40);

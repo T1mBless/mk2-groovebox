@@ -4062,17 +4062,34 @@ struct Groovebox::Impl {
         seLivePushHistLocked(h);
         return true;
     }
-    // Golpe de un pad (0..15; -1 = el primer pad libre en LIVE) mientras suena la preescucha.
-    //  MANUAL: corte nuevo en el cabezal, sea cual sea el pad.
-    //  LIVE: el PRIMER pad reclama la region que empieza en start (sin corte); los siguientes ponen un corte en el
-    //        cabezal para su pad; volver a golpear uno ya asignado lo mueve (el primero pasa del inicio al cabezal).
+    // Golpe de un pad (0..15; -1 = boton CHOP de la tablet: siempre corta) mientras suena la preescucha.
+    // Como MPC: un pad que YA tiene region salta y reproduce desde su inicio (para seguir cortando desde ahi);
+    // solo un pad sin region pone un corte nuevo en el cabezal.
+    //  MANUAL: pad n con slice n -> salta a el; pad sin slice -> corte nuevo (secuencial: toma el numero que le toque).
+    //  LIVE: el PRIMER pad reclama la region que empieza en start (sin corte); un pad libre pone su corte en el
+    //        cabezal; uno asignado salta a su corte.
     // Devuelve false si no suena o el troceo no es MANUAL / LIVE (el llamador audiciona el pad).
     bool seLiveHitLocked(int pad) {
         if (se.chop != SeChop::Live && se.chop != SeChop::Manual) return false;
         const std::int64_t head = seLivePlayheadLocked();
         if (head < 0 || !se.smp) return false;
-        if (se.chop == SeChop::Manual) return seManualChopLocked(head);
+        if (se.chop == SeChop::Manual) {
+            if (pad >= 0 && pad < static_cast<int>(se.slices.size())) {
+                seSelectLocked(pad);
+                seLivePlayFromLocked(se.slices[static_cast<size_t>(pad)]);
+                return true;
+            }
+            return seManualChopLocked(head);
+        }
         if (se.slicePad.size() != se.slices.size()) se.slicePad.assign(se.slices.size(), -1);
+        if (pad >= 0 && seLiveCountLocked() > 0) {
+            const int at = seLivePadAtLocked(pad);
+            if (at >= 0) {  // pad con region: salta a ella
+                seSelectLocked(at);
+                seLivePlayFromLocked(se.slices[static_cast<size_t>(at)]);
+                return true;
+            }
+        }
         if (pad < 0) pad = seLiveFreePadLocked();
         if (pad < 0) {
             say("NO FREE PAD");
@@ -4090,15 +4107,6 @@ struct Groovebox::Impl {
         }
         const std::int64_t f = seHitFrameLocked(head);
         if (f < 0) return true;
-        const int old = seLivePadAtLocked(pad);
-        if (old == 0) {  // el primer pad vuelve a golpearse: su region pasa a empezar en el cabezal
-            h.prev = se.start;
-            se.slicePad[0] = -1;
-        } else if (old > 0) {  // pad ya asignado: el marcador se mueve
-            h.prev = se.slices[static_cast<size_t>(old)];
-            se.slices.erase(se.slices.begin() + old);
-            se.slicePad.erase(se.slicePad.begin() + old);
-        }
         se.sel = seLiveInsertLocked(static_cast<std::uint32_t>(f), pad);
         se.cursor = se.slices[static_cast<size_t>(se.sel)];
         seLivePushHistLocked(h);
