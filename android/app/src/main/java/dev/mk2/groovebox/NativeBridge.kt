@@ -166,6 +166,9 @@ object NativeBridge {
     external fun browseSelect(index: Int)
     /** Carga el audio en el slot absoluto 0..127 (lo selecciona, no suena). */
     external fun browseLoadToSlot(index: Int, slot: Int)
+
+    /** Carga el archivo [id] (id de biblioteca) en el pad [slot]; con [openSample] termina en la pagina SAMPLE. */
+    external fun loadFileToSlot(id: String, name: String, slot: Int, openSample: Boolean): Boolean
     external fun browseSetFilter(text: String)
     external fun browsePreviewEnabled(enabled: Boolean)
     /** "" = el nombre actual o PROJ_001...; devuelve el nombre usado. */

@@ -67,6 +67,7 @@ import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTextField
 import dev.mk2.groovebox.ui.components.LcdTitleBarPath
 import dev.mk2.groovebox.ui.components.MenuLayer
+import dev.mk2.groovebox.ui.components.VideoImportPanel
 import dev.mk2.groovebox.ui.state.BrowseEntry
 import dev.mk2.groovebox.ui.state.BrowseState
 import dev.mk2.groovebox.ui.state.FakeData
@@ -585,6 +586,7 @@ private fun BrowseSide(ui: Mk2Ui, flash: LoadFlash, loadToSlot: (Int) -> Unit, m
         }
         AssignLabel(ui)
         BrowsePadGrid(ui, flash, loadToSlot, Modifier.weight(1f))
+        VideoImportPanel(ui)
         FoldersPanel(ui)
     }
 }

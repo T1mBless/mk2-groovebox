@@ -109,7 +109,7 @@ object LibraryBridge {
             when (val id = LibraryIds.parse(fileId)) {
                 is LibraryId.FilePath -> {
                     if (!File(id.path).isFile) return fail("ARCHIVO NO ENCONTRADO")
-                    AudioDecoder.decodeToWav { it.setDataSource(id.path) }
+                    AudioDecoder.decodeToWav({ it.setDataSource(id.path) }, LibraryIds.isVideoName(id.path))
                 }
                 is LibraryId.Saf -> decodeSaf(ctx, id)
                 null -> fail("ID NO VALIDO")
@@ -149,7 +149,7 @@ object LibraryBridge {
             val id = LibraryIds.file(f.path)
             if (id.indexOf(SEP) >= 0) continue
             if (f.isDirectory) out.add(Row(id, name, true, 0L))
-            else if (LibraryIds.isAudioName(name)) out.add(Row(id, name, false, f.length()))
+            else if (LibraryIds.isListedName(name)) out.add(Row(id, name, false, f.length()))
         }
         return out
     }
@@ -184,7 +184,7 @@ object LibraryBridge {
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     parents[childId] = dirId
                     out.add(Row(childId, name, true, 0L))
-                } else if (LibraryIds.isAudioName(name)) {
+                } else if (LibraryIds.isListedName(name)) {
                     out.add(Row(childId, name, false, if (c.isNull(3)) 0L else c.getLong(3)))
                 }
             }
@@ -245,10 +245,11 @@ object LibraryBridge {
             null
         } ?: throw DecodeException("ARCHIVO NO DISPONIBLE")
         afd.use {
-            return AudioDecoder.decodeToWav { ex ->
+            // En SAF el id no siempre lleva extension: el video se reconoce por su pista de video.
+            return AudioDecoder.decodeToWav({ ex ->
                 if (it.declaredLength < 0) ex.setDataSource(it.fileDescriptor)
                 else ex.setDataSource(it.fileDescriptor, it.startOffset, it.declaredLength)
-            }
+            })
         }
     }
 }

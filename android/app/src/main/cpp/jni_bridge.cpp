@@ -757,6 +757,16 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseLoadToSlot(JNIE
     if (g.gb) g.gb->browseLoadToSlot(index, slot);
 }
 
+// Carga un archivo por id de biblioteca en un pad (p. ej. el WAV extraido de un video); true si se encolo.
+JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileToSlot(JNIEnv* env, jobject, jstring id,
+                                                                              jstring name, jint slot,
+                                                                              jboolean openSample) {
+    const std::string i = toStd(env, id);
+    const std::string n = toStd(env, name);
+    std::lock_guard<std::mutex> lk(g.mu);
+    return (g.gb && g.gb->loadFileToSlot(i, n, slot, openSample != JNI_FALSE)) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetFilter(JNIEnv* env, jobject, jstring text) {
     const std::string t = toStd(env, text);
     std::lock_guard<std::mutex> lk(g.mu);

@@ -34,19 +34,125 @@ object WavHeader {
     }
 }
 
+/** Destino del PCM decodificado (en memoria o a archivo). Little endian; el tipo de salida se fija con [fixType]. */
+interface PcmOut {
+    /** null hasta la primera escritura; true = float de 32 bits, false = entero de 16 bits. */
+    val floatOut: Boolean?
+
+    /** Bytes de datos escritos hasta ahora (sin la cabecera). */
+    val dataBytes: Long
+
+    /** Fija el tipo de salida la primera vez; devuelve el vigente. */
+    fun fixType(wantFloat: Boolean): Boolean
+
+    fun putBytes(src: ByteBuffer, count: Int)
+
+    fun putShort(v: Int)
+
+    fun putFloat(v: Float)
+}
+
+/**
+ * PCM a un archivo WAV con buffer: reserva los 44 bytes de la cabecera al principio y [finish] la reescribe con los
+ * tamanos reales. No guarda el audio en memoria (solo el buffer). [close] sin [finish] deja el archivo a medias.
+ */
+class FilePcmSink(file: java.io.File, bufferSize: Int = 64 * 1024) : PcmOut {
+    private val raf = java.io.RandomAccessFile(file, "rw")
+    private val buf = ByteArray(bufferSize.coerceAtLeast(64))
+    private var n = 0
+    private var total = 0L
+    private var closed = false
+
+    override var floatOut: Boolean? = null
+        private set
+
+    override val dataBytes: Long get() = total
+
+    init {
+        raf.setLength(0)
+        raf.write(ByteArray(WavHeader.SIZE))
+    }
+
+    override fun fixType(wantFloat: Boolean): Boolean {
+        val f = floatOut
+        if (f != null) return f
+        floatOut = wantFloat
+        return wantFloat
+    }
+
+    private fun flushBuf() {
+        if (n > 0) {
+            raf.write(buf, 0, n)
+            n = 0
+        }
+    }
+
+    private fun room(extra: Int) {
+        if (n + extra > buf.size) flushBuf()
+    }
+
+    override fun putBytes(src: ByteBuffer, count: Int) {
+        var left = count
+        while (left > 0) {
+            if (n == buf.size) flushBuf()
+            val c = minOf(left, buf.size - n)
+            src.get(buf, n, c)
+            n += c
+            left -= c
+        }
+        total += count
+    }
+
+    override fun putShort(v: Int) {
+        room(2)
+        buf[n++] = v.toByte()
+        buf[n++] = (v shr 8).toByte()
+        total += 2
+    }
+
+    override fun putFloat(v: Float) {
+        room(4)
+        val bits = java.lang.Float.floatToRawIntBits(v)
+        buf[n++] = bits.toByte()
+        buf[n++] = (bits shr 8).toByte()
+        buf[n++] = (bits shr 16).toByte()
+        buf[n++] = (bits shr 24).toByte()
+        total += 4
+    }
+
+    /** Vuelca el buffer, escribe la cabecera real y cierra. */
+    fun finish(sampleRate: Int, channels: Int) {
+        flushBuf()
+        val isFloat = floatOut == true
+        val header = WavHeader.build(total, sampleRate, channels, if (isFloat) 32 else 16, isFloat)
+        raf.seek(0)
+        raf.write(header)
+        close()
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        try {
+            raf.close()
+        } catch (_: java.io.IOException) {
+        }
+    }
+}
+
 /**
  * Acumula PCM en memoria con 44 bytes reservados al principio para la cabecera. El tipo de muestra de salida
  * (16 bits entero o float de 32) se fija con la primera escritura; las conversiones de entrada lo respetan.
  */
-class PcmSink(initialCapacity: Int) {
+class PcmSink(initialCapacity: Int) : PcmOut {
     private var buf = ByteArray(WavHeader.SIZE + initialCapacity.coerceAtLeast(4096))
     private var pos = WavHeader.SIZE
 
     /** null hasta la primera escritura; true = float de 32 bits, false = entero de 16 bits. */
-    var floatOut: Boolean? = null
+    override var floatOut: Boolean? = null
         private set
 
-    val dataBytes: Long get() = (pos - WavHeader.SIZE).toLong()
+    override val dataBytes: Long get() = (pos - WavHeader.SIZE).toLong()
 
     private fun ensure(extra: Int) {
         val need = pos.toLong() + extra
@@ -59,26 +165,26 @@ class PcmSink(initialCapacity: Int) {
     }
 
     /** Fija el tipo de salida la primera vez; devuelve el vigente. */
-    fun fixType(wantFloat: Boolean): Boolean {
+    override fun fixType(wantFloat: Boolean): Boolean {
         val f = floatOut
         if (f != null) return f
         floatOut = wantFloat
         return wantFloat
     }
 
-    fun putBytes(src: ByteBuffer, count: Int) {
+    override fun putBytes(src: ByteBuffer, count: Int) {
         ensure(count)
         src.get(buf, pos, count)
         pos += count
     }
 
-    fun putShort(v: Int) {
+    override fun putShort(v: Int) {
         ensure(2)
         buf[pos++] = v.toByte()
         buf[pos++] = (v shr 8).toByte()
     }
 
-    fun putFloat(v: Float) {
+    override fun putFloat(v: Float) {
         ensure(4)
         val bits = java.lang.Float.floatToRawIntBits(v)
         buf[pos++] = bits.toByte()
@@ -113,7 +219,7 @@ object PcmConvert {
     }
 
     /** Anade [count] bytes de [src] (little endian, codificacion [enc]) al sink. false si la codificacion no se conoce. */
-    fun append(src: ByteBuffer, count: Int, enc: Int, sink: PcmSink): Boolean {
+    fun append(src: ByteBuffer, count: Int, enc: Int, sink: PcmOut): Boolean {
         val bps = bytesPerSample(enc)
         if (bps == 0) return false
         val wantFloat = sink.fixType(enc == ENC_FLOAT || enc == ENC_24_PACKED || enc == ENC_32)

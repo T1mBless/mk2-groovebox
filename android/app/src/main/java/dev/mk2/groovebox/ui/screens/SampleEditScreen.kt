@@ -54,6 +54,7 @@ import dev.mk2.groovebox.ui.components.LcdChoice
 import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.LcdTitleBar
+import dev.mk2.groovebox.ui.components.VideoImportPanel
 import dev.mk2.groovebox.ui.components.slotLabel
 import dev.mk2.groovebox.ui.state.FakeData
 import dev.mk2.groovebox.ui.state.Mk2Ui
@@ -739,6 +740,7 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
 private fun SampleSide(ui: Mk2Ui, info: SampleEditInfo?, modifier: Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SliceGrid(ui, info)
+        VideoImportPanel(ui)
         Lcd(ui.lcdTheme.palette, Modifier.fillMaxWidth().weight(1f)) {
             InfoPanel(info)
         }

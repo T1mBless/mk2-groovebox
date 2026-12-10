@@ -688,6 +688,10 @@ public:
     bool browseSelect(int index);           // mueve la seleccion y dispara la preescucha (150 ms de espera)
     // Carga la entrada de audio `index` en el slot absoluto `slot` (0..127), lo selecciona y no lo hace sonar.
     bool browseLoadToSlot(int index, int slot);
+    // Carga un archivo por su id de biblioteca (p. ej. un WAV recien extraido de un video) en el slot absoluto
+    // `slot` (0..127), lo selecciona y no lo hace sonar. Con `openSample`, al terminar bien pasa a la pagina SAMPLE
+    // con ese pad. false si no hay biblioteca, el id esta vacio o el slot no existe (la carga en si es asincrona).
+    bool loadFileToSlot(const std::string& id, const std::string& name, int slot, bool openSample);
     void browseSetFilter(const std::string& text);  // filtra por nombre (sin distinguir mayusculas)
     void browsePreviewEnabled(bool on);
     // Guarda el proyecto en projectsDir()/<nombre>. Nombre vacio = el actual o PROJ_001, PROJ_002... Devuelve el

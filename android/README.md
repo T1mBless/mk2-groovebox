@@ -81,9 +81,15 @@ aporta la biblioteca de archivos (`library/LibraryBridge.kt`, llamada por JNI de
    quitar una carpeta se llama a `NativeBridge.libraryRefresh()` y el browser vuelve a la primera raíz.
 3. **PROYECTOS** (la añade el núcleo, siempre la última).
 
-**Formatos:** el browser lista carpetas y archivos `wav, wave, aif, aiff, mp3, m4a, aac, ogg, oga, opus, flac`. Los WAV (`.wav`/`.wave`)
+**Formatos:** el browser lista carpetas y archivos `wav, wave, aif, aiff, mp3, m4a, aac, ogg, oga, opus, flac` y videos `mp4, m4v, mov, 3gp, mkv, webm` (se carga su primera pista de audio; por el browser, máx. 5 min con corte sin error). Los WAV (`.wav`/`.wave`)
 los lee el núcleo directamente (16/24/32 bits, float, mono/estéreo/multicanal, 8 a 192 kHz). El resto se decodifica con
 `MediaExtractor` + `MediaCodec` (primera pista de audio) a un WAV en memoria de 16 bits (o float si el decodificador lo da).
+
+**Importar video (`VideoImporter`):** los botones VIDEO · GALERÍA (selector de fotos, solo videos) y VIDEO · ARCHIVOS
+(`OpenDocument video/*`) de BROWSE y SAMPLE extraen el audio del video elegido en un hilo propio con
+`AudioDecoder.decodeToWavFile` (escribe el WAV a disco con buffer, sin llenar el heap; máx. 10 min, corta sin error) en
+`Samples (app)/video/<nombre ASCII>.wav` y llaman a `NativeBridge.loadFileToSlot(id, nombre, pad, true)`: el núcleo lo carga en
+el pad seleccionado (límite 10 min por esta vía) y pasa a SAMPLE. El estado ("EXTRAYENDO AUDIO...", "LISTO: ...", errores) sale en `Mk2Ui.videoStatus`.
 Máximo 5 minutos (`MAS DE 5 MIN`). `.aif/.aiff` aparecen en la lista pero Android no los decodifica en la mayoría de equipos:
 dará `FORMATO NO SOPORTADO`; conviértelos a WAV. Un archivo que cambia de frecuencia o canales a mitad de la decodificación también
 se rechaza. La lectura de archivos completos tiene un tope de 400 MB.

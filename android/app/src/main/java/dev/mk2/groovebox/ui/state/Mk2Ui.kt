@@ -388,6 +388,24 @@ class Mk2Ui(
         noticeUntil = SystemClock.uptimeMillis() + 2000
     }
 
+    // ---- importar video (audio de un video -> sample del pad seleccionado) -----------------------
+
+    /** Estado de la importación de video; las pantallas BROWSE y SAMPLE lo pintan junto a sus botones VIDEO. */
+    var videoStatus by mutableStateOf(dev.mk2.groovebox.library.VideoImportStatus())
+        private set
+
+    /** Extrae el audio de [uri] al pad seleccionado y abre SAMPLE. No hace nada si ya hay una importación. */
+    fun importVideo(uri: android.net.Uri) {
+        if (videoStatus.busy) return
+        val slot = effectiveSlot
+        val started = dev.mk2.groovebox.library.VideoImporter.start(
+            uri, slot,
+            { id, name, s -> cmd { loadFileToSlot(id, name, s, true) }; true },
+            { videoStatus = it },
+        )
+        if (!started) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: IMPORTACION NO DISPONIBLE", error = true)
+    }
+
     private var swingLocal = 50.0
 
     /** Swing mostrado: el del motor si lo informa; si no, el último que se pidió desde aquí. */

@@ -23,6 +23,9 @@ object LibraryIds {
     val AUDIO_EXTENSIONS: Set<String> =
         setOf("wav", "wave", "aif", "aiff", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac")
 
+    /** Extensiones de video que lista el browser: se carga su pista de audio (max. 5 min por este camino). */
+    val VIDEO_EXTENSIONS: Set<String> = setOf("mp4", "m4v", "mov", "3gp", "mkv", "webm")
+
     fun file(path: String): String = FILE_PREFIX + path
 
     fun saf(tree: String, doc: String): String = "$SAF_PREFIX$tree|$doc"
@@ -48,6 +51,11 @@ object LibraryIds {
     }
 
     fun isAudioName(name: String): Boolean = extensionOf(name) in AUDIO_EXTENSIONS
+
+    fun isVideoName(name: String): Boolean = extensionOf(name) in VIDEO_EXTENSIONS
+
+    /** Lo que lista el browser: audio y video. */
+    fun isListedName(name: String): Boolean = isAudioName(name) || isVideoName(name)
 
     fun isWavName(name: String): Boolean = extensionOf(name).let { it == "wav" || it == "wave" }
 

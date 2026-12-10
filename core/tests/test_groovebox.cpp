@@ -2923,6 +2923,42 @@ TEST(browse_host_api_open_select_filter_window_and_load_to_slot) {
     CHECK(!r.gb.browseSetRoot(2) && !r.gb.browseSetRoot(-1));
 }
 
+TEST(load_file_to_slot_by_id_opens_sample_page_only_when_asked) {
+    Rig r;
+    auto lib = std::make_shared<FakeLib>(testTmp("loadbyid"));
+    const auto root = lib->addRoot("Big");
+    const auto id = lib->addFile(root, "video_clip.wav", wavBytes(400, 44100, 1));
+    r.gb.setMediaLibrary(lib);
+    r.gb.browsePreviewEnabled(false);
+    settle(r);
+    r.gb.setMode(Mode::Main);
+    // sin openSample: carga, selecciona y no cambia de pagina
+    CHECK(r.gb.loadFileToSlot(id, "video_clip.wav", 20, false));
+    settle(r);
+    CHECK_EQ(r.gb.slotName(20), std::string("video_clip"));
+    CHECK_EQ(r.gb.status().selectedSlot, 20);
+    CHECK(r.gb.page().mode == Mode::Main);
+    // con openSample: queda en SAMPLE con ese pad
+    CHECK(r.gb.loadFileToSlot(id, "video_clip.wav", 21, true));
+    settle(r);
+    CHECK_EQ(r.gb.slotName(21), std::string("video_clip"));
+    CHECK_EQ(r.gb.status().selectedSlot, 21);
+    CHECK(r.gb.page().mode == Mode::SampleEdit);
+    // slot invalido o id vacio: false y sin efecto
+    CHECK(!r.gb.loadFileToSlot(id, "x.wav", 128, true) && !r.gb.loadFileToSlot(id, "x.wav", -1, true));
+    CHECK(!r.gb.loadFileToSlot("", "x.wav", 3, true));
+    // por id el limite es de 10 min (audio de un video): 6 min cabe, 11 min no
+    const auto idLong = lib->addFile(root, "long6.wav", wavBytes(360 * 8000, 8000, 1));
+    CHECK(r.gb.loadFileToSlot(idLong, "long6.wav", 22, false));
+    settle(r);
+    CHECK_EQ(r.gb.slotName(22), std::string("long6"));
+    const auto idHuge = lib->addFile(root, "long11.wav", wavBytes(660 * 8000, 8000, 1));
+    CHECK(r.gb.loadFileToSlot(idHuge, "long11.wav", 23, false));
+    settle(r);
+    CHECK_EQ(r.gb.status().message, std::string("ERROR: MAS DE 10 MIN"));
+    CHECK(r.gb.slotName(23) != std::string("long11"));
+}
+
 TEST(project_save_and_load_roundtrip_through_groovebox) {
     Rig r;
     Lib l("proj_rt");

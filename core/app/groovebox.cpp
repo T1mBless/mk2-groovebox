@@ -377,6 +377,7 @@ struct QItem {
 // ---- Browser y proyectos: tipos auxiliares ----
 constexpr int kPreviewDebounceMs = 150;
 constexpr int kMaxLoadSeconds = 300;  // limite de carga: 5 minutos de audio
+constexpr int kMaxLoadByIdSeconds = 600;  // loadFileToSlot (audio extraido de un video): 10 minutos
 constexpr std::int64_t kAutosaveNs = 60 * kSec;
 constexpr std::int64_t kConfirmNs = 10 * kSec;
 // LEDs bicolor de los botones de banco (CONFIRMED en hardware con el probador de DIAG): 0 apagado, 1 blanco tenue, 2 rojo tenue,
@@ -585,6 +586,8 @@ struct Job {
     int quality = -1, bakeMask = 0;  // Bake: calidad rapida (-1 = BAKE normal) y "que hornear"
     bool bakeNorm = false;
     bool play = false, projects = false;
+    bool openSample = false;  // LoadSlot: al cargar bien, pasa a la pagina SAMPLE con ese pad
+    int maxSeconds = kMaxLoadSeconds;  // LoadSlot: limite de duracion
     std::uint32_t gen = 0;
     // Edicion de samples (SeApply / SeCrop): el sample, los frames de inicio de los slices y el fin de la region
     std::shared_ptr<const Sample> smp;
@@ -7276,7 +7279,8 @@ struct Groovebox::Impl {
 
     // Lee y decodifica un archivo de la biblioteca (WAV directo; el resto por decodeToWav) y aplica el limite.
     static bool decodeLibFile(MediaLibrary& l, const std::string& id, const std::string& name,
-                              std::shared_ptr<const Sample>& out, std::string& err) {
+                              std::shared_ptr<const Sample>& out, std::string& err,
+                              int maxSeconds = kMaxLoadSeconds) {
         std::vector<std::uint8_t> bytes;
         if (isWavName(name)) {
             if (!l.read(id, bytes, err)) return false;
@@ -7288,8 +7292,8 @@ struct Groovebox::Impl {
         if (!s) return false;
         bytes.clear();
         bytes.shrink_to_fit();
-        if (s->sampleRate > 0 && s->frames() > static_cast<size_t>(s->sampleRate) * kMaxLoadSeconds) {
-            err = "MAS DE 5 MIN";
+        if (s->sampleRate > 0 && s->frames() > static_cast<size_t>(s->sampleRate) * maxSeconds) {
+            err = maxSeconds > kMaxLoadSeconds ? "MAS DE 10 MIN" : "MAS DE 5 MIN";
             return false;
         }
         out = std::move(s);
@@ -7367,7 +7371,7 @@ struct Groovebox::Impl {
         }
         std::shared_ptr<const Sample> smp;
         std::string err;
-        if (!decodeLibFile(*l, j.id, j.name, smp, err)) {
+        if (!decodeLibFile(*l, j.id, j.name, smp, err, j.maxSeconds)) {
             fail(err);
             return;
         }
@@ -7387,6 +7391,7 @@ struct Groovebox::Impl {
             br.error.clear();
             say("LOADED " + slotLabel(j.slot));
             if (j.play) engine.sampler().noteOn(j.slot, static_cast<std::uint8_t>(j.vel));  // sin grabar
+            if (j.openSample) setModeLocked(Mode::SampleEdit);
         }
         engine.sampler().collectGarbage();
     }
@@ -9034,6 +9039,20 @@ bool Groovebox::browseLoadToSlot(int index, int slot) {
     const BEntry& e = i.br.entries[static_cast<size_t>(i.br.view[static_cast<size_t>(index)])];
     if (!e.audio) return false;
     i.brLoadEntryLocked(e, slot, false, 0);
+    return true;
+}
+bool Groovebox::loadFileToSlot(const std::string& id, const std::string& name, int slot, bool openSample) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    Impl& i = *p_;
+    if (!i.lib || id.empty() || slot < 0 || slot >= kSlots) return false;
+    Job j;
+    j.kind = JobKind::LoadSlot;
+    j.id = id;
+    j.name = name;
+    j.slot = slot;
+    j.openSample = openSample;
+    j.maxSeconds = kMaxLoadByIdSeconds;
+    i.post(std::move(j));
     return true;
 }
 void Groovebox::browseSetFilter(const std::string& text) {

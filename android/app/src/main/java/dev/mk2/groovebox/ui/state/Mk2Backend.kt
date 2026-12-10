@@ -47,6 +47,8 @@ interface Mk2Backend {
     fun browseUp()
     fun browseSelect(index: Int)
     fun browseLoadToSlot(index: Int, slot: Int)
+    /** Carga el archivo [id] (id de biblioteca) en el pad [slot]; con [openSample] termina en la página SAMPLE. */
+    fun loadFileToSlot(id: String, name: String, slot: Int, openSample: Boolean): Boolean
     fun browseSetFilter(text: String)
     fun browsePreviewEnabled(enabled: Boolean)
     /** Devuelve el nombre con el que se guardó ("" = el actual o PROJ_001...). */
@@ -195,6 +197,8 @@ object NativeBackend : Mk2Backend {
     override fun browseUp() = NativeBridge.browseUp()
     override fun browseSelect(index: Int) = NativeBridge.browseSelect(index)
     override fun browseLoadToSlot(index: Int, slot: Int) = NativeBridge.browseLoadToSlot(index, slot)
+    override fun loadFileToSlot(id: String, name: String, slot: Int, openSample: Boolean): Boolean =
+        NativeBridge.loadFileToSlot(id, name, slot, openSample)
     override fun browseSetFilter(text: String) = NativeBridge.browseSetFilter(text)
     override fun browsePreviewEnabled(enabled: Boolean) = NativeBridge.browsePreviewEnabled(enabled)
     override fun saveProject(name: String) = NativeBridge.saveProject(name)
@@ -316,6 +320,7 @@ object FakeBackend : Mk2Backend {
     override fun browseUp() {}
     override fun browseSelect(index: Int) {}
     override fun browseLoadToSlot(index: Int, slot: Int) {}
+    override fun loadFileToSlot(id: String, name: String, slot: Int, openSample: Boolean): Boolean = true
     override fun browseSetFilter(text: String) {}
     override fun browsePreviewEnabled(enabled: Boolean) {}
     override fun saveProject(name: String) = name.ifEmpty { "PROJ_004" }
