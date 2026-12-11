@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -89,7 +90,8 @@ import kotlin.math.roundToInt
  * tiene eventos en la secuencia). Vista BANCO (por defecto): filas = los 16 pads de `ui.bank` en orden 01..16 (sin sample
  * = atenuado y "--"). Vista USADOS: pads con eventos de cualquier banco + el seleccionado + los añadidos con "+ PISTA"
  * (su diálogo tiene pestañas A–H propias, sin cambiar el banco del núcleo). Columnas = pasos
- * del compás visible (o del loop entero con LOOP) según la rejilla. La rejilla y el cabezal son dos Canvas
+ * del compás visible (o del loop entero con LOOP) según la rejilla. Con el transporte en marcha el selector de compás sigue
+ * al compás que suena (SEGUIR; elegir un compás a mano lo apaga hasta el siguiente PLAY) y una línea vertical recorre la rejilla. La rejilla y el cabezal son dos Canvas
  * superpuestos: el de celdas solo se redibuja si cambian los eventos, los pendientes o la vista previa de un gesto, y
  * el cabezal (`ui.seqTick`) solo invalida su propio dibujo, así que el sondeo de 33 ms no recompone nada.
  * Los eventos se piden al núcleo una vez por `seq.revision` ([SeqEventsEffect]) y se guardan en `ui.seqEvents`.
@@ -110,6 +112,19 @@ fun SequenceScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
     var extra by remember { mutableStateOf<List<Int>>(emptyList()) }
     var usedView by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { ui.refreshAllNames() }
+
+    // Seguir la reproducción: con el transporte en marcha el selector de compás va al compás que suena. Elegir un compás a mano
+    // sonando lo apaga (el botón SEGUIR lo reactiva); al parar o volver a dar PLAY se rearma solo.
+    var follow by rememberSaveable { mutableStateOf(true) }
+    val running = ui.core.transport == "playing" || ui.core.transport == "recording"
+    LaunchedEffect(running) { follow = true }
+    val barTicks = seq?.barTicks ?: 0
+    // Solo cambia al cruzar un compás: no recompone con cada lectura del cabezal.
+    val playBar by remember(barTicks) { derivedStateOf { if (barTicks > 0) ui.seqTick.intValue / barTicks else 0 } }
+    LaunchedEffect(playBar, running, follow, showAll, seq?.bars) {
+        val n = seq?.bars ?: return@LaunchedEffect
+        if (running && follow && !showAll) bar = playBar.coerceIn(0, n - 1)
+    }
 
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Sin onLongPress en el LCD: la pulsación larga de las celdas (mover) no debe abrir el menú de paleta.
@@ -136,9 +151,10 @@ fun SequenceScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
                         extra = "Tc:${gridLabel(gridIdx)}",
                     )
                     SeqToolbar(
-                        ui, seq, gridIdx, { gridIdx = it }, barIdx, { bar = it }, showAll, { showAll = it },
+                        ui, seq, gridIdx, { gridIdx = it }, barIdx, { bar = it; if (running) follow = false }, showAll, { showAll = it },
                         onDialog = { dialog = it },
                         usedView = usedView, onUsedView = { usedView = it },
+                        follow = follow, onFollow = { follow = it },
                     )
                     SeqGrid(
                         ui, seq, usedView, extra, from, to, stepTicks, cols, showAll,
@@ -178,6 +194,8 @@ private fun SeqToolbar(
     onDialog: (SeqDialog) -> Unit,
     usedView: Boolean,
     onUsedView: (Boolean) -> Unit,
+    follow: Boolean,
+    onFollow: (Boolean) -> Unit,
 ) {
     // Bancos con eventos en la secuencia actual (bloques de 7: el índice 1 es el slot).
     val events = ui.seqEvents
@@ -223,6 +241,7 @@ private fun SeqToolbar(
                     LcdChoice("${b + 1}", !showAll && b == bar, { onAll(false); onBar(b) }, Modifier.width(52.dp))
                 }
             }
+            LcdChoice("SEGUIR", follow, { onFollow(!follow) }, Modifier.width(120.dp), size = 22.sp)
             LcdChoice("LOOP", showAll, { onAll(!showAll) }, Modifier.width(96.dp), size = 22.sp)
         }
     }

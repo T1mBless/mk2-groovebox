@@ -571,6 +571,177 @@ TEST(record_mid_block_timestamp_offsets_sound_and_tick) {
     if (s2.size() == 1) CHECK_EQ(s2[0].tick, 180u);  // 4500 * 0,04: el tick sí refleja el instante real
 }
 
+// ---- Golpes en el borde de la toma (pre-roll) ----
+// Lee una secuencia concreta (no solo la activa) con otro hilo "de control" mientras el motor procesa.
+static std::vector<SeqEvent> readSeqOf(Rig& r, int seq) {
+    std::vector<SeqEvent> out;
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread t([&] {
+        ok = r.eng.copySequenceRange(seq, 0, 1000000u, out, 5000);
+        done = true;
+    });
+    while (!done.load()) {
+        r.run(64);
+        std::this_thread::yield();
+    }
+    t.join();
+    CHECK(ok);
+    return out;
+}
+
+TEST(record_first_hit_before_first_block_goes_to_tick_0) {
+    // PLAY+REC: el transporte arranca al inicio del siguiente bloque; un golpe cuyo timestamp es anterior al bloque
+    // (el musico toco justo antes de que el audio recogiera el PLAY) cae en tick negativo: debe grabarse en el 0.
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, false);
+    r.eng.setRecordArmed(true);
+    r.run(1000);  // armado y parado
+    r.eng.play();
+    r.eng.padDown(3, 100, r.at(r.frame - 200));  // 200 muestras antes del bloque del PLAY = -8 ticks
+    r.run(1000);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].tick, 0u);
+}
+
+TEST(record_first_hit_inside_first_block_keeps_its_tick) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, false);
+    r.eng.setRecordArmed(true);
+    r.run(1000);
+    r.eng.play();
+    r.eng.padDown(3, 100, r.at(r.frame + 100));  // +4 ticks: sin cambios
+    r.run(1000);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].tick, 4u);
+}
+
+TEST(record_hit_just_before_count_in_end_goes_to_tick_0) {
+    for (int quant = 0; quant < 2; ++quant) {
+        Rig r;
+        r.eng.setTempo(120.0);
+        r.eng.setMetronome(false, true);  // con cuenta previa de un compas (96000 muestras)
+        if (quant) r.eng.setQuantize(true, Grid::Q16);
+        r.eng.setRecordArmed(true);
+        r.eng.play();
+        const int64_t down = 96000;                 // fin de la cuenta = downbeat de la toma
+        hitAt(r, down - 1200, 3, 100);              // 30 ms antes: 48 ticks
+        r.runTo(down + 5000, 1000);
+        CHECK_EQ(r.eng.snapshotStatus().transport, Transport::Recording);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(1));
+        if (s.size() == 1) {
+            CHECK_EQ(s[0].tick, 0u);
+            CHECK_EQ(s[0].slot, 3);
+        }
+        // Suena una sola vez (en vivo): el golpe grabado en la entrada no se redispara al empezar la toma.
+        CHECK_EQ(r.frames(Engine::HookKind::NoteOn, 3).size(), static_cast<size_t>(1));
+    }
+}
+
+TEST(record_hit_70ms_before_count_in_end_with_50ms_latency_goes_to_tick_0) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, true);
+    r.eng.setLatencyCompensationMs(50.0);
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+    hitAt(r, 96000 - 3360, 3, 100);  // 70 ms fisicos antes del downbeat: dentro de la ventana fija de 80 ms
+    r.runTo(96000 + 5000, 1000);
+    r.eng.stop();
+    const auto s = r.readSeq();
+    CHECK_EQ(s.size(), static_cast<size_t>(1));
+    if (s.size() == 1) CHECK_EQ(s[0].tick, 0u);
+}
+
+TEST(record_hit_far_before_count_in_end_is_not_recorded) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.eng.setMetronome(false, true);
+    r.eng.setRecordArmed(true);
+    r.eng.play();
+    hitAt(r, 96000 - 24000, 3, 100);  // una negra antes: es de la cuenta previa, no de la toma
+    r.runTo(96000 + 5000, 1000);
+    r.eng.stop();
+    CHECK_EQ(r.readSeq().size(), static_cast<size_t>(0));
+}
+
+TEST(record_hit_with_latency_comp_near_loop_start) {
+    // Primera pasada: el tick compensado negativo no hay "final de bucle anterior": va al 0.
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.setLatencyCompensationMs(10.0);  // 19,2 ticks
+        hitAt(r, 100, 3, 100);                 // 4 ticks - 19,2 = -15,2
+        r.run(1000);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(1));
+        if (s.size() == 1) CHECK_EQ(s[0].tick, 0u);
+    }
+    // Pasadas siguientes: ya hay un final de bucle anterior, el golpe se envuelve (no se pierde).
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.setLatencyCompensationMs(10.0);
+        hitAt(r, 192000 + 100, 3, 100);  // bucle de 2 compases = 192000 muestras
+        r.run(1000);
+        r.eng.stop();
+        const auto s = r.readSeq();
+        CHECK_EQ(s.size(), static_cast<size_t>(1));
+        if (s.size() == 1) CHECK_EQ(s[0].tick, 7680u - 15u);
+    }
+}
+
+TEST(record_hit_at_sequence_change_goes_to_new_sequence_tick_0) {
+    // A) golpe unos ms antes del cambio de secuencia: pertenece a la nueva, en su tick 0.
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.selectSequence(1);  // NEXT: cambia al acabar el bucle (192000 muestras)
+        hitAt(r, 192000 - 960, 3, 100);  // 20 ms = 38 ticks antes
+        r.runTo(192000 + 3000, 1000);
+        r.eng.stop();
+        const auto n = readSeqOf(r, 1);
+        const auto o = readSeqOf(r, 0);
+        CHECK_EQ(n.size(), static_cast<size_t>(1));
+        if (n.size() == 1) CHECK_EQ(n[0].tick, 0u);
+        CHECK_EQ(o.size(), static_cast<size_t>(0));
+        CHECK_EQ(r.frames(Engine::HookKind::NoteOn, 3).size(), static_cast<size_t>(1));
+    }
+    // B) golpe justo despues del cambio con compensacion de latencia (tick negativo): tick 0 de la nueva.
+    {
+        Rig r;
+        startRecording(r);
+        r.eng.setLatencyCompensationMs(10.0);
+        r.eng.selectSequence(1);
+        hitAt(r, 192000 + 100, 3, 100);
+        r.run(3000);
+        r.eng.stop();
+        const auto n = readSeqOf(r, 1);
+        CHECK_EQ(n.size(), static_cast<size_t>(1));
+        if (n.size() == 1) CHECK_EQ(n[0].tick, 0u);
+    }
+    // C) sin cambio de secuencia el golpe de antes del final del bucle se queda al final (no se mueve).
+    {
+        Rig r;
+        startRecording(r);
+        hitAt(r, 192000 - 960, 3, 100);
+        r.runTo(192000 + 3000, 1000);
+        r.eng.stop();
+        const auto o = readSeqOf(r, 0);
+        CHECK_EQ(o.size(), static_cast<size_t>(1));
+        if (o.size() == 1) CHECK_EQ(o[0].tick, 7680u - 38u);
+    }
+}
+
 TEST(timing_res_96_rounds_recorded_ticks_to_multiples_of_10) {
     const int64_t frames[] = {10123, 10130, 20001, 30007, 40013};  // 0,04 ticks por muestra
     const uint32_t want960[] = {405, 405, 800, 1200, 1601};          // 404,92; 405,2; 800,04; 1200,28; 1600,52

@@ -699,6 +699,7 @@ struct Ctl {
     std::array<int, kSequenceCount> seqBars{};         // espejo de las longitudes (el Engine las aplica por la cola)
     int seqWant = -1;                                  // ultima secuencia pedida que el Engine aun no ha publicado
     int viewPage = 0;                                  // pagina de 16 pasos visible (SEQ y STEP)
+    bool viewFollow = true;                            // SEQ EDIT sigue al compas que suena; un cambio a mano lo apaga hasta el siguiente PLAY
     Grid viewGrid = Grid::Q16;
     std::uint32_t viewGen = 0;                         // generacion pedida de la vista del Engine
     int stepSlot = -1;                                 // pad en edicion de STEP (-1 = el seleccionado)
@@ -833,6 +834,7 @@ struct UiCache {
     float meterL = 0, meterR = 0;
     bool clip = false;
     std::string message;
+    int seqHeadPx = -1;  // linea de reproduccion del LCD de SEQ EDIT (ultimo modelo dibujado)
 };
 
 }  // namespace
@@ -1158,6 +1160,7 @@ struct Groovebox::Impl {
 
     void doPlay() {
         ctl.userStopped = false;
+        ctl.viewFollow = true;
         engine.play();
     }
     void doStop() {
@@ -2664,8 +2667,20 @@ struct Groovebox::Impl {
         ctl.viewGen = engine.setView(static_cast<std::uint32_t>(ctl.viewPage) * pageTicksLocked(), gridTicks(ctl.viewGrid));
     }
     void setViewPageLocked(int p) {
+        const EngineStatus st = engine.snapshotStatus();
+        if (seqRunning(st) && std::max(p, 0) != ctl.viewPage) ctl.viewFollow = false;  // cambio a mano sonando: deja de seguir
         ctl.viewPage = std::max(p, 0);
-        applyViewLocked(engine.snapshotStatus());
+        applyViewLocked(st);
+    }
+    // SEQ EDIT con el transporte en marcha: la pagina visible sigue al compas que suena (pagina = 16 pasos de la rejilla;
+    // con 1/16 es el compas). Parado se rearma el seguimiento y la pagina no se toca. Solo lee el estado ya publicado.
+    void seqFollowLocked(const EngineStatus& st) {
+        if (!seqRunning(st)) {
+            ctl.viewFollow = true;
+            return;
+        }
+        if (!ctl.viewFollow || st.loopTicks == 0) return;
+        ctl.viewPage = std::min(static_cast<int>(st.tick / pageTicksLocked()), pageCountLocked(st.loopTicks) - 1);
     }
     void setViewGridLocked(int g) {
         g = std::min(std::max(g, 0), kGridCount - 1);
@@ -3092,12 +3107,16 @@ struct Groovebox::Impl {
         const std::string curName = ctl.seqNames[static_cast<size_t>(cur)];
         ps.blink = (clock() / (125 * kMs)) % 2 == 0;
         if (ctl.mode == Mode::SeqEdit || ctl.mode == Mode::StepSeq) {
+            if (ctl.mode == Mode::SeqEdit) seqFollowLocked(st);
             applyViewLocked(st);
             const bool ok = engine.viewGeneration() >= ctl.viewGen;
             const int pages = pageCountLocked(st.loopTicks);
             if (running && st.loopTicks > 0) {
                 const std::int64_t rel = static_cast<std::int64_t>(st.tick) - static_cast<std::int64_t>(ctl.viewPage) * pt;
-                if (rel >= 0 && rel < static_cast<std::int64_t>(pt)) m.sqHead = static_cast<int>(rel / g);
+                if (rel >= 0 && rel < static_cast<std::int64_t>(pt)) {
+                    m.sqHead = static_cast<int>(rel / g);
+                    m.sqHeadPx = static_cast<int>(rel * 128 / static_cast<std::int64_t>(pt));  // linea exacta sobre las 128 columnas de la rejilla
+                }
             }
             auto cells = [&](int slot, std::array<std::uint8_t, 16>& out) {
                 const std::uint16_t on = engine.viewMask(slot), acc = engine.viewAccent(slot);
@@ -3818,12 +3837,28 @@ struct Groovebox::Impl {
         seGenA = se.gen;
         se.chopBusy = false;
     }
+    // Start / End de la REGION = inicio / fin con que suena el pad: se escriben tambien en sus PadParams por el mismo
+    // camino que PROGRAM (editPad: llega al Sampler y se guarda en el proyecto). 0 en End = hasta el final del sample.
+    // No toca seSyncLocked (solo re-sincroniza si cambia el slot o el sample), asi que no borra el troceo.
+    void sePushRegionLocked() {
+        if (!se.smp || se.slot < 0 || se.slot >= kSlots) return;
+        const std::int64_t fr = seFramesLocked();
+        const auto st = static_cast<std::uint32_t>(std::max<std::int64_t>(0, se.start));
+        const std::uint32_t en = se.end >= fr ? 0u : static_cast<std::uint32_t>(se.end);
+        const PadParams& cur = padParams[static_cast<size_t>(se.slot)];
+        if (cur.sampleStart == st && cur.sampleEnd == en) return;
+        editPad(se.slot, [&](PadParams& q) {
+            q.sampleStart = st;
+            q.sampleEnd = en;
+        });
+    }
     void seSetStartLocked(std::int64_t f) {
         seSyncLocked();
         if (!se.smp) return;
         f = std::min(std::max<std::int64_t>(f, 0), se.end - 1);
         if (f == se.start) return;
         se.start = f;
+        sePushRegionLocked();
         if (seFreeFormLocked()) {
             const bool live = se.chop == SeChop::Live && se.slicePad.size() == se.slices.size();
             std::vector<std::uint32_t> v(1, static_cast<std::uint32_t>(f));
@@ -3846,6 +3881,7 @@ struct Groovebox::Impl {
         f = std::min(std::max<std::int64_t>(f, se.start + 1), seFramesLocked());
         if (f == se.end) return;
         se.end = f;
+        sePushRegionLocked();
         if (seFreeFormLocked()) {
             while (se.slices.size() > 1 && static_cast<std::int64_t>(se.slices.back()) >= f) {
                 se.slices.pop_back();
@@ -5871,6 +5907,7 @@ struct Groovebox::Impl {
                 break;
             case Button::PLAY_START:
                 ctl.userStopped = false;
+                ctl.viewFollow = true;
                 engine.playFromStart();
                 break;
             case Button::STOP:
@@ -6729,6 +6766,7 @@ struct Groovebox::Impl {
             m.sqGrid = ps.sm.sqGrid;
             m.sqNames = ps.sm.sqNames;
             m.sqHead = ps.sm.sqHead;
+            m.sqHeadPx = m.mode == Mode::SeqEdit ? ps.sm.sqHeadPx : -1;
             m.stSteps = ps.sm.stSteps;
             m.nsCur = ps.sm.nsCur;
             m.nsNext = ps.sm.nsNext;
@@ -6849,6 +6887,7 @@ struct Groovebox::Impl {
             cache.meterR = rt.meterR;
             cache.clip = m.clip;
             cache.message = m.message;
+            cache.seqHeadPx = m.sqHeadPx;
         }
     }
 
@@ -8826,6 +8865,7 @@ std::string Groovebox::noteName(int k) const {
 void Groovebox::hostPlayFromStart() {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->ctl.userStopped = false;
+    p_->ctl.viewFollow = true;
     p_->engine.playFromStart();
 }
 void Groovebox::hostToggleFullLevel() {
@@ -9115,6 +9155,10 @@ std::string Groovebox::browseFooter() const {
     BrowseLcd bl;
     p_->buildBrowseLcd(bl);
     return bl.footer;
+}
+int Groovebox::lcdSeqHeadPx() const {
+    std::lock_guard<std::mutex> sl(p_->statusMu);
+    return p_->cache.seqHeadPx;
 }
 bool Groovebox::isFirstRun() const { return listProjects().empty(); }
 bool Groovebox::isBusy() const { return p_->isBusy(); }

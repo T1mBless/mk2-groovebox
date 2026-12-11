@@ -1176,6 +1176,7 @@ void Engine::switchSeq(int i) {
     ++seqRev_;
     clearRec();
     resyncCursor();
+    noPrev_ = true;  // secuencia recien cambiada: sin compas anterior (solo importa si el transporte esta en marcha)
 }
 
 // Fin del loop (tickPos_ ya envuelto): song o NEXT.
@@ -1204,8 +1205,45 @@ void Engine::onLoopEnd() {
         stopNow();
         tickPos_ = 0.0;
     }
-    if (target >= 0 && target != cur_) switchSeq(target);
-    else if (stopSong) resyncCursor();
+    if (target >= 0 && target != cur_ && !stopSong) {
+        // Golpes grabados en los ultimos kPreRollMs de la secuencia que se cierra: pertenecen a la nueva (su tick 0).
+        SeqEvent moved[kSlots];
+        int nMoved = 0;
+        Sequence& old = seq();
+        for (int slot = 0; slot < kSlots; ++slot) {
+            if (!swMark_[slot]) continue;
+            swMark_[slot] = false;
+            if (swPass_[slot] + 1 != pass_) continue;  // marca de una pasada anterior (p. ej. tras un Locate)
+            for (uint32_t i = old.lowerBound(swTick_[slot]); i < old.size() && old[i].tick == swTick_[slot]; ++i) {
+                if (old[i].slot == slot && old[i].pass == swPass_[slot]) {
+                    moved[nMoved++] = old[i];
+                    old.removeAt(i);
+                    break;
+                }
+            }
+        }
+        switchSeq(target);
+        if (state_ == Transport::Playing || state_ == Transport::Recording) {
+            for (int k = 0; k < nMoved; ++k) {
+                const SeqEvent& e = moved[k];
+                const uint32_t tick = quantizeTick(0.0);
+                HitMods hm;
+                hm.tune = e.tune;
+                hm.cutoff = e.cutoff;
+                hm.length = e.length;
+                if (recordEvent(e.slot, e.vel, hm, tick, 0, nullptr) && held_[e.slot]) {
+                    recValid_[e.slot] = true;  // si sigue pulsado, el padUp fija la duracion
+                    recTick_[e.slot] = tick;
+                    recPass_[e.slot] = pass_;
+                }
+            }
+        }
+    } else if (stopSong) {
+        resyncCursor();
+    } else if (target >= 0 && target != cur_) {
+        switchSeq(target);
+    }
+    for (int i = 0; i < kSlots; ++i) swMark_[i] = false;
 }
 
 void Engine::songClamp() {
@@ -1573,6 +1611,7 @@ void Engine::beginRunning(Transport t) {
     repArmed_ = false;
     if (tickPos_ >= static_cast<double>(loopTicks()) || tickPos_ < 0.0) tickPos_ = 0.0;
     resyncCursor();
+    noPrev_ = tickPos_ == 0.0;  // toma desde el inicio: sin compas anterior donde envolver un golpe de tick negativo
     const double x = tickPos_ - kEpsDue * tps_;
     clickNext_ = x <= 0.0 ? 0.0 : std::ceil(x / kPpq) * kPpq;
     resyncBar();
@@ -1594,6 +1633,7 @@ void Engine::stopNow() {
     state_ = Transport::Stopped;
     repArmed_ = false;
     clearRec();
+    for (int i = 0; i < kSlots; ++i) preIn_[i] = false;
     if (next_ >= 0) switchSeq(next_);  // un NEXT en cola se aplica al parar
 }
 
@@ -1626,6 +1666,7 @@ void Engine::startTransport(bool fromStart) {
             repArmed_ = false;
             nPending_ = 0;
             clearRec();
+            for (int i = 0; i < kSlots; ++i) preIn_[i] = false;
         } else {
             beginRunning(Transport::Recording);
         }
@@ -1683,15 +1724,85 @@ void Engine::padDownNow(const BlockCmd& bc) {
     if (repeatOn_) return;   // los golpes los genera el repeat
     if (muted_[slot]) return;  // silenciado: ni suena ni se graba
     playNote(slot, vel, bc.c.mods);
-    if (state_ != Transport::Recording) return;  // la cuenta previa y el play no graban
     const double latSamples = latMs_ * 1e-3 * static_cast<double>(rate_);
-    const double raw = tickPos_ + (bc.offF - static_cast<double>(curPos_) - latSamples) * tps_;
-    const uint32_t tick = quantizeTick(raw);
+    const double latTicks = latSamples * tps_;
+    const double dtTicks = (bc.offF - static_cast<double>(curPos_)) * tps_;  // instante del golpe respecto al cabezal del bloque
+    if (state_ == Transport::CountIn) {
+        // Pre-roll: un golpe en los ultimos kPreRollMs de la cuenta previa (el musico se adelanta al downbeat) se
+        // graba en el inicio de la toma. Antes se descartaba: la cuenta previa no graba y el primer golpe se perdia.
+        const double rem = static_cast<double>(kTicksPerBar) - (ciPos_ + dtTicks);  // ticks hasta el downbeat
+        if (rem <= preRollTicks()) {  // ventana FISICA fija: no se estrecha con la latencia compensada
+            preIn_[slot] = true;
+            preInVel_[slot] = vel;
+            preInMods_[slot] = bc.c.mods;
+            preInDownT_[slot] = static_cast<double>(samplesDone_) + bc.offF;
+        }
+        return;
+    }
+    if (state_ != Transport::Recording) return;  // el play sin grabar no graba
+    const double raw = tickPos_ + dtTicks - latTicks;
+    uint32_t tick;
+    if (noPrev_ && raw < 0.0 && raw + latTicks >= -preRollTicks()) {
+        // Antes del inicio de la toma / de la secuencia recien cambiada no hay compas anterior donde envolver: al 0.
+        tick = quantizeTick(0.0);
+    } else {
+        tick = quantizeTick(raw);
+    }
     if (recordEvent(slot, vel, bc.c.mods, tick, 0, nullptr)) {
         recValid_[slot] = true;
         recTick_[slot] = tick;
         recPass_[slot] = pass_;
         downT_[slot] = static_cast<double>(samplesDone_) + bc.offF;
+        // Golpe en los ultimos kPreRollMs antes de un cambio de secuencia: se marca para pasarlo a la nueva (onLoopEnd).
+        const double L = static_cast<double>(loopTicks());
+        if (raw >= L - preRollTicks() && raw < L && loopEndTarget() >= 0) {
+            swMark_[slot] = true;
+            swTick_[slot] = tick;
+            swPass_[slot] = pass_;
+        }
+    }
+}
+
+// Ventana de pre-roll en ticks: kPreRollMs, con tope de 1/16 (a tempos altos 80 ms ya serian mas de una semicorchea).
+double Engine::preRollTicks() const {
+    return std::min(static_cast<double>(gridTicks(Grid::Q16)), kPreRollMs * 1e-3 * static_cast<double>(rate_) * tps_);
+}
+
+// Secuencia a la que saltara el motor al acabar el bucle actual (misma logica que onLoopEnd, sin modificar nada);
+// -1 si sigue en la misma o el transporte se parara.
+int Engine::loopEndTarget() const {
+    int target = -1;
+    if (songMode_ && songN_ > 0) {
+        int pos = std::min(std::max(songPos_, 0), songN_ - 1);
+        if (songRestart_) {
+            pos = 0;
+        } else if (songRep_ + 1 >= static_cast<int>(song_[pos].reps)) {
+            if (++pos >= songN_) {
+                pos = 0;
+                if (!songLoop_) return -1;
+            }
+        }
+        target = song_[pos].seq;
+    } else if (next_ >= 0) {
+        target = next_;
+    }
+    return target >= 0 && target != cur_ ? target : -1;
+}
+
+// Cierra la cuenta previa: los golpes de pre-roll pasan a la secuencia en el inicio de la toma (ya en la pasada nueva,
+// asi que no se redisparan: ya sonaron en vivo).
+void Engine::applyPreIn() {
+    for (int slot = 0; slot < kSlots; ++slot) {
+        if (!preIn_[slot]) continue;
+        preIn_[slot] = false;
+        if (muted_[slot]) continue;
+        const uint32_t tick = quantizeTick(tickPos_);
+        if (recordEvent(slot, preInVel_[slot], preInMods_[slot], tick, 0, nullptr) && held_[slot]) {
+            recValid_[slot] = true;
+            recTick_[slot] = tick;
+            recPass_[slot] = pass_;
+            downT_[slot] = preInDownT_[slot];
+        }
     }
 }
 
@@ -1919,6 +2030,7 @@ void Engine::exec(const BlockCmd& bc) {
                 nPending_ = 0;
                 ++pass_;
                 clearRec();
+                noPrev_ = false;
                 repArmed_ = false;
                 resyncClick();
                 resyncBar();
@@ -2034,6 +2146,7 @@ bool Engine::fireDue() {
             if (repNext_ >= L) repNext_ -= L;
             if (clickNext_ >= L) clickNext_ -= L;
             any = true;
+            noPrev_ = false;  // ya hay un compas anterior (onLoopEnd lo vuelve a poner si cambia de secuencia)
             onLoopEnd();  // song o NEXT: cambia de secuencia en esta misma muestra
         }
     } else if (state_ == Transport::CountIn) {
@@ -2045,6 +2158,7 @@ bool Engine::fireDue() {
         }
         if (ciPos_ + eps >= bar) {
             beginRunning(Transport::Recording);
+            applyPreIn();
             any = true;
         }
     }

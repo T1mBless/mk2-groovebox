@@ -4458,6 +4458,92 @@ TEST(sample_apply_pads_mode_shares_the_sample_and_sets_start_end_per_pad) {
     CHECK(r.gb.slotSample(48) == nullptr);
 }
 
+namespace {
+// Dos mitades de nivel distinto (0,1 y 0,5): permite oir (por el nivel de salida) desde donde suena un pad.
+std::shared_ptr<Sample> synthSteps(size_t frames) {
+    auto s = std::make_shared<Sample>();
+    s->name = "steps";
+    s->sampleRate = kSeRate;
+    s->channels = 2;
+    s->data.resize(frames * 2);
+    for (size_t i = 0; i < frames; ++i)
+        for (int c = 0; c < 2; ++c) s->data[i * 2 + static_cast<size_t>(c)] = i < frames / 2 ? 0.1f : 0.5f;
+    return s;
+}
+}  // namespace
+
+TEST(sample_page_region_start_end_write_the_pad_params_after_chop) {
+    Rig r;
+    CHECK(r.attach());
+    seLoad(r, 20, synthSteps(80000));
+    CHECK(r.gb.sampleApply(0, "pads"));  // 8 cortes de 10000 en los pads 0..7 (slots 0..7)
+    settle(r);
+    // El pad 3 es el corte [30000, 40000): suena la mitad suave.
+    r.gb.selectSlot(3);
+    r.gb.setMode(Mode::Program);
+    CHECK(std::abs(num(fieldValue(r, "start")) - 30000.0 / kSeRate) < 0.0011);
+    r.padHit(3, 127);
+    const float lo = peakOf(r.capture(40));
+    r.render(40);
+    CHECK(lo > 0.001f);
+    // SAMPLE START (boton del MK2) abre la pagina SAMPLE del pad seleccionado.
+    r.press(Button::SAMPLE_START);
+    CHECK(r.gb.page().mode == Mode::SampleEdit);
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 3);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 30000);
+    CHECK_EQ(r.gb.status().sampleEdit.end, 40000);
+    r.gb.sampleSetEnd(60000);    // agarradera de la tablet: tambien escribe el pad
+    r.gb.sampleSetStart(45000);
+    r.gb.setMode(Mode::Program);
+    CHECK(std::abs(num(fieldValue(r, "start")) - 45000.0 / kSeRate) < 0.0011);
+    CHECK(std::abs(num(fieldValue(r, "end")) - 60000.0 / kSeRate) < 0.0011);
+    // El Sampler lo recibio: el pad suena ya desde la mitad fuerte.
+    r.padHit(3, 127);
+    const float hi = peakOf(r.capture(40));
+    CHECK(hi > lo * 3.0f);
+    r.render(40);
+    // Volver a la pagina SAMPLE no re-sincroniza: la region y el troceo EQUAL siguen siendo los editados.
+    r.gb.setMode(Mode::SampleEdit);
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.start, 45000);
+    CHECK_EQ(se.end, 60000);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(static_cast<int>(se.slices[0]), 45000);
+    // Con el jog desde el campo Start (EQUAL: region, no corte interior): el pad sigue la region y se re-trocea.
+    r.press(Button::SAMPLE_START);
+    r.jog(2);
+    se = r.gb.status().sampleEdit;
+    CHECK(se.start > 45000);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(static_cast<int>(se.slices[0]), static_cast<int>(se.start));
+    r.gb.setMode(Mode::Program);
+    CHECK(std::abs(num(fieldValue(r, "start")) - static_cast<double>(se.start) / kSeRate) < 0.0011);
+    // End = final del sample: 0 ("hasta el final") como en PROGRAM.
+    r.gb.setMode(Mode::SampleEdit);
+    r.gb.sampleSetEnd(80000);
+    r.gb.setMode(Mode::Program);
+    CHECK(std::abs(num(fieldValue(r, "end")) - 80000.0 / kSeRate) < 0.0011);
+    // Otro pad no se ve afectado.
+    r.gb.selectSlot(4);
+    CHECK(std::abs(num(fieldValue(r, "start")) - 40000.0 / kSeRate) < 0.0011);
+}
+
+TEST(sample_page_inner_cut_edit_does_not_write_the_pad_params) {
+    Rig r;
+    seLoad(r, 5, synthRamp(100000));
+    r.gb.sliceAdd(30000);  // MANUAL con cortes
+    r.gb.sliceAdd(60000);
+    r.gb.sampleSelectSlice(1);
+    CHECK(r.attach());
+    r.press(Button::SAMPLE_START);
+    r.jog(3);  // borde interior: mueve el corte, no la region
+    CHECK(r.gb.status().sampleEdit.slices[1] != 30000u);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 0);
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "start"), std::string("0.000"));
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 5);
+}
+
 TEST(sample_apply_new_mode_makes_independent_samples_with_the_right_lengths) {
     Rig r;
     seLoad(r, 5, synthRamp(80000));
@@ -6071,6 +6157,95 @@ TEST(seq_page_fields_copy_clear_confirmations_and_view) {
     CHECK(!r.t.sysex.empty());
 }
 
+TEST(seq_edit_follows_the_playing_bar_until_changed_by_hand) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.setBpm(240.0);  // 1 compas = 1 s = 187,5 bloques de 256
+    modePad(r, 5);       // SEQ EDIT
+    CHECK(r.gb.page().mode == Mode::SeqEdit);
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/2"));
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.lcdSeqHeadPx(), -1);  // parado: sin linea de reproduccion
+    // Parado: la pagina no se mueve sola.
+    r.render(20);
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/2"));
+    r.gb.play();
+    r.render(100);  // ~0,53 s: compas 1
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/2"));
+    CHECK_EQ(r.gb.status().seq.stepBar, 0);
+    {
+        const int px = r.gb.lcdSeqHeadPx();  // ~0,53 de 128 columnas
+        CHECK(px > 55 && px < 80);
+    }
+    r.render(120);  // ~1,2 s: al pasar al compas 2 la vista cambia sola
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "bar"), std::string("2/2"));
+    CHECK_EQ(r.gb.status().seq.stepBar, 1);
+    {
+        const int px = r.gb.lcdSeqHeadPx();  // posicion dentro del compas 2 (~0,2)
+        CHECK(px >= 0 && px < 50);
+    }
+    // Cambio a mano sonando: deja de seguir.
+    r.gb.adjustField(fieldIdx(r, "bar"), -1, false);
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/2"));
+    r.render(40);  // sigue en el compas 2 del loop, pero la vista se queda
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "bar"), std::string("1/2"));
+    CHECK_EQ(r.gb.lcdSeqHeadPx(), -1);  // la linea solo se dibuja si el compas que suena es el visible
+    // Parar y volver a dar PLAY: vuelve a seguir.
+    r.gb.stop();
+    r.gb.stop();  // rebobina
+    r.render(4);
+    r.gb.pumpUi();
+    r.gb.play();
+    r.render(230);  // ~1,2 s desde el principio: compas 2
+    r.gb.pumpUi();
+    CHECK_EQ(fieldValue(r, "bar"), std::string("2/2"));
+}
+
+TEST(lcd_seq_page_draws_the_playhead_line_inverted_over_filled_cells) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.setMode(Mode::SeqEdit);
+    app::lcdc::Model m;
+    m.mode = Mode::SeqEdit;
+    m.fields = r.gb.page().fields;
+    m.titleLeft = "SEQ 01";
+    m.titleRight = "BAR 1/2";
+    for (int row = 0; row < 6; ++row) {
+        m.sqNames[static_cast<size_t>(row)] = "A0" + std::to_string(row + 1);
+        for (int k = 0; k < 16; k += 2) m.sqGrid[static_cast<size_t>(row)][static_cast<size_t>(k)] = 1;
+    }
+    Framebuffer a, b;
+    app::lcdc::draw(a, m);
+    m.sqHeadPx = 40;  // x = 68, sobre la celda 5 (impar: vacia) en x 28+40
+    app::lcdc::Model m0 = m;
+    m0.sqHeadPx = -1;
+    CHECK(m != m0);  // el modelo distingue la posicion (redibujado solo si cambia)
+    app::lcdc::draw(b, m);
+    int diff = 0;
+    for (int y = 0; y < 80; ++y)
+        for (int x = 0; x < 160; ++x)
+            for (int c = 0; c < 3; ++c)
+                if (a.data()[(y * 160 + x) * 3 + c] != b.data()[(y * 160 + x) * 3 + c]) {
+                    ++diff;
+                    CHECK(x == 68 && y >= 11 && y <= 53);  // solo cambia la columna de la linea
+                    break;
+                }
+    CHECK_EQ(diff, 43);  // y 11..53
+    // La linea es siempre visible: en cada fila difiere del dibujo sin linea (tinta sobre fondo y fondo sobre tinta).
+    m.sqHeadPx = 16;  // x = 44 = celda 2 (llena en x 44..49)
+    Framebuffer c;
+    app::lcdc::draw(c, m);
+    int diff2 = 0;
+    for (int y = 11; y <= 53; ++y)
+        if (a.data()[(y * 160 + 44) * 3] != c.data()[(y * 160 + 44) * 3]) ++diff2;
+    CHECK_EQ(diff2, 43);
+}
+
 TEST(step_page_bank_change_moves_edited_pad_to_same_pad_of_new_bank) {
     Rig r;
     r.gb.loadTestKit(0);
@@ -6665,6 +6840,7 @@ TEST(seq_step_next_song_lcd_frames_stay_within_the_png_budget) {
                     for (int k = 0; k < 16; ++k) m.sqGrid[static_cast<size_t>(row)][static_cast<size_t>(k)] = static_cast<std::uint8_t>(rnd() % 3);
                 }
                 m.sqHead = 9;
+                m.sqHeadPx = 77;  // la linea de reproduccion entra en el presupuesto
             } else if (c.mode == Mode::StepSeq) {
                 m.titleLeft = "STEP A06 hat_open";
                 m.titleRight = "B2 1/16";

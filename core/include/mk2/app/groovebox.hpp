@@ -700,6 +700,7 @@ public:
     bool loadProject(const std::string& id);        // id de listProjects(); para el transporte y aplica todo junto
     std::vector<ProjectInfo> listProjects() const;  // lee el disco en el hilo que llama: no usar en el callback MIDI
     std::string currentProjectName() const;
+    int lcdSeqHeadPx() const;              // SEQ EDIT: columna 0..127 de la linea de reproduccion del LCD del MK2 (-1 = sin linea); para pruebas
     std::string browseFooter() const;      // pie del LCD del MK2 en BROWSE ("2.53s 44k ST >A06", "PROJ", "DIR")
     bool isBusy() const;                    // el trabajador tiene trabajo en cola o en curso
     bool waitIdle(int timeoutMs = 10000);   // espera a !isBusy() (pruebas); false si vence el tiempo

@@ -474,6 +474,9 @@ private:
     void switchSeq(int i);
     void songAlign(bool fromStart);
     void onLoopEnd();
+    int loopEndTarget() const;
+    double preRollTicks() const;
+    void applyPreIn();
     void relocateAfterLength();
     void copySeqNow(int src, int dst);
     void clearSeqNow(int i);
@@ -637,6 +640,20 @@ private:
     bool recValid_[kSlots] = {};
     uint32_t recTick_[kSlots] = {};
     uint32_t recPass_[kSlots] = {};
+
+    // Pre-roll: un golpe hasta kPreRollMs ANTES del inicio de una toma no se pierde ni se envuelve al final del bucle.
+    //  - cuenta previa: se guarda en preIn_ y se graba en el inicio de la toma al acabar la cuenta (applyPreIn);
+    //  - tick negativo al inicio de la toma o de una secuencia recien cambiada (noPrev_): se graba en el tick 0;
+    //  - golpe justo antes de un cambio de secuencia: se marca (swMark_) y onLoopEnd lo pasa al tick 0 de la nueva.
+    static constexpr double kPreRollMs = 80.0;
+    bool noPrev_ = false;
+    bool preIn_[kSlots] = {};
+    uint8_t preInVel_[kSlots] = {};
+    HitMods preInMods_[kSlots] = {};
+    double preInDownT_[kSlots] = {};
+    bool swMark_[kSlots] = {};
+    uint32_t swTick_[kSlots] = {};
+    uint32_t swPass_[kSlots] = {};
 
     // Click
     int clickLen_ = 0, clickN_ = 0;

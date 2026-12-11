@@ -86,6 +86,7 @@ struct Model {
     std::array<std::array<std::uint8_t, 16>, 6> sqGrid{};  // SEQ: 6 pistas x 16 pasos (0 vacio, 1 evento, 2 acento)
     std::array<std::string, 6> sqNames{};                  // etiqueta de cada pista ("A06")
     int sqHead = -1;                                       // celda del cabezal (SEQ y STEP), -1 = ninguna
+    int sqHeadPx = -1;                                     // SEQ: columna 0..127 (x = 28 + px) de la linea de reproduccion, -1 = ninguna
     std::array<std::uint8_t, 16> stSteps{};                // STEP: los 16 pasos del pad en edicion (0, 1, 2)
     int nsCur = -1, nsNext = -1;                           // NEXT SEQ: actual y en cola (0..15)
     std::array<bool, 16> nsUsed{};                         // NEXT SEQ: secuencias con eventos
@@ -144,7 +145,7 @@ struct Model {
                seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt &&
                seLive == o.seLive && seLiveCount == o.seLiveCount && sePlayPx == o.sePlayPx &&
                riState == o.riState && riTime == o.riTime && riL == o.riL && riR == o.riR && riThr == o.riThr &&
-               riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead &&
+               riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead && sqHeadPx == o.sqHeadPx &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
                sgPlay == o.sgPlay && sgUsed == o.sgUsed && sgCurSeq == o.sgCurSeq && sgPlaySeq == o.sgPlaySeq && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
@@ -594,6 +595,17 @@ inline void drawSeq(Ctx& c, const Model& m) {
         }
     }
     if (m.sqHead >= 0 && m.sqHead < 16) c.fb.fillRect(28 + m.sqHead * 8, 54, 6, 2, c.ink);
+    // Linea de reproduccion: vertical sobre toda la rejilla, en la posicion exacta del tick dentro del compas visible.
+    // Sobre las celdas llenas se dibuja en el color del fondo (inversa) para que se vea; el resto en tinta.
+    if (m.sqHeadPx >= 0 && m.sqHeadPx < 128) {
+        const int x = 28 + m.sqHeadPx;
+        const std::uint8_t* d = c.fb.data();
+        for (int y = 11; y <= 53; ++y) {
+            const std::uint8_t* q = d + (static_cast<size_t>(y) * Framebuffer::kWidth + static_cast<size_t>(x)) * 3;
+            const bool isInk = q[0] == c.ink.r && q[1] == c.ink.g && q[2] == c.ink.b;
+            c.fb.setPixel(x, y, isInk ? c.bg : c.ink);
+        }
+    }
     {
         int x = 2;
         x += seg(c, x, 58, "S" + val(m, "seq"), focused(m, "seq"));
