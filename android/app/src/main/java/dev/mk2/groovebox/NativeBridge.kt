@@ -244,8 +244,12 @@ object NativeBridge {
     /** [aux] 0..3 = A..D; [amount] 0..1. */
     external fun mixSetSend(slot: Int, aux: Int, amount: Float)
     external fun mixSetSolo(slot: Int, on: Boolean)
-    /** [band] 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB (valores reales, no normalizados). */
-    external fun mixSetEq(slot: Int, band: Int, value: Float)
+    /**
+     * EQ paramétrico de 4 bandas del pad (valores reales, no normalizados). [band] 0..3: [param] 0 TYPE (0 LOW CUT, 1 LOW SHELF,
+     * 2 BELL, 3 HIGH SHELF, 4 HIGH CUT, 5 NOTCH), 1 FREQ Hz (20..20000), 2 GAIN dB (±18), 3 Q (0,3..10), 4 ON (0/1).
+     * [band] -1 = el EQ entero: [param] 4 = ON / bypass, 5 = valores por defecto.
+     */
+    external fun mixSetEq(slot: Int, band: Int, param: Int, value: Float)
     /** Vol del programa (banco 0..7) en dB. */
     external fun pgmSetVol(bank: Int, db: Float)
     /** [chain] 0..127 pad, 128..135 programa, 136..139 AUX, 140 MASTER; [type] "off"|"eq"|"filter"|"comp"|"drive"|"chorus"|"delay"|"reverb"|"vinyl". El aviso FX FULL sale en "message". */

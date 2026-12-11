@@ -1697,4 +1697,317 @@ void Eq3::process(float* buf, int frames) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EQ parametrico del canal (PadEq / ParamEq)
+// ---------------------------------------------------------------------------
+static EqBand eqDefaultBand(int i) {
+    EqBand b;
+    switch (i) {
+        case 0: b.type = EqType::LowShelf; b.freq = 100.0f; b.q = 0.7071f; break;
+        case 1: b.type = EqType::Bell; b.freq = 400.0f; b.q = 1.0f; break;
+        case 2: b.type = EqType::Bell; b.freq = 2500.0f; b.q = 1.0f; break;
+        default: b.type = EqType::HighShelf; b.freq = 8000.0f; b.q = 0.7071f; break;
+    }
+    return b;
+}
+
+void PadEq::setDefaultBand(int i) { band[i] = eqDefaultBand(i); }
+
+void PadEq::setDefaults() {
+    on = true;
+    for (int i = 0; i < kEqBands; ++i) setDefaultBand(i);
+}
+
+const char* eqTypeId(EqType t) {
+    static const char* const n[kEqTypes] = {"lowcut", "lowshelf", "bell", "highshelf", "highcut", "notch"};
+    const int i = static_cast<int>(t);
+    return i >= 0 && i < kEqTypes ? n[i] : "bell";
+}
+
+bool eqTypeFromId(const std::string& id, EqType& out) {
+    for (int i = 0; i < kEqTypes; ++i)
+        if (id == eqTypeId(static_cast<EqType>(i))) {
+            out = static_cast<EqType>(i);
+            return true;
+        }
+    return false;
+}
+
+const char* eqTypeName(EqType t) {
+    static const char* const n[kEqTypes] = {"LOW CUT", "LOW SHELF", "BELL", "HIGH SHELF", "HIGH CUT", "NOTCH"};
+    const int i = static_cast<int>(t);
+    return i >= 0 && i < kEqTypes ? n[i] : "BELL";
+}
+
+const char* eqTypeShort(EqType t) {
+    static const char* const n[kEqTypes] = {"LCUT", "LSH", "BELL", "HSH", "HCUT", "NTCH"};
+    const int i = static_cast<int>(t);
+    return i >= 0 && i < kEqTypes ? n[i] : "BELL";
+}
+
+void eqSanitize(PadEq& e) {
+    auto cl = [](float v, float lo, float hi, float def) { return !(v == v) ? def : (v < lo ? lo : (v > hi ? hi : v)); };
+    for (int i = 0; i < kEqBands; ++i) {
+        const EqBand d = eqDefaultBand(i);
+        EqBand& b = e.band[i];
+        if (static_cast<int>(b.type) >= kEqTypes) b.type = d.type;
+        b.freq = cl(b.freq, kEqMinHz, kEqMaxHz, d.freq);
+        b.gainDb = cl(b.gainDb, -kEqMaxDb, kEqMaxDb, 0.0f);
+        b.q = cl(b.q, kEqMinQ, kEqMaxQ, d.q);
+    }
+}
+
+bool eqBandNeeded(const EqBand& b) {
+    return b.on && (!eqTypeHasGain(b.type) || std::fabs(b.gainDb) > 0.005f);
+}
+
+bool eqIsFlat(const PadEq& e) {
+    if (!e.on) return true;
+    for (const EqBand& b : e.band)
+        if (eqBandNeeded(b)) return false;
+    return true;
+}
+
+void eqBandCoefs(const EqBand& bd, double sr, double out[5]) {
+    const double fmax = 0.45 * sr;
+    double f0 = static_cast<double>(bd.freq);
+    f0 = f0 < static_cast<double>(kEqMinHz) ? static_cast<double>(kEqMinHz) : (f0 > fmax ? fmax : f0);
+    const double q = std::min(std::max(static_cast<double>(bd.q), static_cast<double>(kEqMinQ)), static_cast<double>(kEqMaxQ));
+    const double w0 = 2.0 * kPi * f0 / sr;
+    const double cs = std::cos(w0), sn = std::sin(w0);
+    const double alpha = sn / (2.0 * q);
+    const double db = std::min(std::max(static_cast<double>(bd.gainDb), -static_cast<double>(kEqMaxDb)), static_cast<double>(kEqMaxDb));
+    const double A = std::pow(10.0, db / 40.0);
+    double b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+    switch (bd.type) {
+        case EqType::LowCut:
+            b0 = (1.0 + cs) * 0.5;
+            b1 = -(1.0 + cs);
+            b2 = b0;
+            a0 = 1.0 + alpha;
+            a1 = -2.0 * cs;
+            a2 = 1.0 - alpha;
+            break;
+        case EqType::HighCut:
+            b0 = (1.0 - cs) * 0.5;
+            b1 = 1.0 - cs;
+            b2 = b0;
+            a0 = 1.0 + alpha;
+            a1 = -2.0 * cs;
+            a2 = 1.0 - alpha;
+            break;
+        case EqType::Notch:
+            b0 = 1.0;
+            b1 = -2.0 * cs;
+            b2 = 1.0;
+            a0 = 1.0 + alpha;
+            a1 = -2.0 * cs;
+            a2 = 1.0 - alpha;
+            break;
+        case EqType::Bell:
+            b0 = 1.0 + alpha * A;
+            b1 = -2.0 * cs;
+            b2 = 1.0 - alpha * A;
+            a0 = 1.0 + alpha / A;
+            a1 = -2.0 * cs;
+            a2 = 1.0 - alpha / A;
+            break;
+        case EqType::LowShelf: {
+            const double tsa = 2.0 * std::sqrt(A) * alpha;
+            b0 = A * ((A + 1.0) - (A - 1.0) * cs + tsa);
+            b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cs);
+            b2 = A * ((A + 1.0) - (A - 1.0) * cs - tsa);
+            a0 = (A + 1.0) + (A - 1.0) * cs + tsa;
+            a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cs);
+            a2 = (A + 1.0) + (A - 1.0) * cs - tsa;
+            break;
+        }
+        case EqType::HighShelf: {
+            const double tsa = 2.0 * std::sqrt(A) * alpha;
+            b0 = A * ((A + 1.0) + (A - 1.0) * cs + tsa);
+            b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cs);
+            b2 = A * ((A + 1.0) + (A - 1.0) * cs - tsa);
+            a0 = (A + 1.0) - (A - 1.0) * cs + tsa;
+            a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cs);
+            a2 = (A + 1.0) - (A - 1.0) * cs - tsa;
+            break;
+        }
+    }
+    const double inv = 1.0 / a0;
+    out[0] = b0 * inv;
+    out[1] = b1 * inv;
+    out[2] = b2 * inv;
+    out[3] = a1 * inv;
+    out[4] = a2 * inv;
+}
+
+double eqResponseDb(const PadEq& e, double hz, double sr) {
+    if (!e.on) return 0.0;
+    const double w = 2.0 * kPi * hz / sr;
+    const double c1 = std::cos(w), s1 = std::sin(w), c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
+    double db = 0.0;
+    for (const EqBand& b : e.band) {
+        if (!eqBandNeeded(b)) continue;
+        double c[5];
+        eqBandCoefs(b, sr, c);
+        // H(e^jw) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)
+        const double nr = c[0] + c[1] * c1 + c[2] * c2, ni = -(c[1] * s1 + c[2] * s2);
+        const double dr = 1.0 + c[3] * c1 + c[4] * c2, di = -(c[3] * s1 + c[4] * s2);
+        const double n2 = nr * nr + ni * ni, d2 = dr * dr + di * di;
+        db += 10.0 * std::log10(std::max(n2, 1e-30) / std::max(d2, 1e-30));
+    }
+    return db;
+}
+
+void ParamEq::prepare(int sampleRate) {
+    rate_ = sampleRate > 8000 ? sampleRate : 48000;
+    coef_ = static_cast<float>(1.0 - std::exp(-static_cast<double>(kCtl) / (0.010 * static_cast<double>(rate_))));
+    mStep_ = static_cast<float>(1.0 / (0.006 * static_cast<double>(rate_)));
+    for (Band& b : b_) b = Band();
+    ctl_ = 0;
+}
+
+void ParamEq::reset() {
+    for (Band& b : b_) {
+        for (auto& c : b.z) c[0] = c[1] = 0.0f;
+    }
+    ctl_ = 0;
+}
+
+void ParamEq::setTargets(const PadEq& in, bool snap) {
+    PadEq e = in;
+    eqSanitize(e);
+    for (int i = 0; i < kEqBands; ++i) {
+        Band& b = b_[i];
+        b.tgt = e.band[i];
+        b.tgt.on = e.on && e.band[i].on;
+        b.wanted = eqBandNeeded(b.tgt);
+        if (snap) {
+            if (b.wanted) {
+                activate(b);
+                b.m = b.mTgt = 1.0f;
+            } else {
+                b.act = false;
+                b.m = b.mTgt = 0.0f;
+                for (auto& c : b.z) c[0] = c[1] = 0.0f;
+            }
+        }
+    }
+}
+
+void ParamEq::activate(Band& b) {
+    b.curType = b.tgt.type;
+    b.curFreq = b.tgt.freq;
+    b.curGain = b.tgt.gainDb;
+    b.curQ = b.tgt.q;
+    for (auto& c : b.z) c[0] = c[1] = 0.0f;
+    b.act = true;
+    recalc(b);
+}
+
+void ParamEq::recalc(Band& b) {
+    EqBand e;
+    e.type = b.curType;
+    e.freq = b.curFreq;
+    e.gainDb = b.curGain;
+    e.q = b.curQ;
+    double c[5];
+    eqBandCoefs(e, static_cast<double>(rate_), c);
+    for (int k = 0; k < 5; ++k) b.c[k] = static_cast<float>(c[k]);
+}
+
+void ParamEq::tick() {
+    for (Band& b : b_) {
+        bool want = b.wanted;
+        if (b.act && want && b.tgt.type != b.curType) want = false;  // cambio de tipo: sale el viejo y vuelve a entrar el nuevo
+        if (want && !b.act) {
+            activate(b);
+            b.m = 0.0f;
+        }
+        b.mTgt = want ? 1.0f : 0.0f;
+        if (!b.act) continue;
+        bool ch = false;
+        if (b.curGain != b.tgt.gainDb) {
+            b.curGain += (b.tgt.gainDb - b.curGain) * coef_;
+            if (std::fabs(b.tgt.gainDb - b.curGain) < 0.005f) b.curGain = b.tgt.gainDb;
+            ch = true;
+        }
+        if (b.curFreq != b.tgt.freq) {
+            const float lr = std::log2(b.tgt.freq / b.curFreq);
+            b.curFreq = std::fabs(lr) < 0.001f ? b.tgt.freq : b.curFreq * std::exp2(lr * coef_);
+            ch = true;
+        }
+        if (b.curQ != b.tgt.q) {
+            b.curQ += (b.tgt.q - b.curQ) * coef_;
+            if (std::fabs(b.tgt.q - b.curQ) < 0.001f) b.curQ = b.tgt.q;
+            ch = true;
+        }
+        if (ch && b.curType == b.tgt.type) recalc(b);
+    }
+}
+
+void ParamEq::runBand(Band& b, float* p, int n) {
+    const float b0 = b.c[0], b1 = b.c[1], b2 = b.c[2], a1 = b.c[3], a2 = b.c[4];
+    float m = b.m;
+    const float mT = b.mTgt;
+    if (m == mT && m == 1.0f) {
+        for (int ch = 0; ch < 2; ++ch) {
+            float z1 = b.z[ch][0], z2 = b.z[ch][1];
+            for (int k = 0; k < n; ++k) {
+                const float x = p[2 * k + ch];
+                const float y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                p[2 * k + ch] = y;
+            }
+            b.z[ch][0] = flush(z1);
+            b.z[ch][1] = flush(z2);
+        }
+    } else {
+        float z1l = b.z[0][0], z2l = b.z[0][1], z1r = b.z[1][0], z2r = b.z[1][1];
+        for (int k = 0; k < n; ++k) {
+            if (m < mT) m = std::min(mT, m + mStep_);
+            else if (m > mT) m = std::max(mT, m - mStep_);
+            const float xl = p[2 * k], xr = p[2 * k + 1];
+            const float yl = b0 * xl + z1l;
+            z1l = b1 * xl - a1 * yl + z2l;
+            z2l = b2 * xl - a2 * yl;
+            const float yr = b0 * xr + z1r;
+            z1r = b1 * xr - a1 * yr + z2r;
+            z2r = b2 * xr - a2 * yr;
+            p[2 * k] = xl + m * (yl - xl);
+            p[2 * k + 1] = xr + m * (yr - xr);
+        }
+        b.z[0][0] = flush(z1l);
+        b.z[0][1] = flush(z2l);
+        b.z[1][0] = flush(z1r);
+        b.z[1][1] = flush(z2r);
+        b.m = m;
+    }
+    // salvaguarda: un estado no finito o enorme reinicia el filtro de la banda
+    for (auto& c : b.z)
+        if (!(std::fabs(c[0]) < 1e6f && std::fabs(c[1]) < 1e6f)) c[0] = c[1] = 0.0f;
+    if (b.m == 0.0f && b.mTgt == 0.0f) {
+        b.act = false;
+        for (auto& c : b.z) c[0] = c[1] = 0.0f;
+    }
+}
+
+void ParamEq::process(float* buf, int frames) {
+    if (frames <= 0 || !active()) return;
+    int i = 0;
+    while (i < frames) {
+        if (ctl_ <= 0) {
+            ctl_ = kCtl;
+            tick();
+        }
+        const int n = std::min(frames - i, ctl_);
+        float* p = buf + 2 * static_cast<size_t>(i);
+        for (Band& b : b_)
+            if (b.act) runBand(b, p, n);
+        ctl_ -= n;
+        i += n;
+    }
+}
+
 }  // namespace mk2

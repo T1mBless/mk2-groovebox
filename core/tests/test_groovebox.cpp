@@ -3707,7 +3707,7 @@ TEST(machine_state_is_saved_and_loaded_with_the_project_v2_and_v1_loads_clean) {
         std::ifstream f(fs::path(l.projDir) / "maq" / "project.json", std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"version\": 8") != std::string::npos);
     CHECK(text.find("\"preset\": \"custom\"") != std::string::npos);
     // Cambiarlo todo y recargar
     r.gb.setModeById("machine");
@@ -6637,7 +6637,7 @@ TEST(project_v3_roundtrips_16_sequences_song_and_names_and_v2_loads_into_sequenc
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v3" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 7") != std::string::npos);
+        CHECK(text.find("\"version\": 8") != std::string::npos);
         CHECK(text.find("\"sequences\"") != std::string::npos);
         // un cambio en las secuencias lo marca como modificado
         r.gb.seqSetName(2, "otra");
@@ -6967,10 +6967,11 @@ TEST(mode_plus_pad_14_opens_fx_and_mixer_page_has_its_fields) {
     r.padHit(8, 100);  // pad 9
     r.up(Button::MODE);
     CHECK(r.gb.page().mode == Mode::Mixer);
-    const char* mids[] = {"ch", "vol", "pan", "snda", "sndb", "sndc", "sndd", "eqlo", "eqmid", "eqfrq", "eqhi", "mute", "solo", "spring", "throw"};
+    const char* mids[] = {"ch",     "vol",   "pan",    "snda",   "sndb",  "sndc",   "sndd",  "eqband", "eqtype",
+                          "eqfrq",  "eqgain", "eqq",   "eqbon",  "eqon",  "mute",   "solo",  "spring", "throw"};
     const auto mp = r.gb.page();
-    CHECK_EQ(mp.fields.size(), static_cast<size_t>(15));
-    for (size_t i = 0; i < mp.fields.size() && i < 15; ++i) CHECK_EQ(mp.fields[i].id, std::string(mids[i]));
+    CHECK_EQ(mp.fields.size(), static_cast<size_t>(18));
+    for (size_t i = 0; i < mp.fields.size() && i < 18; ++i) CHECK_EQ(mp.fields[i].id, std::string(mids[i]));
     CHECK_EQ(mp.focus, 2);  // foco por defecto en pan: el strip AUTO ya mueve el vol
     r.render(2);
     r.padHit(2, 100);  // los pads suenan y seleccionan el canal
@@ -7006,40 +7007,93 @@ TEST(mixer_fields_edit_vol_pan_sends_and_eq_and_the_engine_receives_them) {
     CHECK_EQ(fieldValue(r, "sndd"), std::string("5%"));
     r.jog(-40);
     CHECK_EQ(chOf(r, 5).send[3], 0.0f);  // se recorta
-    // EQ: paso 0,5 dB (fino 0,1)
+    // EQ parametrico: banda 1 (LOW SHELF 100 Hz Q 0,71 por defecto); paso de ganancia 0,5 dB (fino 0,1)
     r.press(Button::NUDGE_RIGHT);
-    CHECK_EQ(focusId(r), std::string("eqlo"));
-    r.jog(3);
-    CHECK_EQ(fieldValue(r, "eqlo"), std::string("+1.5dB"));
-    CHECK(std::fabs(chOf(r, 5).eqLow - 1.5f) < 1e-4f);
-    r.gb.adjustField(fieldIdx(r, "eqlo"), 2, true);
-    CHECK(std::fabs(chOf(r, 5).eqLow - 1.7f) < 1e-4f);
+    CHECK_EQ(focusId(r), std::string("eqband"));
+    CHECK_EQ(fieldValue(r, "eqband"), std::string("1"));
     r.press(Button::NUDGE_RIGHT);
-    CHECK_EQ(focusId(r), std::string("eqmid"));
-    r.jog(-4);
-    CHECK_EQ(fieldValue(r, "eqmid"), std::string("-2.0dB"));
+    CHECK_EQ(focusId(r), std::string("eqtype"));
+    CHECK_EQ(fieldValue(r, "eqtype"), std::string("LOW SHELF"));
     r.press(Button::NUDGE_RIGHT);
     CHECK_EQ(focusId(r), std::string("eqfrq"));
-    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("1.00kHz"));
+    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("100Hz"));
     for (int k = 0; k < 12; ++k) r.jog(1);  // 12 pasos de 1/12 de octava = 1 octava
-    CHECK(chOf(r, 5).eqHz > 1980.0f && chOf(r, 5).eqHz < 2020.0f);
-    r.gb.adjustField(fieldIdx(r, "eqfrq"), -200, false);
-    CHECK_EQ(chOf(r, 5).eqHz, 200.0f);
-    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("200Hz"));
-    r.gb.adjustField(fieldIdx(r, "eqfrq"), 200, false);
-    CHECK_EQ(chOf(r, 5).eqHz, 8000.0f);
-    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("8.00kHz"));
+    CHECK(chOf(r, 5).eq.band[0].freq > 195.0f && chOf(r, 5).eq.band[0].freq < 205.0f);
+    r.gb.adjustField(fieldIdx(r, "eqfrq"), -2000, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].freq, 20.0f);
+    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("20Hz"));
+    r.gb.adjustField(fieldIdx(r, "eqfrq"), 2000, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].freq, 20000.0f);
+    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("20.00kHz"));
     r.gb.fieldDefault(fieldIdx(r, "eqfrq"));
-    CHECK_EQ(chOf(r, 5).eqHz, 1000.0f);
+    CHECK_EQ(chOf(r, 5).eq.band[0].freq, 100.0f);
     r.press(Button::NUDGE_RIGHT);
-    CHECK_EQ(focusId(r), std::string("eqhi"));
-    r.gb.adjustField(fieldIdx(r, "eqhi"), 100, false);
-    CHECK_EQ(chOf(r, 5).eqHigh, 15.0f);
-    CHECK_EQ(fieldValue(r, "eqhi"), std::string("+15.0dB"));
-    r.gb.adjustField(fieldIdx(r, "eqhi"), -100, false);
-    CHECK_EQ(chOf(r, 5).eqHigh, -15.0f);
-    r.gb.fieldDefault(fieldIdx(r, "eqlo"));
-    CHECK_EQ(chOf(r, 5).eqLow, 0.0f);
+    CHECK_EQ(focusId(r), std::string("eqgain"));
+    r.jog(3);
+    CHECK_EQ(fieldValue(r, "eqgain"), std::string("+1.5dB"));
+    CHECK(std::fabs(chOf(r, 5).eq.band[0].gainDb - 1.5f) < 1e-4f);
+    r.gb.adjustField(fieldIdx(r, "eqgain"), 2, true);
+    CHECK(std::fabs(chOf(r, 5).eq.band[0].gainDb - 1.7f) < 1e-4f);
+    r.gb.adjustField(fieldIdx(r, "eqgain"), 100, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].gainDb, 18.0f);
+    CHECK_EQ(fieldValue(r, "eqgain"), std::string("+18.0dB"));
+    r.gb.adjustField(fieldIdx(r, "eqgain"), -100, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].gainDb, -18.0f);
+    r.gb.fieldDefault(fieldIdx(r, "eqgain"));
+    CHECK_EQ(chOf(r, 5).eq.band[0].gainDb, 0.0f);
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("eqq"));
+    CHECK_EQ(fieldValue(r, "eqq"), std::string("0.71"));
+    r.jog(2);
+    CHECK(std::fabs(chOf(r, 5).eq.band[0].q - 0.91f) < 1e-4f);
+    r.gb.adjustField(fieldIdx(r, "eqq"), 1000, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].q, 10.0f);
+    r.gb.adjustField(fieldIdx(r, "eqq"), -10000, false);
+    CHECK_EQ(chOf(r, 5).eq.band[0].q, 0.3f);
+    r.gb.fieldDefault(fieldIdx(r, "eqq"));
+    CHECK(std::fabs(chOf(r, 5).eq.band[0].q - 0.71f) < 0.01f);
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("eqbon"));
+    CHECK_EQ(fieldValue(r, "eqbon"), std::string("ON"));
+    r.jog(-1);
+    CHECK(!chOf(r, 5).eq.band[0].on);
+    CHECK_EQ(fieldValue(r, "eqbon"), std::string("OFF"));
+    r.press(Button::JOG_PRESS);  // enter alterna
+    CHECK(chOf(r, 5).eq.band[0].on);
+    r.press(Button::NUDGE_RIGHT);
+    CHECK_EQ(focusId(r), std::string("eqon"));
+    r.jog(-1);
+    CHECK(!chOf(r, 5).eq.on);
+    r.jog(1);
+    CHECK(chOf(r, 5).eq.on);
+    // banda 2 por el campo eqband (y SHIFT + < > desde un campo del EQ); el tipo cambia el campo de ganancia
+    r.gb.focusField(fieldIdx(r, "eqband"));
+    r.jog(1);
+    CHECK_EQ(fieldValue(r, "eqband"), std::string("2"));
+    CHECK_EQ(fieldValue(r, "eqtype"), std::string("BELL"));
+    CHECK_EQ(fieldValue(r, "eqfrq"), std::string("400Hz"));
+    r.gb.focusField(fieldIdx(r, "eqtype"));
+    r.jog(-2);  // BELL -> LOW CUT
+    CHECK(chOf(r, 5).eq.band[1].type == EqType::LowCut);
+    CHECK_EQ(fieldValue(r, "eqgain"), std::string("--"));
+    {
+        const auto pg = r.gb.page();
+        CHECK(!pg.fields[static_cast<size_t>(fieldIdx(r, "eqgain"))].editable);
+    }
+    r.gb.focusField(fieldIdx(r, "eqfrq"));
+    r.down(Button::SHIFT);
+    r.press(Button::NUDGE_RIGHT);
+    r.up(Button::SHIFT);
+    CHECK_EQ(fieldValue(r, "eqband"), std::string("3"));
+    CHECK_EQ(focusId(r), std::string("eqfrq"));
+    r.down(Button::SHIFT);
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_LEFT);
+    r.press(Button::NUDGE_LEFT);
+    r.up(Button::SHIFT);
+    CHECK_EQ(fieldValue(r, "eqband"), std::string("1"));  // se recorta en la banda 1
+    // las demas bandas conservan su configuracion
+    CHECK(chOf(r, 5).eq.band[1].type == EqType::LowCut && chOf(r, 5).eq.band[2].type == EqType::Bell);
     // ch recorre 0..127 y el banco visible lo sigue
     r.gb.focusField(0);
     r.jog(40);
@@ -7052,24 +7106,38 @@ TEST(mixer_fields_edit_vol_pan_sends_and_eq_and_the_engine_receives_them) {
     r.gb.mixSetVol(9, -12.0f);
     r.gb.mixSetPan(9, -0.5f);
     for (int a = 0; a < 4; ++a) r.gb.mixSetSend(9, a, 0.1f * static_cast<float>(a + 1));
-    r.gb.mixSetEq(9, 0, 6.0f);
-    r.gb.mixSetEq(9, 1, -3.04f);
-    r.gb.mixSetEq(9, 2, 5000.0f);
-    r.gb.mixSetEq(9, 3, 20.0f);  // se recorta a +15
+    r.gb.mixSetEq(9, 0, 2, 6.0f);
+    r.gb.mixSetEq(9, 1, 2, -3.04f);
+    r.gb.mixSetEq(9, 1, 1, 5000.0f);
+    r.gb.mixSetEq(9, 3, 2, 30.0f);  // se recorta a +18
+    r.gb.mixSetEq(9, 2, 0, 4.0f);   // HIGH CUT
+    r.gb.mixSetEq(9, 2, 3, 20.0f);  // Q se recorta a 10
+    r.gb.mixSetEq(9, 2, 4, 0.0f);   // banda 3 OFF
     r.gb.setBank(0);
     CHECK(std::fabs(chOf(r, 9).vol + 12.0f) < 1e-4f && std::fabs(chOf(r, 9).pan + 0.5f) < 1e-4f);
     for (int a = 0; a < 4; ++a) CHECK(std::fabs(chOf(r, 9).send[a] - 0.1f * static_cast<float>(a + 1)) < 1e-4f);
-    CHECK_EQ(chOf(r, 9).eqLow, 6.0f);
-    CHECK(std::fabs(chOf(r, 9).eqMid + 3.0f) < 1e-4f);
-    CHECK_EQ(chOf(r, 9).eqHz, 5000.0f);
-    CHECK_EQ(chOf(r, 9).eqHigh, 15.0f);
-    r.gb.mixSetEq(9, 2, 10.0f);
-    CHECK_EQ(chOf(r, 9).eqHz, 200.0f);
+    CHECK_EQ(chOf(r, 9).eq.band[0].gainDb, 6.0f);
+    CHECK(std::fabs(chOf(r, 9).eq.band[1].gainDb + 3.0f) < 1e-4f);
+    CHECK_EQ(chOf(r, 9).eq.band[1].freq, 5000.0f);
+    CHECK_EQ(chOf(r, 9).eq.band[3].gainDb, 18.0f);
+    CHECK(chOf(r, 9).eq.band[2].type == EqType::HighCut && chOf(r, 9).eq.band[2].q == 10.0f && !chOf(r, 9).eq.band[2].on);
+    r.gb.mixSetEq(9, 1, 1, 10.0f);
+    CHECK_EQ(chOf(r, 9).eq.band[1].freq, 20.0f);
+    r.gb.mixSetEq(9, 1, 1, 90000.0f);
+    CHECK_EQ(chOf(r, 9).eq.band[1].freq, 20000.0f);
+    r.gb.mixSetEq(9, 1, 0, 99.0f);  // tipo fuera de rango: se recorta al ultimo (NOTCH)
+    CHECK(chOf(r, 9).eq.band[1].type == EqType::Notch);
+    r.gb.mixSetEq(9, -1, 4, 0.0f);  // bypass general
+    CHECK(!chOf(r, 9).eq.on);
+    r.gb.mixSetEq(9, -1, 5, 0.0f);  // valores por defecto
+    CHECK(chOf(r, 9).eq.on && eqIsFlat(chOf(r, 9).eq) && chOf(r, 9).eq.band[1].freq == 400.0f && chOf(r, 9).eq.band[2].type == EqType::Bell);
+    r.gb.mixSetEq(9, 0, 2, 6.0f);
     r.gb.mixSetVol(9, 40.0f);
     CHECK_EQ(chOf(r, 9).vol, 6.0f);
     r.gb.mixSetSend(9, 4, 0.5f);  // AUX invalido: se ignora
-    r.gb.mixSetEq(9, 4, 5.0f);
-    CHECK_EQ(chOf(r, 9).eqLow, 6.0f);
+    r.gb.mixSetEq(9, 4, 2, 5.0f);  // banda invalida: se ignora
+    r.gb.mixSetEq(9, 0, 9, 5.0f);  // parametro invalido: se ignora
+    CHECK_EQ(chOf(r, 9).eq.band[0].gainDb, 6.0f);
 }
 
 TEST(mixer_changes_reach_the_audio_engine) {
@@ -7101,8 +7169,8 @@ TEST(mixer_changes_reach_the_audio_engine) {
     }
     // EQ: LOW +15 dB y HIGH -15 dB cambian el timbre (y la energia) del pad
     const Heard eq = hitAndMeasure([](Rig& r) {
-        r.gb.mixSetEq(0, 0, 15.0f);
-        r.gb.mixSetEq(0, 3, -15.0f);
+        r.gb.mixSetEq(0, 0, 2, 15.0f);
+        r.gb.mixSetEq(0, 3, 2, -15.0f);
     });
     std::printf("  EQ: energia %.4g con EQ / %.4g plano\n", eq.energy, dry.energy);
     CHECK(std::fabs(eq.energy / dry.energy - 1.0) > 0.05);
@@ -7541,7 +7609,7 @@ TEST(mixer_state_is_reapplied_after_prepare_so_ctl_and_engine_agree) {
     r.gb.fxSetType(kChainMaster, 1, FxType::Eq);
     r.gb.fxSetType(5, 0, FxType::Eq);
     r.gb.pgmSetVol(2, -5.0f);
-    r.gb.mixSetEq(5, 0, 9.0f);
+    r.gb.mixSetEq(5, 0, 2, 9.0f);
     r.gb.mixSetSend(5, 3, 0.4f);
     r.render(2);
     CHECK(r.gb.engine().fx(kChainAux0 + 1, 0).type == FxType::Comp && r.gb.engine().fx(kChainMaster, 1).type == FxType::Eq);
@@ -7561,7 +7629,7 @@ TEST(mixer_state_is_reapplied_after_prepare_so_ctl_and_engine_agree) {
     for (int b = 0; b < kBanks; ++b) CHECK_EQ(e.programVolDb(b), 0.0f);
     CHECK_EQ(st.mixer.pgmVol, 0.0f);
     // los PadParams (EQ y envios) siguen en el pad y en el Engine
-    CHECK_EQ(chOf(r, 5).eqLow, 9.0f);
+    CHECK_EQ(chOf(r, 5).eq.band[0].gainDb, 9.0f);
     CHECK(std::fabs(chOf(r, 5).send[3] - 0.4f) < 1e-6f);
     // y el mezclador vuelve a funcionar con el estado nuevo
     CHECK(r.gb.fxSetType(kChainAux0 + 2, 0, FxType::Chorus));
@@ -7615,10 +7683,12 @@ void fxExportSetup(Rig& r) {
     for (int s : {0, 1, 2, 4, 12}) {
         for (int a = 0; a < 4; ++a) r.gb.mixSetSend(s, a, 0.6f - 0.12f * static_cast<float>(a));
     }
-    r.gb.mixSetEq(0, 0, 6.0f);
-    r.gb.mixSetEq(0, 2, 2500.0f);
-    r.gb.mixSetEq(0, 1, -5.0f);
-    r.gb.mixSetEq(4, 3, 7.0f);
+    r.gb.mixSetEq(0, 0, 2, 6.0f);
+    r.gb.mixSetEq(0, 1, 1, 2500.0f);
+    r.gb.mixSetEq(0, 1, 2, -5.0f);
+    r.gb.mixSetEq(0, 2, 0, 0.0f);  // B3 LOW CUT (tambien suena en el export)
+    r.gb.mixSetEq(0, 2, 1, 60.0f);
+    r.gb.mixSetEq(4, 3, 2, 7.0f);
     r.gb.mixSetSolo(0, true);  // el export usa los mutes efectivos: suenan solo 0 y 4
     r.gb.mixSetSolo(4, true);
     r.render(60);  // deja asentar el cambio de tipo y los suavizados (el export lo hace con su pre-roll de 0,25 s)
@@ -7678,10 +7748,15 @@ void projScene(Rig& r) {
     r.gb.mixSetSend(2, 2, 0.25f);
     r.gb.mixSetSend(2, 3, 0.6f);
     r.gb.mixSetVol(2, -7.0f);
-    r.gb.mixSetEq(2, 0, 4.5f);
-    r.gb.mixSetEq(2, 1, -3.5f);
-    r.gb.mixSetEq(2, 2, 3000.0f);
-    r.gb.mixSetEq(2, 3, 2.0f);
+    r.gb.mixSetEq(2, 0, 2, 4.5f);
+    r.gb.mixSetEq(2, 1, 2, -3.5f);
+    r.gb.mixSetEq(2, 1, 1, 3000.0f);
+    r.gb.mixSetEq(2, 1, 3, 2.5f);
+    r.gb.mixSetEq(2, 2, 0, 5.0f);  // B3 NOTCH
+    r.gb.mixSetEq(2, 2, 1, 1234.5f);
+    r.gb.mixSetEq(2, 2, 4, 0.0f);  // B3 OFF
+    r.gb.mixSetEq(2, 3, 2, 2.0f);
+    r.gb.mixSetEq(2, 3, 0, 4.0f);  // B4 HIGH CUT
     CHECK(r.gb.fxSetType(kChainAux0, 0, FxType::Delay));
     r.gb.fxSetParam(kChainAux0, 0, 0, 4.0f / 9.0f);
     r.gb.fxSetParam(kChainAux0, 0, 1, 0.6f);
@@ -7711,8 +7786,10 @@ void projCheck(Rig& r) {
     CHECK(std::fabs(c2.send[0] - 0.35f) < 1e-5f && std::fabs(c2.send[1] - 0.8f) < 1e-5f);
     CHECK(std::fabs(c2.send[2] - 0.25f) < 1e-5f && std::fabs(c2.send[3] - 0.6f) < 1e-5f);
     CHECK(std::fabs(c2.vol + 7.0f) < 1e-5f);
-    CHECK(std::fabs(c2.eqLow - 4.5f) < 1e-5f && std::fabs(c2.eqMid + 3.5f) < 1e-5f);
-    CHECK(std::fabs(c2.eqHz - 3000.0f) < 1e-3f && std::fabs(c2.eqHigh - 2.0f) < 1e-5f);
+    CHECK(std::fabs(c2.eq.band[0].gainDb - 4.5f) < 1e-5f && std::fabs(c2.eq.band[1].gainDb + 3.5f) < 1e-5f);
+    CHECK(std::fabs(c2.eq.band[1].freq - 3000.0f) < 1e-3f && std::fabs(c2.eq.band[1].q - 2.5f) < 1e-5f);
+    CHECK(c2.eq.band[2].type == EqType::Notch && std::fabs(c2.eq.band[2].freq - 1234.5f) < 1e-3f && !c2.eq.band[2].on);
+    CHECK(c2.eq.band[3].type == EqType::HighCut && std::fabs(c2.eq.band[3].gainDb - 2.0f) < 1e-5f && c2.eq.on);
     const FxParams d = e.fx(kChainAux0, 0);
     CHECK(d.type == FxType::Delay && std::fabs(d.p[1] - 0.6f) < 1e-5f && std::fabs(d.mix - 0.9f) < 1e-5f);
     CHECK(std::fabs(d.p[0] - 4.0f / 9.0f) < 1e-5f);
@@ -7751,7 +7828,7 @@ TEST(project_v5_roundtrips_the_whole_mixer_and_v3_loads_defaults) {
         CHECK(!r.gb.status().project.dirty);
         std::ifstream f(fs::path(l.projDir) / "v5" / "project.json", std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(text.find("\"version\": 7") != std::string::npos);
+        CHECK(text.find("\"version\": 8") != std::string::npos);
         CHECK(text.find("\"send\"") != std::string::npos && text.find("\"eq\"") != std::string::npos);
         CHECK(text.find("\"programs\"") != std::string::npos && text.find("\"aux\"") != std::string::npos &&
               text.find("\"master\"") != std::string::npos && text.find("\"ins\"") != std::string::npos);
@@ -7761,9 +7838,17 @@ TEST(project_v5_roundtrips_the_whole_mixer_and_v3_loads_defaults) {
         CHECK(r.gb.status().project.dirty);
         r.gb.fxSetReturn(0, -3.5f);
         CHECK(!r.gb.status().project.dirty);
-        r.gb.mixSetEq(2, 1, -3.0f);
+        r.gb.mixSetEq(2, 1, 2, -3.0f);
         CHECK(r.gb.status().project.dirty);
-        r.gb.mixSetEq(2, 1, -3.5f);
+        r.gb.mixSetEq(2, 1, 2, -3.5f);
+        CHECK(!r.gb.status().project.dirty);
+        r.gb.mixSetEq(2, 2, 4, 1.0f);  // ON de banda y bypass general tambien ensucian
+        CHECK(r.gb.status().project.dirty);
+        r.gb.mixSetEq(2, 2, 4, 0.0f);
+        CHECK(!r.gb.status().project.dirty);
+        r.gb.mixSetEq(2, -1, 4, 0.0f);
+        CHECK(r.gb.status().project.dirty);
+        r.gb.mixSetEq(2, -1, 4, 1.0f);
         CHECK(!r.gb.status().project.dirty);
         r.gb.mixSetSend(2, 3, 0.5f);
         CHECK(r.gb.status().project.dirty);
@@ -7861,7 +7946,7 @@ TEST(project_v4_from_m6_migrates_sends_units_and_returns) {
     CHECK(std::fabs(c2.send[0] - 0.35f) < 1e-5f && std::fabs(c2.send[1] - 0.8f) < 1e-5f);  // sendA -> A, sendB -> B
     CHECK(c2.send[2] == 0.0f && c2.send[3] == 0.0f);
     CHECK(std::fabs(c2.vol + 7.0f) < 1e-5f);
-    CHECK(c2.eqLow == 0.0f && c2.eqMid == 0.0f && c2.eqHigh == 0.0f && c2.eqHz == 1000.0f);
+    CHECK(eqIsFlat(c2.eq) && c2.eq.on && c2.eq.band[1].freq == 400.0f && c2.eq.band[0].type == EqType::LowShelf);
     CHECK(e.fx(kChainAux0, 0).type == FxType::Comp && std::fabs(e.fx(kChainAux0, 0).p[0] - 0.3f) < 1e-5f &&
           std::fabs(e.fx(kChainAux0, 0).mix - 0.8f) < 1e-5f);  // unidad A -> AUX A slot 1
     CHECK(e.fx(kChainAux0 + 1, 0).type == FxType::Filter && e.fx(kChainAux0 + 1, 0).p[3] == 1.0f);  // B -> AUX B slot 1
@@ -7934,12 +8019,10 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
     CHECK(Framebuffer::textWidth("AUX D 3/3 REVERB", 1) + Framebuffer::textWidth("24/24", 1) + 8 <= 158);
     CHECK(Framebuffer::textWidth("RET -60.0dB", 1) + Framebuffer::textWidth("MIX 100%", 1) + 14 <= 158);
     CHECK(Framebuffer::textWidth("MIXER A", 1) <= 100);
-    // linea del EQ en MIXER: "L-14.9 M-14.9 8.0k H-14.9" con sus separaciones
-    {
-        const int w = Framebuffer::textWidth("L-14.9", 1) + 6 + Framebuffer::textWidth("M-14.9", 1) + 6 + Framebuffer::textWidth("8.0k", 1) + 6 +
-                      Framebuffer::textWidth("H-14.9", 1);
-        CHECK(2 + w <= 158);
-    }
+    // texto de la banda del EQ en MIXER (el peor caso, con el aviso de bypass o con Q): caben en 156 px
+    CHECK(Framebuffer::textWidth("B4 HSH 20.0k -18 Q10.0", 1) <= 156);
+    CHECK(Framebuffer::textWidth("BYP B4-LSH 20.0k -18", 1) <= 156);
+    CHECK(Framebuffer::textWidth("EqType HIGH SHELF", 1) + 4 <= 150);
     Rig r;
     r.gb.loadTestKit(0);
     for (int pal = 0; pal < 3; ++pal) {
@@ -7947,10 +8030,17 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
         // cada campo (con el EQ en las bandas)
         {
             r.gb.setMode(Mode::Mixer);
-            r.gb.mixSetEq(0, 0, -14.9f);
-            r.gb.mixSetEq(0, 1, -14.9f);
-            r.gb.mixSetEq(0, 3, -14.9f);
-            r.gb.mixSetEq(0, 2, 8000.0f);
+            // EQ extremo y con picos (Q 10 en bandas contiguas): la curva mas "ruidosa" posible
+            PadEq worst;
+            worst.band[0].gainDb = 18.0f;
+            worst.band[1] = {true, EqType::Bell, 400.0f, -18.0f, 10.0f};
+            worst.band[2] = {true, EqType::Bell, 900.0f, 18.0f, 10.0f};
+            worst.band[3] = {true, EqType::Notch, 6000.0f, 0.0f, 10.0f};
+            std::array<std::int8_t, app::lcdc::Model::kEqCols> curve{};
+            for (int i = 0; i < app::lcdc::Model::kEqCols; ++i) {
+                const double hz = 20.0 * std::exp(std::log(1000.0) * i / (app::lcdc::Model::kEqCols - 1));
+                curve[static_cast<size_t>(i)] = static_cast<std::int8_t>(std::lround(std::min(18.0, std::max(-18.0, eqResponseDb(worst, hz)))));
+            }
             r.gb.selectSlot(0);
             const auto pg = r.gb.page();
             for (int foc = 0; foc < static_cast<int>(pg.fields.size()); ++foc) {
@@ -7970,7 +8060,12 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
                     m.mxFlag[i] = static_cast<std::uint8_t>(i % 4);
                 }
                 m.mxSel = 15;
-                m.mxEq = {"-14.9", "-14.9", "8.0k", "-14.9"};
+                m.mxEqBand = 3;
+                m.mxEqCurve = curve;
+                m.mxEqX = {36, 60, 70, 120};
+                m.mxEqY = {18, -18, 18, 0};
+                m.mxEqOn = {1, 1, 0, 1};
+                m.mxEqInfo = "B4 HSH 20.0k -18 Q10.0";
                 m.message = "SOLO H16";
                 Framebuffer fb;
                 app::lcdc::draw(fb, m);
@@ -7983,6 +8078,7 @@ TEST(mixer_and_fx_lcd_frames_fit_in_the_worst_case) {
                     if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
                 }
                 if (foc == 1) std::printf("  LCD MIXER paleta %d: %zu B de PNG\n", pal, png);
+                if (pg.fields[static_cast<size_t>(foc)].id == "eqfrq") std::printf("  LCD MIXER vista EQ (peor caso) paleta %d: %zu B de PNG\n", pal, png);
                 CHECK(png < 3200);
                 std::vector<std::array<std::uint8_t, 3>> colors;  // dos tonos exactos
                 for (int i = 0; i < kLcdWidth * kLcdHeight; ++i) {
@@ -8658,9 +8754,47 @@ TEST(m7_strip_fx_learn_from_mixer_and_fx_and_control_from_any_page) {
     // EQ y envio del MIXER
     r.gb.setMode(Mode::Mixer);
     r.gb.selectSlot(3);
-    r.gb.focusField(fieldIdx(r, "eqmid"));
+    r.gb.focusField(fieldIdx(r, "eqgain"));
     learn(r);
-    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 EQ MID"));
+    CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 EQ1 GAIN"));
+    // strip kind 8: GAIN de la banda 1 (+-18 dB en pasos de 0,5), FREQ (log 20 Hz..20 kHz) y Q (log 0,3..10) de la banda 3
+    {
+        const auto gainOf = [&](int b) { return r.gb.status().mixer.ch[3].eq.band[b].gainDb; };
+        touchStrip(r, true);
+        r.strip(16383);
+        CHECK_EQ(gainOf(0), 18.0f);
+        r.strip(0);
+        CHECK_EQ(gainOf(0), -18.0f);
+        r.strip(8192);
+        CHECK(std::fabs(gainOf(0)) <= 0.5f);
+        touchStrip(r, false);
+        r.gb.focusField(fieldIdx(r, "eqband"));
+        r.jog(2);  // banda 3
+        r.gb.focusField(fieldIdx(r, "eqfrq"));
+        learn(r);
+        CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 EQ3 FREQ"));
+        touchStrip(r, true);
+        r.strip(16383);
+        CHECK_EQ(r.gb.status().mixer.ch[3].eq.band[2].freq, 20000.0f);
+        r.strip(0);
+        CHECK_EQ(r.gb.status().mixer.ch[3].eq.band[2].freq, 20.0f);
+        r.strip(8192);
+        {
+            const float f = r.gb.status().mixer.ch[3].eq.band[2].freq;  // mitad del eje log = sqrt(20 * 20000) ~ 632 Hz
+            CHECK(f > 600.0f && f < 665.0f);
+        }
+        touchStrip(r, false);
+        r.gb.focusField(fieldIdx(r, "eqq"));
+        learn(r);
+        CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 EQ3 Q"));
+        touchStrip(r, true);
+        r.strip(16383);
+        CHECK_EQ(r.gb.status().mixer.ch[3].eq.band[2].q, 10.0f);
+        r.strip(0);
+        CHECK_EQ(r.gb.status().mixer.ch[3].eq.band[2].q, 0.3f);
+        touchStrip(r, false);
+        r.gb.fieldDefault(fieldIdx(r, "eqband"));
+    }
     r.gb.focusField(fieldIdx(r, "sndc"));
     learn(r);
     CHECK_EQ(r.gb.status().stripTarget, std::string("PAD A04 SEND C"));
@@ -8994,7 +9128,7 @@ TEST(m7_project_v6_round_trip_and_v5_loads_with_defaults) {
     settle(r);
     CHECK(!r.gb.status().project.dirty);
     const std::string text = readText(fs::path(l.projDir) / "v6" / "project.json");
-    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"version\": 8") != std::string::npos);
     CHECK(text.find("\"beatfx\"") != std::string::npos && text.find("\"strip\"") != std::string::npos);
     // cambiar y recargar
     r.gb.beatFxSetQuant(0);
@@ -9023,7 +9157,7 @@ TEST(m7_project_v6_round_trip_and_v5_loads_with_defaults) {
     const size_t b = old.find("\"song\"");
     CHECK(a != std::string::npos && b != std::string::npos && a < b);
     if (a != std::string::npos && b != std::string::npos && a < b) old.erase(a, b - a);
-    const size_t v = old.find("\"version\": 7");
+    const size_t v = old.find("\"version\": 8");
     CHECK(v != std::string::npos);
     if (v != std::string::npos) old.replace(v, 12, "\"version\": 5");
     {
@@ -10141,7 +10275,7 @@ TEST(m72_project_v7_saves_multi_and_page_and_a_v6_loads_with_the_defaults) {
     CHECK_EQ(r.gb.saveProject("v7"), std::string("v7"));
     settle(r);
     const std::string text = readText(fs::path(l.projDir) / "v7" / "project.json");
-    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"version\": 8") != std::string::npos);
     CHECK(text.find("\"multi\": false") != std::string::npos);
     CHECK(text.find("\"page\": 2") != std::string::npos);
     r.gb.beatFxSetMulti(true);
@@ -10888,7 +11022,7 @@ TEST(m8b_project_v7_saves_the_full_params_and_old_projects_load_with_the_default
     CHECK_EQ(r.gb.saveProject("v7full"), std::string("v7full"));
     settle(r);
     const std::string text = readText(fs::path(l.projDir) / "v7full" / "project.json");
-    CHECK(text.find("\"version\": 7") != std::string::npos);
+    CHECK(text.find("\"version\": 8") != std::string::npos);
     CHECK(text.find("\"geq31\"") != std::string::npos && text.find("\"limit\"") != std::string::npos);
     app::ProjectData d;
     std::string err;
@@ -10919,7 +11053,7 @@ TEST(m8b_project_v7_saves_the_full_params_and_old_projects_load_with_the_default
     for (int version : {6, 7}) {
         std::string old = truncateFxParams(text, 4);
         if (version == 6) {
-            const size_t v = old.find("\"version\": 7");
+            const size_t v = old.find("\"version\": 8");
             CHECK(v != std::string::npos);
             if (v != std::string::npos) old.replace(v, 12, "\"version\": 6");
         }

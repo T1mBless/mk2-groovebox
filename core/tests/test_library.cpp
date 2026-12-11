@@ -326,10 +326,22 @@ ProjectData sampleProject() {
         s.params.sampleEnd = static_cast<uint32_t>(400 + k);
         s.params.filterType = static_cast<FilterType>(k + 1);
         for (int a = 0; a < kAux; ++a) s.params.send[a] = 0.1f * static_cast<float>(a + 1) + 0.01f * static_cast<float>(k);
-        s.params.eqLowDb = 3.5f + static_cast<float>(k);
-        s.params.eqMidDb = -4.0f;
-        s.params.eqMidHz = 2500.0f;
-        s.params.eqHighDb = 1.5f;
+        s.params.eq.band[0].gainDb = 3.5f + static_cast<float>(k);
+        s.params.eq.band[1].gainDb = -4.0f;
+        s.params.eq.band[1].freq = 2500.0f;
+        s.params.eq.band[3].gainDb = 1.5f;
+        // EQ parametrico completo (tipos, Q y ON distintos por pad)
+        s.params.eq.on = k != 1;
+        s.params.eq.band[0].type = EqType::LowCut;
+        s.params.eq.band[0].freq = 75.5f;
+        s.params.eq.band[0].q = 0.71f;
+        s.params.eq.band[2].type = EqType::Notch;
+        s.params.eq.band[2].freq = 3300.0f;
+        s.params.eq.band[2].q = 4.25f;
+        s.params.eq.band[2].on = k == 0;
+        s.params.eq.band[3].type = EqType::HighCut;
+        s.params.eq.band[3].gainDb = 0.0f;
+        s.params.eq.band[3].freq = 12000.0f;
         s.ins[0] = fxDefaults(FxType::Eq);
         s.ins[0].p[0] = 0.8f;
         s.ins[1] = fxDefaults(k == 1 ? FxType::Chorus : FxType::Drive);
@@ -381,7 +393,7 @@ TEST(project_save_load_roundtrip_exact) {
     CHECK(o.scale == 5 && o.root == 7 && o.oct == -1 && o.levels16Type == 1 && o.volumeDb == -6);
     CHECK(o.mutes == d.mutes);
     CHECK_EQ(o.version, kProjectVersion);
-    CHECK_EQ(o.version, 7);
+    CHECK_EQ(o.version, 8);
     CHECK(o.seqs[5].bars == 16 && o.seqs[5].name == "bass" && o.seqs[5].events.size() == 1 && o.seqs[5].events[0].tick == 4000);
     CHECK(o.currentSeq == 5 && o.songMode && o.songLoop && o.song.size() == 2 && o.song[1].first == 5 && o.song[0].second == 2);
     CHECK(o.machine.preset == 1 && o.machine.rate == 26040.0f && o.machine.bits == 12 &&
@@ -414,8 +426,12 @@ TEST(project_save_load_roundtrip_exact) {
               a.params.filterEnvAmt == b.params.filterEnvAmt && a.params.filterEnvDecayMs == b.params.filterEnvDecayMs);
         CHECK_EQ(a.params.machine, b.params.machine);
         for (int k = 0; k < kAux; ++k) CHECK(a.params.send[k] == b.params.send[k]);
-        CHECK(a.params.eqLowDb == b.params.eqLowDb && a.params.eqMidDb == b.params.eqMidDb &&
-              a.params.eqMidHz == b.params.eqMidHz && a.params.eqHighDb == b.params.eqHighDb);
+        CHECK(a.params.eq.on == b.params.eq.on);
+        for (int e = 0; e < kEqBands; ++e) {
+            const EqBand &x = a.params.eq.band[e], &y = b.params.eq.band[e];
+            CHECK(x.on == y.on && x.type == y.type && x.freq == y.freq && x.gainDb == y.gainDb && x.q == y.q);
+        }
+        CHECK(b.params.eq.band[1].gainDb == -4.0f && b.params.eq.band[1].freq == 2500.0f && b.params.eq.band[0].freq == 75.5f);
         for (int k = 0; k < 2; ++k) {
             CHECK(a.ins[k].type == b.ins[k].type && a.ins[k].mix == b.ins[k].mix);
             for (int q = 0; q < kFxParams; ++q) CHECK(a.ins[k].p[q] == b.ins[k].p[q]);
@@ -461,7 +477,7 @@ TEST(project_corrupt_inputs_are_rejected_with_a_message) {
     CHECK(!loadProjectDir(dir, "p", o, err));
     // version futura
     std::string t = good;
-    t.replace(t.find("\"version\": 7"), 12, "\"version\": 99");
+    t.replace(t.find("\"version\": 8"), 12, "\"version\": 99");
     writeAll(t);
     CHECK(!loadProjectDir(dir, "p", o, err));
     // ruta con ..
@@ -530,7 +546,7 @@ TEST(project_machine_v2_roundtrip_all_presets_and_custom_fields) {
     // El JSON lleva el bloque y los ids de preset por pad
     ProjectData d = sampleProject();
     const std::string js = projectToJson(d);
-    CHECK(js.find("\"version\": 7") != std::string::npos);
+    CHECK(js.find("\"version\": 8") != std::string::npos);
     CHECK(js.find("\"machine\": {") != std::string::npos);
     CHECK(js.find("\"preset\": \"v1226\"") != std::string::npos);
     CHECK(js.find("\"machine\": \"global\"") != std::string::npos);
@@ -579,6 +595,62 @@ TEST(project_v1_files_are_still_read_as_clean) {
         CHECK(err.find("machine") != std::string::npos || err.find("aa") != std::string::npos);
         if (err.find("machine") == std::string::npos && err.find("aa") == std::string::npos) std::fprintf(stderr, "  err: %s\n", err.c_str());
     }
+}
+
+TEST(project_v7_eq_array_migrates_to_the_parametric_eq) {
+    // Un project.json v7: `eq` = [LOW dB, MID dB, MID Hz, HIGH dB] -> B1 LOW SHELF 100 Hz, B2 BELL en MID Hz (Q 0,9), B3 plana, B4 HIGH SHELF 8 kHz
+    const std::string v7 = R"({"version": 7, "name": "viejo", "bpm": 100, "swing": 55, "quantize": {"on": true, "grid": 4},
+      "loopBars": 2, "clickMode": 1, "scale": 0, "root": 0, "oct": 0, "levels16Type": 0, "volumeDb": 0,
+      "slots": [ {"slot": 3, "file": "samples/003_kick.wav", "name": "kick", "source": "",
+                  "params": {"gainDb": -2, "pan": 0, "tuneSemis": 1, "mode": "oneshot", "poly": true, "chokeGroup": 0,
+                             "attackMs": 0, "decayMs": 0, "sustain": 1, "releaseMs": 30, "velSens": 1, "sampleStart": 0,
+                             "sampleEnd": 0, "filterType": 0, "cutoffHz": 20000, "reso": 0, "filterEnvAmt": 0,
+                             "filterEnvDecayMs": 200, "send": [0, 0, 0, 0], "eq": [4.5, -3, 2500, 7.5]}},
+                 {"slot": 4, "file": "samples/004_snare.wav", "name": "snare", "source": "",
+                  "params": {"gainDb": 0, "pan": 0, "tuneSemis": 0, "mode": "oneshot", "poly": true, "chokeGroup": 0,
+                             "send": [0, 0, 0, 0], "eq": [0, 0, 1000, 0]}},
+                 {"slot": 5, "file": "samples/005_hat.wav", "name": "hat", "source": "", "params": {"gainDb": 0}} ],
+      "mutes": [], "sequence": []})";
+    ProjectData o;
+    std::string err;
+    CHECK(projectFromJson(v7, o, err));
+    CHECK(err.empty());
+    CHECK_EQ(o.slots.size(), static_cast<size_t>(3));
+    if (o.slots.size() != 3) return;
+    const PadEq& e = o.slots[0].params.eq;
+    CHECK(e.on);
+    CHECK(e.band[0].type == EqType::LowShelf && e.band[0].freq == 100.0f && e.band[0].gainDb == 4.5f && e.band[0].on);
+    CHECK(e.band[1].type == EqType::Bell && e.band[1].freq == 2500.0f && e.band[1].gainDb == -3.0f && e.band[1].q == 0.9f);
+    CHECK(e.band[2].type == EqType::Bell && e.band[2].gainDb == 0.0f);
+    CHECK(e.band[3].type == EqType::HighShelf && e.band[3].freq == 8000.0f && e.band[3].gainDb == 7.5f);
+    CHECK(!eqIsFlat(e));
+    CHECK(eqIsFlat(o.slots[1].params.eq));  // todo a 0 dB = plano
+    CHECK(eqIsFlat(o.slots[2].params.eq));  // sin `eq`: por defecto
+    // El EQ migrado suena igual que el viejo: Eq3 (LOW 100 Hz S = 1, MID Q 0,9, HIGH 8 kHz) frente a la respuesta del nuevo
+    Eq3 old;
+    old.prepare(48000);
+    old.setTargets(4.5f, -3.0f, 2500.0f, 7.5f, true);
+    for (double hz : {60.0, 250.0, 1000.0, 2500.0, 6000.0, 12000.0}) {
+        std::vector<float> buf(2 * 48000);
+        for (size_t i = 0; i < 48000; ++i) buf[2 * i] = buf[2 * i + 1] = 0.1f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * hz * static_cast<double>(i) / 48000.0));
+        old.reset();
+        old.process(buf.data(), 48000);
+        double acc = 0.0;
+        for (size_t i = 2 * 24000; i < buf.size(); i += 2) acc += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
+        const double dbOld = 20.0 * std::log10(std::sqrt(acc / 24000.0) / (0.1 / std::sqrt(2.0)));
+        if (std::fabs(eqResponseDb(e, hz, 48000.0) - dbOld) > 0.15) std::fprintf(stderr, "  migracion %g Hz: nuevo %g viejo %g\n", hz, eqResponseDb(e, hz, 48000.0), dbOld);
+        CHECK(std::fabs(eqResponseDb(e, hz, 48000.0) - dbOld) <= 0.15);
+    }
+    // v8 invalido: tipo desconocido y numero de bandas
+    ProjectData d = sampleProject();
+    for (ProjectSlot& sl : d.slots) sl.file = "samples/" + std::to_string(sl.slot) + "_x.wav";
+    const std::string good = projectToJson(d);
+    CHECK(good.find("\"type\": \"lowcut\"") != std::string::npos || good.find("\"type\":\"lowcut\"") != std::string::npos);
+    std::string t = good;
+    const size_t at = t.find("lowcut");
+    if (at != std::string::npos) t.replace(at, 6, "zzzzzz");
+    ProjectData x;
+    CHECK(!projectFromJson(t, x, err));
 }
 
 TEST(project_names_and_listing) {

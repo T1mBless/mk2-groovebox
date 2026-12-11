@@ -123,8 +123,8 @@ interface Mk2Backend {
     fun mixSetPan(slot: Int, pan: Float)
     fun mixSetSend(slot: Int, aux: Int, amount: Float)
     fun mixSetSolo(slot: Int, on: Boolean)
-    /** [band] 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB. */
-    fun mixSetEq(slot: Int, band: Int, value: Float)
+    /** EQ paramétrico: [band] 0..3 con [param] 0 TYPE, 1 FREQ, 2 GAIN, 3 Q, 4 ON; [band] -1: 4 = bypass, 5 = reset (ver NativeBridge.mixSetEq). */
+    fun mixSetEq(slot: Int, band: Int, param: Int, value: Float)
     fun pgmSetVol(bank: Int, db: Float)
     fun fxSetType(chain: Int, slot: Int, type: String)
     /** [index] 0..31 = parámetro, 32 = mix (M8); [value] 0..1. */
@@ -255,7 +255,7 @@ object NativeBackend : Mk2Backend {
     override fun mixSetPan(slot: Int, pan: Float) { NativeBridge.mixSetPan(slot, pan) }
     override fun mixSetSend(slot: Int, aux: Int, amount: Float) { NativeBridge.mixSetSend(slot, aux, amount) }
     override fun mixSetSolo(slot: Int, on: Boolean) { NativeBridge.mixSetSolo(slot, on) }
-    override fun mixSetEq(slot: Int, band: Int, value: Float) { NativeBridge.mixSetEq(slot, band, value) }
+    override fun mixSetEq(slot: Int, band: Int, param: Int, value: Float) { NativeBridge.mixSetEq(slot, band, param, value) }
     override fun pgmSetVol(bank: Int, db: Float) { NativeBridge.pgmSetVol(bank, db) }
     override fun fxSetType(chain: Int, slot: Int, type: String) { NativeBridge.fxSetType(chain, slot, type) }
     override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) { NativeBridge.fxSetParam(chain, slot, index, value) }
@@ -377,7 +377,7 @@ object FakeBackend : Mk2Backend {
     override fun mixSetPan(slot: Int, pan: Float) {}
     override fun mixSetSend(slot: Int, aux: Int, amount: Float) {}
     override fun mixSetSolo(slot: Int, on: Boolean) {}
-    override fun mixSetEq(slot: Int, band: Int, value: Float) {}
+    override fun mixSetEq(slot: Int, band: Int, param: Int, value: Float) {}
     override fun pgmSetVol(bank: Int, db: Float) {}
     override fun fxSetType(chain: Int, slot: Int, type: String) {}
     override fun fxSetParam(chain: Int, slot: Int, index: Int, value: Float) {}

@@ -78,12 +78,9 @@ struct PadParams {
     // valor vivo (suavizado ~5 ms).
     float send[kAux] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    // EQ fijo de 3 bandas del canal (M6.1): LOW shelf 100 Hz, MID pico (200 Hz..8 kHz, Q 0,9) y HIGH shelf 8 kHz, +-15 dB.
-    // Con las tres ganancias a 0 el pad no usa bufer de canal (camino rapido).
-    float eqLowDb = 0.0f;
-    float eqMidDb = 0.0f;
-    float eqMidHz = 1000.0f;
-    float eqHighDb = 0.0f;
+    // EQ parametrico de 4 bandas del canal (ver PadEq en fx.hpp; sustituye al EQ fijo de 3 bandas de M6.1). Plano (todas las bandas
+    // a 0 dB sin CUT / NOTCH, o bypass) = el pad no usa bufer de canal (camino rapido).
+    PadEq eq;
 };
 
 // Entradas y salidas de Sampler::renderBuses (todo lo escribe/lee el hilo de audio).
@@ -331,7 +328,7 @@ private:
     // Canal del pad (M6.1)
     struct Chan {
         int slot = -1;           // -1 = libre
-        Eq3 eq;
+        ParamEq eq;
         int idle = 0;            // muestras seguidas sin voces y con la salida de los inserts < -90 dB
         float sCur[kAux] = {};   // envios suavizados
     };

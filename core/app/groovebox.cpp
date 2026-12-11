@@ -513,7 +513,7 @@ constexpr int kSeCountMin = 2, kSeCountMax = 64;
 //   1 parametro de FX: a = cadena, b = slot, c = indice (0..3 = p1..p4, 4 = mix)
 //   2 retorno de AUX (a = 0..3)   3 vol de programa (a = banco)   4 vol master
 //   5 vol de pad (a = slot)   6 pan de pad (a = slot)   7 envio de pad (a = slot, b = aux)
-//   8 EQ de pad (a = slot, b = banda: 0 LOW, 1 MID, 2 MID Hz, 3 HIGH)
+//   8 EQ de pad (a = slot, b = banda 0..3, c = parametro como en mixSetEq: 1 FREQ, 2 GAIN, 3 Q); nativo = Hz, dB, Q
 struct StripTgt {
     int kind = 0, a = 0, b = 0, c = 0;
 };
@@ -683,6 +683,7 @@ struct Ctl {
     int fxSlot = 0;                        // slot de la cadena con foco (0-based)
     int fxPage[kChains][kFxMaxSlots] = {};  // M8: pagina de parametros activa (0 = la 1) de cada slot
     int geqBand = 0;                       // M8: banda seleccionada del GEQ (la comparten el MK2 y la tablet)
+    int eqBand = 0;                        // MIXER: banda (0..3) del EQ parametrico del canal que editan los campos eq* del MK2
     ConfirmState confirm;  // SHIFT+BROWSE (guardar) o proyecto seleccionado (cargar), esperando el jog
     // Jog pulsado (nota 111): mantenerlo y girar = paso grueso; "pulsar" actua AL SOLTAR y solo si no se giro.
     bool jogHeld = false, jogTurned = false, jogShift = false;  // jogShift: SHIFT al pulsar
@@ -1439,25 +1440,42 @@ struct Groovebox::Impl {
         const int k = std::min(std::max(aux, 0), kAux - 1);
         editPad(slot, [&](PadParams& q) { q.send[k] = v; });
     }
-    static float eqDbClamp(float v) { return std::min(15.0f, std::max(-15.0f, std::round(v * 10.0f) / 10.0f)); }
-    // band 0 = LOW dB, 1 = MID dB, 2 = MID Hz (200..8000, entero), 3 = HIGH dB.
-    void mixEqLocked(int slot, int band, float v) {
+    static float eqDbClamp(float v) { return std::min(kEqMaxDb, std::max(-kEqMaxDb, std::round(v * 10.0f) / 10.0f)); }
+    // EQ parametrico del canal. band 0..3 = banda; param 0 TYPE (indice de EqType), 1 FREQ Hz (20..20000), 2 GAIN dB (+-18), 3 Q (0,3..10),
+    // 4 ON (>= 0,5). band -1 = el EQ entero: param 4 = ON general (bypass si 0), param 5 = restaurar los valores por defecto.
+    void mixEqLocked(int slot, int band, int param, float v) {
         if (!(v == v)) return;
+        if (band == -1) {
+            if (param == 4) editPad(slot, [&](PadParams& q) { q.eq.on = v >= 0.5f; });
+            else if (param == 5) editPad(slot, [&](PadParams& q) { q.eq.setDefaults(); });
+            return;
+        }
+        if (band < 0 || band >= kEqBands) return;
         editPad(slot, [&](PadParams& q) {
-            switch (band) {
-                case 0: q.eqLowDb = eqDbClamp(v); break;
-                case 1: q.eqMidDb = eqDbClamp(v); break;
-                case 2: q.eqMidHz = std::min(8000.0f, std::max(200.0f, std::round(v))); break;
-                case 3: q.eqHighDb = eqDbClamp(v); break;
+            EqBand& b = q.eq.band[band];
+            switch (param) {
+                case 0: b.type = static_cast<EqType>(std::min(kEqTypes - 1, std::max(0, static_cast<int>(std::lround(v))))); break;
+                case 1: b.freq = std::min(kEqMaxHz, std::max(kEqMinHz, std::round(v * 10.0f) / 10.0f)); break;
+                case 2: b.gainDb = eqDbClamp(v); break;
+                case 3: b.q = std::min(kEqMaxQ, std::max(kEqMinQ, std::round(v * 100.0f) / 100.0f)); break;
+                case 4: b.on = v >= 0.5f; break;
                 default: break;
             }
         });
     }
     static float eqHzStep(float hz, int d, Gran g) {  // paso logaritmico: 1/12 de octava (fino 1/48, grueso 1/3)
         const double oct = pick(g, 1.0 / 12.0, 1.0 / 48.0, 1.0 / 3.0);
-        const double f = 200.0 * std::pow(2.0, std::log2(static_cast<double>(hz) / 200.0) + d * oct);
-        return static_cast<float>(std::round(std::min(8000.0, std::max(200.0, f))));
+        const double f = static_cast<double>(kEqMinHz) * std::pow(2.0, std::log2(static_cast<double>(hz) / kEqMinHz) + d * oct);
+        return static_cast<float>(std::round(std::min(static_cast<double>(kEqMaxHz), std::max(static_cast<double>(kEqMinHz), f))));
     }
+    // Normalizados 0..1 del strip y del jog absoluto (FREQ y Q logaritmicos, GAIN lineal).
+    static float eqFreqFromNorm(double x) { return static_cast<float>(std::round(kEqMinHz * std::pow(kEqMaxHz / kEqMinHz, std::min(1.0, std::max(0.0, x))))); }
+    static double eqFreqToNorm(double hz) { return std::log(std::max(hz, static_cast<double>(kEqMinHz)) / kEqMinHz) / std::log(kEqMaxHz / kEqMinHz); }
+    static float eqQFromNorm(double x) { return static_cast<float>(std::round(kEqMinQ * std::pow(kEqMaxQ / kEqMinQ, std::min(1.0, std::max(0.0, x))) * 100.0) / 100.0); }
+    static double eqQToNorm(double q) { return std::log(std::max(q, static_cast<double>(kEqMinQ)) / kEqMinQ) / std::log(kEqMaxQ / kEqMinQ); }
+    static float eqGainFromNorm(double x) { return static_cast<float>(std::round((-kEqMaxDb + std::min(1.0, std::max(0.0, x)) * 2.0 * kEqMaxDb) * 2.0) / 2.0); }
+    static std::string eqQText(float q) { return fmt("%.2f", static_cast<double>(q)); }
+    int eqBandLocked() const { return std::min(std::max(ctl.eqBand, 0), kEqBands - 1); }
     static std::string eqDbText(float v) {  // "+3.5", "-15", "+0"
         std::string s = fmt("%+.1f", static_cast<double>(v));
         if (s.size() > 2 && s.compare(s.size() - 2, 2, ".0") == 0) s.resize(s.size() - 2);
@@ -1847,7 +1865,7 @@ struct Groovebox::Impl {
             case kTgPadVol:
             case kTgPadPan: return t.a >= 0 && t.a < kSlots;
             case kTgPadSend: return t.a >= 0 && t.a < kSlots && t.b >= 0 && t.b < kAux;
-            case kTgPadEq: return t.a >= 0 && t.a < kSlots && t.b >= 0 && t.b <= 3;
+            case kTgPadEq: return t.a >= 0 && t.a < kSlots && t.b >= 0 && t.b < kEqBands && t.c >= 1 && t.c <= 3;
             default: return false;
         }
     }
@@ -1862,8 +1880,8 @@ struct Groovebox::Impl {
             case kTgPadPan: return padParams[static_cast<size_t>(t.a)].pan;
             case kTgPadSend: return padParams[static_cast<size_t>(t.a)].send[t.b];
             case kTgPadEq: {
-                const PadParams& q = padParams[static_cast<size_t>(t.a)];
-                return t.b == 0 ? q.eqLowDb : (t.b == 1 ? q.eqMidDb : (t.b == 2 ? q.eqMidHz : q.eqHighDb));
+                const EqBand& e = padParams[static_cast<size_t>(t.a)].eq.band[t.b];
+                return t.c == 1 ? e.freq : (t.c == 2 ? e.gainDb : e.q);
             }
             default: return 0.0f;
         }
@@ -1878,7 +1896,7 @@ struct Groovebox::Impl {
             case kTgPadVol: mixVolLocked(t.a, v); break;
             case kTgPadPan: mixPanLocked(t.a, v); break;
             case kTgPadSend: mixSendLocked(t.a, t.b, v); break;
-            case kTgPadEq: mixEqLocked(t.a, t.b, v); break;
+            case kTgPadEq: mixEqLocked(t.a, t.b, t.c, v); break;
             default: break;
         }
     }
@@ -1893,8 +1911,7 @@ struct Groovebox::Impl {
             case kTgMasterVol: return static_cast<float>(std::round(-40.0 + x * 46.0));
             case kTgPadPan: return static_cast<float>(std::round(-50.0 + x * 100.0) / 50.0);
             case kTgPadEq:
-                if (t.b == 2) return static_cast<float>(200.0 * std::pow(40.0, x));
-                return static_cast<float>(std::round((-15.0 + x * 30.0) * 2.0) / 2.0);
+                return t.c == 1 ? eqFreqFromNorm(x) : (t.c == 2 ? eqGainFromNorm(x) : eqQFromNorm(x));
             default: return 0.0f;
         }
     }
@@ -1909,14 +1926,14 @@ struct Groovebox::Impl {
             case kTgPadVol: x = (v + 60.0) / 66.0; break;
             case kTgMasterVol: x = (v + 40.0) / 46.0; break;
             case kTgPadPan: x = (v + 1.0) / 2.0; break;
-            case kTgPadEq: x = t.b == 2 ? std::log(std::max(v, 200.0) / 200.0) / std::log(40.0) : (v + 15.0) / 30.0; break;
+            case kTgPadEq: x = t.c == 1 ? eqFreqToNorm(v) : (t.c == 2 ? (v + kEqMaxDb) / (2.0 * kEqMaxDb) : eqQToNorm(v)); break;
             default: break;
         }
         return std::min(std::max(x, 0.0), 1.0);
     }
     std::string tgText(const StripTgt& t) const {
         if (!tgValid(t)) return std::string();
-        static const char* const eq[4] = {"EQ LOW", "EQ MID", "EQ FREQ", "EQ HIGH"};
+        static const char* const eq[4] = {"", "FREQ", "GAIN", "Q"};
         switch (t.kind) {
             case kTgFxParam: {
                 const FxParams& fp = ctl.mx.fxc[t.a][t.b];
@@ -1930,7 +1947,7 @@ struct Groovebox::Impl {
             case kTgPadVol: return chainLabel(t.a) + " VOL";
             case kTgPadPan: return chainLabel(t.a) + " PAN";
             case kTgPadSend: return chainLabel(t.a) + " SEND " + static_cast<char>('A' + t.b);
-            case kTgPadEq: return chainLabel(t.a) + " " + eq[t.b];
+            case kTgPadEq: return chainLabel(t.a) + " EQ" + std::to_string(t.b + 1) + " " + eq[t.c];
             default: return std::string();
         }
     }
@@ -1947,10 +1964,9 @@ struct Groovebox::Impl {
             if (id == "vol") out = {kTgPadVol, s, 0, 0};
             else if (id == "pan") out = {kTgPadPan, s, 0, 0};
             else if (id == "snda" || id == "sndb" || id == "sndc" || id == "sndd") out = {kTgPadSend, s, id[3] - 'a', 0};
-            else if (id == "eqlo") out = {kTgPadEq, s, 0, 0};
-            else if (id == "eqmid") out = {kTgPadEq, s, 1, 0};
-            else if (id == "eqfrq") out = {kTgPadEq, s, 2, 0};
-            else if (id == "eqhi") out = {kTgPadEq, s, 3, 0};
+            else if (id == "eqfrq") out = {kTgPadEq, s, eqBandLocked(), 1};
+            else if (id == "eqgain") out = {kTgPadEq, s, eqBandLocked(), 2};
+            else if (id == "eqq") out = {kTgPadEq, s, eqBandLocked(), 3};
         } else {
             const int chain = fxChainLocked(), sl = fxSlotLocked();
             const FxParams& fp = ctl.mx.fxc[chain][sl];
@@ -2074,7 +2090,7 @@ struct Groovebox::Impl {
         showStripPos(static_cast<int>(std::lround(x * 8.0)), 1);
     }
 
-    // Pagina MIXER: canal (el pad seleccionado) con vol, pan, 4 envios, EQ de 3 bandas, mute y solo.
+    // Pagina MIXER: canal (el pad seleccionado) con vol, pan, 4 envios, EQ parametrico de 4 bandas, mute y solo.
     void mixerFields(std::vector<Field>& f) {
         const int s = ctl.selectedSlot;
         const PadParams p = padParams[static_cast<size_t>(s)];
@@ -2117,31 +2133,72 @@ struct Groovebox::Impl {
             x.norm = [this, s, a](double v) { mixSendLocked(s, a, static_cast<float>(v)); };
             f.push_back(std::move(x));
         }
-        {  // EQ: LOW / MID / HIGH +-15 dB (paso 0,5; fino 0,1) y la frecuencia del MID (200 Hz..8 kHz, logaritmica)
-            struct Band { const char* id; const char* label; int band; float v; };
-            const Band bands[4] = {{"eqlo", "EqLo", 0, p.eqLowDb}, {"eqmid", "EqMid", 1, p.eqMidDb}, {"eqhi", "EqHi", 3, p.eqHighDb}};
-            auto dbField = [&](const Band& b) {
-                Field x = mk(b.id, b.label, fmt("%+.1fdB", static_cast<double>(b.v)));
-                const int band = b.band;
-                x.adjust = [this, s, band](int d, Gran g) {
-                    const PadParams& q = padParams[static_cast<size_t>(s)];
-                    const float cur = band == 0 ? q.eqLowDb : (band == 1 ? q.eqMidDb : q.eqHighDb);
-                    mixEqLocked(s, band, cur + static_cast<float>(d) * pick(g, 0.5f, 0.1f, 5.0f));
-                };
-                x.setDefault = [this, s, band] { mixEqLocked(s, band, 0.0f); };
-                x.norm = [this, s, band](double v) { mixEqLocked(s, band, static_cast<float>(std::round((-15.0 + v * 30.0) * 2.0) / 2.0)); };
-                return x;
-            };
-            f.push_back(dbField(bands[0]));
-            f.push_back(dbField(bands[1]));
+        {  // EQ parametrico de 4 bandas: banda seleccionada (ctl.eqBand), TYPE, FREQ, GAIN, Q, ON de la banda y ON general (bypass)
+            const int bd = eqBandLocked();
+            const EqBand& e = p.eq.band[bd];
             {
-                Field x = mk("eqfrq", "EqFrq", eqHzField(p.eqMidHz));
-                x.adjust = [this, s](int d, Gran g) { mixEqLocked(s, 2, eqHzStep(padParams[static_cast<size_t>(s)].eqMidHz, d, g)); };
-                x.setDefault = [this, s] { mixEqLocked(s, 2, 1000.0f); };
-                x.norm = [this, s](double v) { mixEqLocked(s, 2, static_cast<float>(200.0 * std::pow(40.0, std::min(1.0, std::max(0.0, v))))); };
+                Field x = mk("eqband", "EqBand", std::to_string(bd + 1));
+                x.adjust = [this](int d, Gran) { ctl.eqBand = std::min(std::max(eqBandLocked() + d, 0), kEqBands - 1); };
+                x.setDefault = [this] { ctl.eqBand = 0; };
+                x.norm = [this](double v) { ctl.eqBand = std::min(kEqBands - 1, static_cast<int>(std::min(std::max(v, 0.0), 1.0) * kEqBands)); };
                 f.push_back(std::move(x));
             }
-            f.push_back(dbField(bands[2]));
+            {
+                Field x = mk("eqtype", "EqType", eqTypeName(e.type));
+                x.adjust = [this, s, bd](int d, Gran g) {
+                    const int cur = static_cast<int>(padParams[static_cast<size_t>(s)].eq.band[bd].type);
+                    mixEqLocked(s, bd, 0, static_cast<float>(std::min(std::max(cur + enumStep(d, g), 0), kEqTypes - 1)));
+                };
+                x.setDefault = [this, s, bd] { mixEqLocked(s, bd, 0, static_cast<float>(static_cast<int>(PadEq().band[bd].type))); };
+                x.norm = [this, s, bd](double v) {
+                    mixEqLocked(s, bd, 0, static_cast<float>(std::min(kEqTypes - 1, static_cast<int>(std::min(std::max(v, 0.0), 1.0) * kEqTypes))));
+                };
+                f.push_back(std::move(x));
+            }
+            {
+                Field x = mk("eqfrq", "EqFrq", eqHzField(e.freq));
+                x.adjust = [this, s, bd](int d, Gran g) { mixEqLocked(s, bd, 1, eqHzStep(padParams[static_cast<size_t>(s)].eq.band[bd].freq, d, g)); };
+                x.setDefault = [this, s, bd] { mixEqLocked(s, bd, 1, PadEq().band[bd].freq); };
+                x.norm = [this, s, bd](double v) { mixEqLocked(s, bd, 1, eqFreqFromNorm(v)); };
+                f.push_back(std::move(x));
+            }
+            {
+                const bool hasGain = eqTypeHasGain(e.type);
+                Field x = mk("eqgain", "EqGain", hasGain ? fmt("%+.1fdB", static_cast<double>(e.gainDb)) : std::string("--"), hasGain);
+                if (hasGain) {
+                    x.adjust = [this, s, bd](int d, Gran g) {
+                        mixEqLocked(s, bd, 2, padParams[static_cast<size_t>(s)].eq.band[bd].gainDb + static_cast<float>(d) * pick(g, 0.5f, 0.1f, 5.0f));
+                    };
+                    x.setDefault = [this, s, bd] { mixEqLocked(s, bd, 2, 0.0f); };
+                    x.norm = [this, s, bd](double v) { mixEqLocked(s, bd, 2, eqGainFromNorm(v)); };
+                }
+                f.push_back(std::move(x));
+            }
+            {
+                Field x = mk("eqq", "EqQ", eqQText(e.q));
+                x.adjust = [this, s, bd](int d, Gran g) {
+                    mixEqLocked(s, bd, 3, padParams[static_cast<size_t>(s)].eq.band[bd].q + static_cast<float>(d) * pick(g, 0.1f, 0.01f, 1.0f));
+                };
+                x.setDefault = [this, s, bd] { mixEqLocked(s, bd, 3, PadEq().band[bd].q); };
+                x.norm = [this, s, bd](double v) { mixEqLocked(s, bd, 3, eqQFromNorm(v)); };
+                f.push_back(std::move(x));
+            }
+            {
+                Field x = mk("eqbon", "BandOn", e.on ? "ON" : "OFF");
+                x.adjust = [this, s, bd](int d, Gran) { mixEqLocked(s, bd, 4, d > 0 ? 1.0f : 0.0f); };
+                x.setDefault = [this, s, bd] { mixEqLocked(s, bd, 4, 1.0f); };
+                x.enter = [this, s, bd] { mixEqLocked(s, bd, 4, padParams[static_cast<size_t>(s)].eq.band[bd].on ? 0.0f : 1.0f); };
+                x.norm = [this, s, bd](double v) { mixEqLocked(s, bd, 4, v >= 0.5 ? 1.0f : 0.0f); };
+                f.push_back(std::move(x));
+            }
+            {
+                Field x = mk("eqon", "EqOn", p.eq.on ? "ON" : "OFF");
+                x.adjust = [this, s](int d, Gran) { mixEqLocked(s, -1, 4, d > 0 ? 1.0f : 0.0f); };
+                x.setDefault = [this, s] { mixEqLocked(s, -1, 4, 1.0f); };
+                x.enter = [this, s] { mixEqLocked(s, -1, 4, padParams[static_cast<size_t>(s)].eq.on ? 0.0f : 1.0f); };
+                x.norm = [this, s](double v) { mixEqLocked(s, -1, 4, v >= 0.5 ? 1.0f : 0.0f); };
+                f.push_back(std::move(x));
+            }
         }
         {
             Field x = mk("mute", "Mute", ctl.muted[static_cast<size_t>(s)] ? "ON" : "OFF");
@@ -5357,7 +5414,7 @@ struct Groovebox::Impl {
         static const char* const k[] = {"tempo", "swing", "vol",  "rate",   "outlp", "outq", "drive", "tune",  "pan",
                                         "atk",   "dec",   "rel",  "sus",    "start", "end",  "velsens", "cutoff", "reso",
                                         "fenv",  "fdecay", "snda", "sndb", "sndc", "sndd",
-                                        "eqlo",  "eqmid", "eqfrq", "eqhi"};
+                                        "eqfrq", "eqgain", "eqq"};
         for (const char* c : k)
             if (id == c) return true;
         return false;
@@ -5396,6 +5453,22 @@ struct Groovebox::Impl {
         std::vector<Field> f;
         const int i = ctl.focus[static_cast<size_t>(ctl.mode)];
         if (focusIndex(i, f) && f[static_cast<size_t>(i)].enter) f[static_cast<size_t>(i)].enter();
+    }
+    // MIXER con el foco en un campo del EQ (id "eq*"): SHIFT + < > cambia la banda sin salir del campo (los demas campos siguen con < >).
+    bool eqFocusLocked() {
+        const auto f = buildFields(Mode::Mixer);
+        const int i = ctl.focus[static_cast<size_t>(Mode::Mixer)];
+        return i >= 0 && i < static_cast<int>(f.size()) && f[static_cast<size_t>(i)].id.compare(0, 2, "eq") == 0;
+    }
+    void eqBandDeltaLocked(int d) {
+        ctl.eqBand = std::min(std::max(eqBandLocked() + d, 0), kEqBands - 1);
+        say("EQ BAND " + std::to_string(ctl.eqBand + 1));
+        // si el campo con foco es GAIN y la nueva banda no tiene ganancia, el foco pasa a FREQ
+        const auto f = buildFields(Mode::Mixer);
+        int& fi = ctl.focus[static_cast<size_t>(Mode::Mixer)];
+        if (fi >= 0 && fi < static_cast<int>(f.size()) && !f[static_cast<size_t>(fi)].editable)
+            for (size_t k = 0; k < f.size(); ++k)
+                if (f[k].id == "eqfrq") fi = static_cast<int>(k);
     }
     void moveFocus(int dir) {
         const auto f = buildFields(ctl.mode);
@@ -5956,12 +6029,14 @@ struct Groovebox::Impl {
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brUpLocked();
                 else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(-1);  // STEP: pagina; SHIFT = foco
                 else if (ctl.mode == Mode::Fx && !ctl.modeHeld && sh && fxPagesHereLocked() > 1) fxPageDeltaLocked(-1);  // M8: SHIFT + < >
+                else if (ctl.mode == Mode::Mixer && !ctl.modeHeld && sh && eqFocusLocked()) eqBandDeltaLocked(-1);  // SHIFT + < > en un campo del EQ: banda
                 else moveFocus(-1);
                 break;
             case Button::NUDGE_RIGHT:
                 if (ctl.mode == Mode::Browse && !ctl.modeHeld) brEnterLocked();
                 else if (ctl.mode == Mode::StepSeq && !ctl.modeHeld && !sh) stepPageDeltaLocked(1);
                 else if (ctl.mode == Mode::Fx && !ctl.modeHeld && sh && fxPagesHereLocked() > 1) fxPageDeltaLocked(1);
+                else if (ctl.mode == Mode::Mixer && !ctl.modeHeld && sh && eqFocusLocked()) eqBandDeltaLocked(1);
                 else moveFocus(1);
                 break;
             case Button::MAIN:
@@ -6245,10 +6320,30 @@ struct Groovebox::Impl {
         }
         m.mxSel = ctl.selectedSlot / kPadsPerBank == bk ? ctl.selectedSlot % kPadsPerBank : -1;
         const PadParams& sp = padParams[static_cast<size_t>(ctl.selectedSlot)];
-        m.mxEq[0] = eqDbText(sp.eqLowDb);
-        m.mxEq[1] = eqDbText(sp.eqMidDb);
-        m.mxEq[2] = eqHzText(sp.eqMidHz);
-        m.mxEq[3] = eqDbText(sp.eqHighDb);
+        {  // EQ parametrico: curva (1 px por dB, 156 columnas log 20 Hz..20 kHz), nodos y texto de la banda seleccionada
+            constexpr int kCols = lcdc::Model::kEqCols;
+            const double lr = std::log(static_cast<double>(kEqMaxHz) / static_cast<double>(kEqMinHz));
+            for (int i = 0; i < kCols; ++i) {
+                const double hz = static_cast<double>(kEqMinHz) * std::exp(lr * i / (kCols - 1));
+                const double db = eqResponseDb(sp.eq, hz, 48000.0);
+                m.mxEqCurve[static_cast<size_t>(i)] = static_cast<std::int8_t>(std::lround(std::min(18.0, std::max(-18.0, db))));
+            }
+            m.mxEqBand = eqBandLocked();
+            for (int b = 0; b < kEqBands; ++b) {
+                const EqBand& e = sp.eq.band[b];
+                const auto k = static_cast<size_t>(b);
+                m.mxEqX[k] = static_cast<std::int16_t>(std::lround(std::log(static_cast<double>(e.freq) / static_cast<double>(kEqMinHz)) / lr * (kCols - 1)));
+                m.mxEqY[k] = static_cast<std::int16_t>(eqTypeHasGain(e.type) ? std::lround(e.gainDb) : 0L);
+                m.mxEqOn[k] = sp.eq.on && e.on ? 1 : 0;
+            }
+            const EqBand& sb = sp.eq.band[m.mxEqBand];
+            // "B2 BELL 400 +3.5 Q1.0" ("B2-" = banda apagada; "BYP " delante y sin Q = EQ del canal en bypass); cabe en 156 px
+            std::string info = sp.eq.on ? std::string() : std::string("BYP ");
+            info += "B" + std::to_string(m.mxEqBand + 1) + (sb.on ? " " : "-") + eqTypeShort(sb.type) + " " + eqHzText(sb.freq);
+            if (eqTypeHasGain(sb.type)) info += " " + eqDbText(sb.gainDb);
+            if (sp.eq.on) info += " Q" + fmt("%.1f", static_cast<double>(sb.q));
+            m.mxEqInfo = info;
+        }
         m.titleLeft = std::string("MIXER ") + static_cast<char>('A' + bk);
         m.titleRight = slotLabel(ctl.selectedSlot) + " " + nameAt(ctl.selectedSlot);
     }
@@ -6798,7 +6893,12 @@ struct Groovebox::Impl {
             m.mxSnd = ps.sm.mxSnd;
             m.mxFlag = ps.sm.mxFlag;
             m.mxSel = ps.sm.mxSel;
-            m.mxEq = ps.sm.mxEq;
+            m.mxEqBand = ps.sm.mxEqBand;
+            m.mxEqCurve = ps.sm.mxEqCurve;
+            m.mxEqX = ps.sm.mxEqX;
+            m.mxEqY = ps.sm.mxEqY;
+            m.mxEqOn = ps.sm.mxEqOn;
+            m.mxEqInfo = ps.sm.mxEqInfo;
             m.fxBar = ps.sm.fxBar;
             m.fxChain = ps.sm.fxChain;
             m.fxAct = ps.sm.fxAct;
@@ -7162,10 +7262,7 @@ struct Groovebox::Impl {
             c.vol = p.gainDb;
             c.pan = p.pan;
             for (int a = 0; a < kAux; ++a) c.send[a] = p.send[a];
-            c.eqLow = p.eqLowDb;
-            c.eqMid = p.eqMidDb;
-            c.eqHz = p.eqMidHz;
-            c.eqHigh = p.eqHighDb;
+            c.eq = p.eq;
             c.solo = ctl.solo[slot];
             c.ins[0] = ctl.mx.fxc[slot][0].type;
             c.ins[1] = ctl.mx.fxc[slot][1].type;
@@ -7908,10 +8005,13 @@ struct Groovebox::Impl {
             f.d(p.filterEnvDecayMs);
             f.u(static_cast<std::uint64_t>(p.machine + 1));
             for (float v : p.send) f.d(v);
-            f.d(p.eqLowDb);
-            f.d(p.eqMidDb);
-            f.d(p.eqMidHz);
-            f.d(p.eqHighDb);
+            f.u(p.eq.on ? 1 : 0);
+            for (const EqBand& b : p.eq.band) {
+                f.u(static_cast<std::uint64_t>(b.type) + (b.on ? 16 : 0));
+                f.d(b.freq);
+                f.d(b.gainDb);
+                f.d(b.q);
+            }
         }
         for (int c = 0; c < kChains; ++c)
             for (int s = 0; s < chainSlots(c); ++s) {
@@ -8739,10 +8839,10 @@ void Groovebox::mixSetSend(int slot, int aux, float amount) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->mixSendLocked(slot, aux, amount);
 }
-void Groovebox::mixSetEq(int slot, int band, float value) {
-    if (slot < 0 || slot >= kSlots || band < 0 || band > 3) return;
+void Groovebox::mixSetEq(int slot, int band, int param, float value) {
+    if (slot < 0 || slot >= kSlots || band < -1 || band >= kEqBands || param < 0 || param > 5) return;
     std::lock_guard<std::mutex> lk(p_->ctlMu);
-    p_->mixEqLocked(slot, band, value);
+    p_->mixEqLocked(slot, band, param, value);
 }
 void Groovebox::mixSetSolo(int slot, bool on) {
     if (slot < 0 || slot >= kSlots) return;

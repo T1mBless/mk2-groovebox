@@ -102,7 +102,15 @@ struct Model {
     std::array<std::int8_t, 16> mxPan{};                   // pan -100..100
     std::array<std::uint8_t, 16> mxFlag{};                 // bit 0 = mute, bit 1 = solo
     int mxSel = -1;                                        // canal seleccionado del banco (0..15), -1 = otro banco
-    std::array<std::string, 4> mxEq{};                     // EQ del canal seleccionado: LOW, MID, FREQ, HIGH ("+3.5", "1.2k"); "" = sin EQ
+    // EQ parametrico del canal seleccionado (vista de curva cuando el foco esta en un campo "eq*"): banda seleccionada (0..3; -1 = sin
+    // datos), curva de respuesta (kEqCols columnas, 1 px por dB, -18..+18), columna y desplazamiento (dB) de cada nodo, si la banda
+    // suena (EQ y banda en ON) y el texto de la banda seleccionada ("B2 BELL 400Hz +3.5dB Q1.0").
+    static constexpr int kEqCols = 156;
+    int mxEqBand = -1;
+    std::array<std::int8_t, 156> mxEqCurve{};
+    std::array<std::int16_t, 4> mxEqX{}, mxEqY{};
+    std::array<std::uint8_t, 4> mxEqOn{};
+    std::string mxEqInfo;
     std::array<std::uint8_t, 4> fxBar{};                   // FX: los 4 parametros normalizados, 0..100
     std::vector<std::string> fxChain;                      // FX: la cadena (2 a 4 cajitas); "-" = vacio
     int fxAct = 0;                                         // FX: slot activo (0-based)
@@ -149,7 +157,8 @@ struct Model {
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
                nsCurName == o.nsCurName && nsNextName == o.nsNextName && sgLines == o.sgLines && sgSel == o.sgSel &&
                sgPlay == o.sgPlay && sgUsed == o.sgUsed && sgCurSeq == o.sgCurSeq && sgPlaySeq == o.sgPlaySeq && mxVol == o.mxVol && mxSnd == o.mxSnd && mxPan == o.mxPan && mxFlag == o.mxFlag &&
-               mxSel == o.mxSel && mxEq == o.mxEq && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
+               mxSel == o.mxSel && mxEqBand == o.mxEqBand && mxEqCurve == o.mxEqCurve && mxEqX == o.mxEqX &&
+               mxEqY == o.mxEqY && mxEqOn == o.mxEqOn && mxEqInfo == o.mxEqInfo && fxBar == o.fxBar && fxChain == o.fxChain && fxAct == o.fxAct &&
                fxUsed == o.fxUsed && fxMax == o.fxMax && fxGeqN == o.fxGeqN && fxGeqSel == o.fxGeqSel && fxGeqBar == o.fxGeqBar &&
                fxGeqOut == o.fxGeqOut && fxGr == o.fxGr && fxGrTxt == o.fxGrTxt && bfActive == o.bfActive && bfPending == o.bfPending &&
                bfPage == o.bfPage && bfBlink == o.bfBlink && bfActMask == o.bfActMask && bfPendMask == o.bfPendMask &&
@@ -699,48 +708,71 @@ inline void drawSong(Ctx& c, const Model& m) {
 }
 
 // Pagina MIXER: 16 faders mini del banco visible (barra = vol; a su derecha cuatro lineas finas = envios A..D; debajo una
-// marca de pan y la M / S), el canal seleccionado en video inverso y una linea con el campo con foco (con el foco en una
-// banda del EQ, la linea muestra las cuatro: LOW, MID, FREQ y HIGH).
+// marca de pan y la M / S), el canal seleccionado en video inverso y una linea con el campo con foco. Con el foco en un campo del
+// EQ (id "eq*") los faders dejan su sitio a la vista del EQ: curva de respuesta de las 4 bandas (+-18 dB, eje log 20 Hz..20 kHz) con
+// un nodo por banda (hueco = apagada, con marco = la seleccionada), el texto de la banda seleccionada y el campo con foco.
+inline void drawMixerEq(Ctx& c, const Model& m) {
+    constexpr int kX0 = 2, kZero = 31;
+    // marcas de 100 Hz, 1 kHz y 10 kHz (columna = 155 * log(f / 20) / log(1000)) y linea de 0 dB punteada
+    for (int t = 0; t < 3; ++t) {
+        static const int tx[3] = {36, 88, 140};
+        c.fb.vline(kX0 + tx[t], 48, 2, c.ink);
+    }
+    for (int x = 0; x < Model::kEqCols; x += 3) c.fb.setPixel(kX0 + x, kZero, c.ink);
+    int prev = 0;
+    for (int i = 0; i < Model::kEqCols; ++i) {
+        const int y = kZero - std::min(std::max<int>(m.mxEqCurve[static_cast<size_t>(i)], -18), 18);
+        if (i == 0) {
+            c.fb.setPixel(kX0, y, c.ink);
+        } else {
+            const int lo = std::min(prev, y), hi = std::max(prev, y);
+            c.fb.vline(kX0 + i, lo, hi - lo + 1, c.ink);
+        }
+        prev = y;
+    }
+    for (int b = 0; b < 4; ++b) {
+        const auto k = static_cast<size_t>(b);
+        const int x = kX0 + std::min(std::max<int>(m.mxEqX[k], 0), Model::kEqCols - 1);
+        const int y = kZero - std::min(std::max<int>(m.mxEqY[k], -18), 18);
+        if (m.mxEqOn[k]) c.fb.fillRect(x - 1, y - 1, 3, 3, c.ink);
+        else c.fb.drawRect(x - 1, y - 1, 3, 3, c.ink);
+        if (b == m.mxEqBand) c.fb.drawRect(x - 3, y - 3, 7, 7, c.ink);
+    }
+    if (!m.mxEqInfo.empty()) c.fb.drawText(2, 52, mk2playui::fitText(m.mxEqInfo, 1, 156), c.ink, 1);
+}
+
 inline void drawMixer(Ctx& c, const Model& m) {
     bar(c, m.titleLeft, m.titleRight);
+    const PageField* ff = m.focus >= 0 && m.focus < static_cast<int>(m.fields.size()) ? &m.fields[static_cast<size_t>(m.focus)] : nullptr;
+    const bool eqView = ff && m.mxEqBand >= 0 && ff->id.compare(0, 2, "eq") == 0;
     constexpr int kTop = 12, kBot = 61, kFaderBottom = 45, kFaderH = 32;
-    for (int i = 0; i < 16; ++i) {
-        const auto k = static_cast<size_t>(i);
-        const int x0 = i * 10;
-        const bool sel = i == m.mxSel;
-        const Rgb ink = sel ? c.bg : c.ink;
-        if (sel) c.fb.fillRect(x0, kTop, 10, kBot - kTop + 1, c.ink);
-        const int h = 1 + std::min<int>(m.mxVol[k], 100) * (kFaderH - 1) / 100;
-        c.fb.fillRect(x0 + 1, kFaderBottom + 1 - h, 3, h, ink);
-        for (int s = 0; s < 4; ++s) {
-            const int hs = std::min<int>(m.mxSnd[k][static_cast<size_t>(s)], 100) * kFaderH / 100;
-            if (hs > 0) c.fb.fillRect(x0 + 5 + s, kFaderBottom + 1 - hs, 1, hs, ink);
-        }
-        // pan: linea de 8 px con una marca de 2 px (izquierda ... derecha)
-        c.fb.hline(x0 + 1, 49, 8, ink);
-        const int px = x0 + 1 + (std::min(std::max<int>(m.mxPan[k], -100), 100) + 100) * 6 / 200;
-        c.fb.fillRect(px, 47, 2, 5, ink);
-        const bool mu = (m.mxFlag[k] & 1) != 0, so = (m.mxFlag[k] & 2) != 0;
-        if (mu || so) {
-            c.fb.drawText(x0 + 2, 53, mu ? "M" : "S", ink, 1);
-            if (mu && so) c.fb.hline(x0 + 1, 60, 8, ink);  // silenciado Y en solo
-        }
-    }
-    if (m.focus >= 0 && m.focus < static_cast<int>(m.fields.size())) {
-        const PageField& f = m.fields[static_cast<size_t>(m.focus)];
-        static const char* const ids[4] = {"eqlo", "eqmid", "eqfrq", "eqhi"};
-        int band = -1;
-        for (int b = 0; b < 4; ++b)
-            if (f.id == ids[b]) band = b;
-        if (band >= 0 && !m.mxEq[0].empty()) {
-            static const char* const pre[4] = {"L", "M", "", "H"};
-            int x = 2;
-            for (int b = 0; b < 4; ++b)
-                x += seg(c, x, 64, std::string(pre[b]) + m.mxEq[static_cast<size_t>(b)], b == band);
-        } else {
-            inv(c, 2, 64, mk2playui::fitText(f.label + " " + f.value, 1, 150));
+    if (eqView) {
+        drawMixerEq(c, m);
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const auto k = static_cast<size_t>(i);
+            const int x0 = i * 10;
+            const bool sel = i == m.mxSel;
+            const Rgb ink = sel ? c.bg : c.ink;
+            if (sel) c.fb.fillRect(x0, kTop, 10, kBot - kTop + 1, c.ink);
+            const int h = 1 + std::min<int>(m.mxVol[k], 100) * (kFaderH - 1) / 100;
+            c.fb.fillRect(x0 + 1, kFaderBottom + 1 - h, 3, h, ink);
+            for (int s = 0; s < 4; ++s) {
+                const int hs = std::min<int>(m.mxSnd[k][static_cast<size_t>(s)], 100) * kFaderH / 100;
+                if (hs > 0) c.fb.fillRect(x0 + 5 + s, kFaderBottom + 1 - hs, 1, hs, ink);
+            }
+            // pan: linea de 8 px con una marca de 2 px (izquierda ... derecha)
+            c.fb.hline(x0 + 1, 49, 8, ink);
+            const int px = x0 + 1 + (std::min(std::max<int>(m.mxPan[k], -100), 100) + 100) * 6 / 200;
+            c.fb.fillRect(px, 47, 2, 5, ink);
+            const bool mu = (m.mxFlag[k] & 1) != 0, so = (m.mxFlag[k] & 2) != 0;
+            if (mu || so) {
+                c.fb.drawText(x0 + 2, 53, mu ? "M" : "S", ink, 1);
+                if (mu && so) c.fb.hline(x0 + 1, 60, 8, ink);  // silenciado Y en solo
+            }
         }
     }
+    if (ff) inv(c, 2, 64, mk2playui::fitText(ff->label + " " + ff->value, 1, 150));
 }
 
 // Pagina FX: titulo "AUX A 2/3 REVERB" / "PAD A01 1/2 EQ" (destino, slot y tipo; el que tiene el foco, en inverso) con el

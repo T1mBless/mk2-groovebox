@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <string>
@@ -810,7 +811,7 @@ TEST(pad_eq_uses_a_channel_and_shapes_the_sound) {
         Rig g;
         g.eng.sampler().setSample(0, makeSample(sineMono(2 * kSr, 50.0, 0.1f)));
         PadParams pp;
-        pp.eqLowDb = k == 0 ? 0.0f : 15.0f;
+        pp.eq.band[0].gainDb = k == 0 ? 0.0f : 15.0f;
         pp.pan = -1.0f;  // todo a L con ganancia unidad (mono: cos 0 = 1)
         g.eng.sampler().setPadParams(0, pp);
         g.run(4800);
@@ -856,7 +857,7 @@ TEST(channel_reserve_is_32_and_overflow_falls_back_to_fast_path) {
     Rig g;
     auto smp = makeSample(std::vector<float>(2 * kSr, 0.02f));
     PadParams pp;
-    pp.eqMidDb = 6.0f;
+    pp.eq.band[1].gainDb = 6.0f;
     for (int i = 0; i < 33; ++i) {
         g.eng.sampler().setSample(i, smp);
         g.eng.sampler().setPadParams(i, pp);
@@ -1148,7 +1149,7 @@ TEST(process_with_fx_does_not_allocate_even_when_types_change) {
     pp.send[0] = 0.8f;
     pp.send[1] = 0.8f;
     pp.send[2] = 0.8f;
-    pp.eqLowDb = 6.0f;
+    pp.eq.band[0].gainDb = 6.0f;
     g.eng.sampler().setPadParams(0, pp);
     g.eng.sampler().setPadParams(1, pp);
     std::vector<float> buf(2 * 480);
@@ -1299,7 +1300,7 @@ TEST(mute_cuts_the_send_too) {
         g.eng.setFx(kChainAux0 + 1, 0, FxParams());
         PadParams pp;
         pp.send[0] = 1.0f;
-        pp.eqHighDb = 3.0f;
+        pp.eq.band[3].gainDb = 3.0f;
         g.eng.sampler().setPadParams(0, pp);
         g.run(4800);
         g.eng.sampler().noteOn(0, 127);
@@ -1328,14 +1329,14 @@ TEST(output_is_identical_for_any_callback_split) {
         pp.send[1] = 0.4f;
         pp.send[2] = 0.3f;
         pp.attackMs = 3.0f;
-        pp.eqLowDb = 6.0f;
-        pp.eqMidDb = -5.0f;
-        pp.eqMidHz = 2500.0f;
+        pp.eq.band[0].gainDb = 6.0f;
+        pp.eq.band[1].gainDb = -5.0f;
+        pp.eq.band[1].freq = 2500.0f;
         g.eng.sampler().setPadParams(0, pp);
         pp.pan = -0.5f;
-        pp.eqLowDb = 0.0f;
+        pp.eq.band[0].gainDb = 0.0f;
         g.eng.sampler().setPadParams(1, pp);
-        pp.eqMidDb = 0.0f;
+        pp.eq.band[1].gainDb = 0.0f;
         pp.pan = 0.3f;
         g.eng.sampler().setPadParams(17, pp);
         FxParams padFx = fxDefaults(FxType::Chorus);
@@ -1399,7 +1400,7 @@ TEST(meters_report_slot_aux_program_and_master_levels) {
     Rig h;
     h.eng.sampler().setSample(0, makeSample(std::vector<float>(kSr, 0.5f)));
     PadParams q;
-    q.eqHighDb = 2.0f;
+    q.eq.band[3].gainDb = 2.0f;
     h.eng.sampler().setPadParams(0, q);
     h.eng.sampler().noteOn(0, 127);
     h.run(2400);
@@ -2193,9 +2194,9 @@ TEST(perf_scenario_16_pads_eq_8_inserts_aux_ab_and_2_master) {
     for (float& x : noise) x = 0.05f * rng.bi();
     auto smp = makeSample(noise);
     PadParams pp;
-    pp.eqLowDb = 4.0f;
-    pp.eqMidDb = -3.0f;
-    pp.eqHighDb = 2.0f;
+    pp.eq.band[0].gainDb = 4.0f;
+    pp.eq.band[1].gainDb = -3.0f;
+    pp.eq.band[3].gainDb = 2.0f;
     pp.send[0] = 0.4f;
     pp.send[1] = 0.4f;
     for (int i = 0; i < 16; ++i) {
@@ -2224,9 +2225,9 @@ TEST(perf_worst_case_24_effects_32_voices_32_channels) {
     for (float& x : noise) x = 0.03f * rng.bi();
     auto smp = makeSample(noise);
     PadParams pp;
-    pp.eqLowDb = 4.0f;
-    pp.eqMidDb = -3.0f;
-    pp.eqHighDb = 2.0f;
+    pp.eq.band[0].gainDb = 4.0f;
+    pp.eq.band[1].gainDb = -3.0f;
+    pp.eq.band[3].gainDb = 2.0f;
     for (float& s : pp.send) s = 0.4f;
     for (int i = 0; i < 32; ++i) {
         g.eng.sampler().setSample(i, smp);
@@ -2313,9 +2314,9 @@ TEST(perf_m8_worst_case_of_m61_plus_geq31_in_master_and_limit) {
     for (float& x : noise) x = 0.03f * rng.bi();
     auto smp = makeSample(noise);
     PadParams pp;
-    pp.eqLowDb = 4.0f;
-    pp.eqMidDb = -3.0f;
-    pp.eqHighDb = 2.0f;
+    pp.eq.band[0].gainDb = 4.0f;
+    pp.eq.band[1].gainDb = -3.0f;
+    pp.eq.band[3].gainDb = 2.0f;
     for (float& s : pp.send) s = 0.4f;
     for (int i = 0; i < 32; ++i) {
         g.eng.sampler().setSample(i, smp);
@@ -2348,6 +2349,508 @@ TEST(perf_m8_worst_case_of_m61_plus_geq31_in_master_and_limit) {
     runPerf(g, 3 * kSr, "peor caso de M6.1 con MASTER = GEQ31 (31 bandas) + COMP + EQ + LIMIT");
     CHECK(g.eng.sampler().activeChannels() == 32);
     CHECK(g.eng.fxGr(kChainMaster, 3) >= 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// EQ parametrico de 4 bandas del canal (PadEq / ParamEq)
+// ---------------------------------------------------------------------------
+namespace {
+// Gana (dB, RMS) de un ParamEq a la frecuencia dada, con el seno ya asentado (2 s; se mide el ultimo medio segundo).
+double peqGainDb(const PadEq& e, double f) {
+    ParamEq q;
+    q.prepare(kSr);
+    q.setTargets(e, true);
+    const int frames = 2 * kSr;
+    std::vector<float> v = sine(frames, f, 0.1f);
+    q.process(v.data(), frames);
+    const double rin = 0.1 / std::sqrt(2.0);
+    double acc = 0.0;
+    int n = 0;
+    for (int i = frames - kSr / 2; i < frames; ++i, ++n) acc += static_cast<double>(v[static_cast<size_t>(i) * 2]) * v[static_cast<size_t>(i) * 2];
+    return 20.0 * std::log10(std::sqrt(acc / n + 1e-30) / rin);
+}
+// EQ con SOLO la banda 0 activa con esos valores (las demas apagadas).
+PadEq oneBand(EqType t, float hz, float db, float q) {
+    PadEq e;
+    for (EqBand& b : e.band) b.on = false;
+    e.band[0] = EqBand{true, t, hz, db, q};
+    return e;
+}
+// Mayor salto entre muestras consecutivas (canal L), para detectar chasquidos.
+float maxStep(const std::vector<float>& v, int from, int to) {
+    float m = 0.0f;
+    for (int i = std::max(from, 1); i < to; ++i) m = std::max(m, std::fabs(v[static_cast<size_t>(i) * 2] - v[static_cast<size_t>(i - 1) * 2]));
+    return m;
+}
+}  // namespace
+
+TEST(param_eq_defaults_ids_and_flatness) {
+    PadEq e;
+    CHECK(e.on);
+    CHECK(e.band[0].type == EqType::LowShelf && e.band[0].freq == 100.0f);
+    CHECK(e.band[1].type == EqType::Bell && e.band[1].freq == 400.0f && e.band[1].q == 1.0f);
+    CHECK(e.band[2].type == EqType::Bell && e.band[2].freq == 2500.0f && e.band[2].q == 1.0f);
+    CHECK(e.band[3].type == EqType::HighShelf && e.band[3].freq == 8000.0f);
+    for (const EqBand& b : e.band) CHECK(b.on && b.gainDb == 0.0f);
+    CHECK(eqIsFlat(e));
+    for (int t = 0; t < kEqTypes; ++t) {
+        EqType back = EqType::Bell;
+        CHECK(eqTypeFromId(eqTypeId(static_cast<EqType>(t)), back) && back == static_cast<EqType>(t));
+        CHECK(std::strlen(eqTypeName(static_cast<EqType>(t))) > 0 && std::strlen(eqTypeShort(static_cast<EqType>(t))) <= 4);
+    }
+    EqType x;
+    CHECK(!eqTypeFromId("zzz", x));
+    // gain no aplica a CUT / NOTCH: plano solo si ninguno de esos esta ON
+    e.band[1].gainDb = 0.004f;
+    CHECK(eqIsFlat(e));
+    e.band[1].gainDb = 0.5f;
+    CHECK(!eqIsFlat(e));
+    e.on = false;
+    CHECK(eqIsFlat(e));  // bypass
+    e.on = true;
+    e.band[1].on = false;
+    CHECK(eqIsFlat(e));  // banda apagada
+    e.band[1].on = true;
+    e.band[1].gainDb = 0.0f;
+    e.band[2].type = EqType::LowCut;
+    CHECK(!eqIsFlat(e));
+    e.band[2].type = EqType::Notch;
+    CHECK(!eqIsFlat(e));
+    e.band[2].on = false;
+    CHECK(eqIsFlat(e));
+    // sanitize: NaN y fuera de rango
+    PadEq w;
+    w.band[0].freq = std::nanf("");
+    w.band[1].gainDb = 1e9f;
+    w.band[2].q = -3.0f;
+    w.band[3].freq = 1e9f;
+    eqSanitize(w);
+    CHECK(w.band[0].freq == 100.0f && w.band[1].gainDb == kEqMaxDb && w.band[2].q == kEqMinQ && w.band[3].freq == kEqMaxHz);
+}
+
+TEST(param_eq_bell_gain_at_its_frequency_and_flat_far_away) {
+    const PadEq e = oneBand(EqType::Bell, 1000.0f, 6.0f, 1.0f);
+    CHECK_NEAR(peqGainDb(e, 1000.0), 6.0, 0.15);
+    CHECK_NEAR(peqGainDb(e, 50.0), 0.0, 0.2);
+    CHECK_NEAR(peqGainDb(e, 15000.0), 0.0, 0.3);
+    const PadEq c = oneBand(EqType::Bell, 1000.0f, -12.0f, 2.0f);
+    CHECK_NEAR(peqGainDb(c, 1000.0), -12.0, 0.2);
+    CHECK_NEAR(eqResponseDb(e, 1000.0, kSr), 6.0, 0.01);  // la funcion de transferencia pura coincide
+    // Q estrecho: a media octava ya casi plano; Q ancho: no
+    const PadEq nar = oneBand(EqType::Bell, 1000.0f, 12.0f, 10.0f), wide = oneBand(EqType::Bell, 1000.0f, 12.0f, 0.3f);
+    CHECK(eqResponseDb(nar, 1414.0, kSr) < 2.0);
+    CHECK(eqResponseDb(wide, 1414.0, kSr) > 8.0);
+}
+
+TEST(param_eq_low_cut_and_high_cut_are_12_db_per_octave) {
+    const PadEq lc = oneBand(EqType::LowCut, 100.0f, 0.0f, 0.7071f);
+    CHECK_NEAR(peqGainDb(lc, 100.0), -3.0, 0.25);
+    CHECK(peqGainDb(lc, 25.0) < -20.0);  // 2 octavas por debajo: ~ -24 dB
+    CHECK_NEAR(peqGainDb(lc, 50.0), -12.3, 1.0);
+    CHECK_NEAR(peqGainDb(lc, 2000.0), 0.0, 0.1);
+    const PadEq hc = oneBand(EqType::HighCut, 4000.0f, 0.0f, 0.7071f);
+    CHECK_NEAR(peqGainDb(hc, 4000.0), -3.0, 0.3);
+    CHECK(peqGainDb(hc, 16000.0) < -18.0);
+    CHECK_NEAR(peqGainDb(hc, 200.0), 0.0, 0.1);
+    // Q alto = resonancia en el corte
+    const PadEq lcr = oneBand(EqType::LowCut, 200.0f, 0.0f, 8.0f);
+    CHECK(eqResponseDb(lcr, 200.0, kSr) > 15.0);
+}
+
+TEST(param_eq_shelves_and_notch) {
+    const PadEq ls = oneBand(EqType::LowShelf, 200.0f, 9.0f, 0.7071f);
+    CHECK_NEAR(peqGainDb(ls, 30.0), 9.0, 0.5);
+    CHECK_NEAR(peqGainDb(ls, 200.0), 4.5, 0.3);  // en su frecuencia: la mitad de la ganancia
+    CHECK_NEAR(peqGainDb(ls, 5000.0), 0.0, 0.2);
+    const PadEq hs = oneBand(EqType::HighShelf, 4000.0f, -6.0f, 0.7071f);
+    CHECK_NEAR(peqGainDb(hs, 18000.0), -6.0, 0.8);
+    CHECK_NEAR(peqGainDb(hs, 4000.0), -3.0, 0.3);
+    CHECK_NEAR(peqGainDb(hs, 200.0), 0.0, 0.1);
+    const PadEq nt = oneBand(EqType::Notch, 1000.0f, 0.0f, 5.0f);
+    CHECK(peqGainDb(nt, 1000.0) < -30.0);
+    CHECK_NEAR(peqGainDb(nt, 2000.0), 0.0, 0.5);
+    CHECK_NEAR(peqGainDb(nt, 500.0), 0.0, 0.5);
+    // las 4 bandas se suman en dB (a 0 dB entre las demas): B1 +6 en 100 Hz y B4 -6 en 8 kHz
+    PadEq e;
+    e.band[0].gainDb = 6.0f;
+    e.band[3].gainDb = -6.0f;
+    CHECK_NEAR(peqGainDb(e, 20.0), eqResponseDb(e, 20.0, kSr), 0.2);
+    CHECK_NEAR(peqGainDb(e, 20000.0), eqResponseDb(e, 20000.0, kSr), 0.4);
+    e.on = false;
+    CHECK(eqResponseDb(e, 100.0, kSr) == 0.0);
+}
+
+TEST(param_eq_flat_or_bypassed_is_bit_identical_and_does_nothing) {
+    Rng rng;
+    std::vector<float> in(2 * 4096);
+    for (float& x : in) x = 0.5f * rng.bi();
+    auto same = [&](const PadEq& e, bool snap) {
+        ParamEq q;
+        q.prepare(kSr);
+        q.setTargets(e, snap);
+        CHECK(!q.active());
+        std::vector<float> v = in;
+        q.process(v.data(), 4096);
+        return std::memcmp(v.data(), in.data(), v.size() * sizeof(float)) == 0;
+    };
+    PadEq flat;
+    CHECK(same(flat, true) && same(flat, false));
+    PadEq byp;
+    byp.band[0].gainDb = 12.0f;
+    byp.band[2].type = EqType::HighCut;
+    byp.on = false;
+    CHECK(same(byp, true) && same(byp, false));
+    PadEq off = byp;
+    off.on = true;
+    for (EqBand& b : off.band) b.on = false;
+    CHECK(same(off, true));
+    // activo y luego en bypass: tras el fundido (6 ms) la salida vuelve a ser identica y el procesador se duerme
+    ParamEq q;
+    q.prepare(kSr);
+    PadEq e;
+    e.band[1].gainDb = 9.0f;
+    e.band[2].type = EqType::LowCut;
+    e.band[2].freq = 300.0f;
+    q.setTargets(e, true);
+    CHECK(q.active());
+    std::vector<float> v(2 * 2048);
+    for (float& x : v) x = 0.3f * rng.bi();
+    q.process(v.data(), 2048);
+    e.on = false;
+    q.setTargets(e);
+    CHECK(q.active());  // sigue hasta acabar el fundido
+    std::vector<float> w(2 * 2048), w0;
+    for (float& x : w) x = 0.3f * rng.bi();
+    w0 = w;
+    q.process(w.data(), 2048);
+    CHECK(!q.active());
+    CHECK(std::memcmp(w.data() + 2 * 1024, w0.data() + 2 * 1024, 2 * 1024 * sizeof(float)) == 0);
+}
+
+TEST(param_eq_changes_are_smooth_no_clicks) {
+    const int frames = kSr;
+    auto run = [&](double hz, float amp, auto&& setup) {
+        ParamEq q;
+        q.prepare(kSr);
+        PadEq e;
+        q.setTargets(e, true);
+        std::vector<float> v = sine(frames, hz, amp);
+        bool done = false;
+        for (int pos = 0; pos < frames; pos += 128) {
+            if (!done && pos >= kSr / 2) {
+                setup(q);
+                done = true;
+            }
+            q.process(v.data() + 2 * pos, std::min(128, frames - pos));
+        }
+        return v;
+    };
+    // ganancia de una campana de 0 a +12 dB con un seno de 1 kHz (salto maximo estacionario: 2*pi*f/fs*A ~ 0,26 con A = 2)
+    {
+        const auto v = run(1000.0, 0.5f, [](ParamEq& q) {
+            PadEq e;
+            e.band[2].freq = 1000.0f;
+            e.band[2].gainDb = 12.0f;
+            q.setTargets(e);
+        });
+        CHECK(maxStep(v, 0, frames) < 0.3f);
+        CHECK(peakRange(v, frames - 4800, frames) > 1.9f);  // llega a ~ +12 dB (x4)
+    }
+    // activar un LOW CUT, un HIGH CUT y un NOTCH con senal grave de amplitud alta (una discontinuidad se veria como un salto grande)
+    for (EqType t : {EqType::LowCut, EqType::HighCut, EqType::Notch}) {
+        const auto v = run(150.0, 0.5f, [t](ParamEq& q) {
+            PadEq e;
+            e.band[1] = EqBand{true, t, t == EqType::HighCut ? 60.0f : 200.0f, 0.0f, 1.0f};
+            q.setTargets(e);
+        });
+        CHECK(maxStep(v, 0, frames) < 0.05f);  // salto maximo del seno de 150 Hz a 0,5: 0,0098
+    }
+    // cambio de TIPO con la banda sonando (BELL +12 -> HIGH CUT), ON / OFF de banda y bypass
+    {
+        PadEq a;
+        a.band[1] = EqBand{true, EqType::Bell, 150.0f, 12.0f, 1.0f};
+        auto start = [&](double hz, float amp, auto&& change) {
+            ParamEq q;
+            q.prepare(kSr);
+            q.setTargets(a, true);
+            std::vector<float> v = sine(frames, hz, amp);
+            for (int pos = 0; pos < frames; pos += 100) {
+                if (pos == kSr / 2) change(q);
+                q.process(v.data() + 2 * pos, std::min(100, frames - pos));
+            }
+            return v;
+        };
+        const float lim = 2.0f * 3.14159265f * 150.0f / kSr * 0.5f * 4.0f * 1.5f;  // seno de 150 Hz a A = 0,5 * 4 (+12 dB), con margen
+        auto v = start(150.0, 0.5f, [&](ParamEq& q) {
+            PadEq b = a;
+            b.band[1].type = EqType::HighCut;
+            b.band[1].freq = 70.0f;
+            q.setTargets(b);
+        });
+        CHECK(maxStep(v, 0, frames) < lim);
+        v = start(150.0, 0.5f, [&](ParamEq& q) {
+            PadEq b = a;
+            b.band[1].on = false;
+            q.setTargets(b);
+        });
+        CHECK(maxStep(v, 0, frames) < lim);
+        v = start(150.0, 0.5f, [&](ParamEq& q) {
+            PadEq b = a;
+            b.on = false;
+            q.setTargets(b);
+        });
+        CHECK(maxStep(v, 0, frames) < lim);
+        // y volver a encender tras el bypass
+        v = start(150.0, 0.5f, [&](ParamEq& q) {
+            PadEq b = a;
+            b.on = false;
+            q.setTargets(b);
+            std::vector<float> junk(2 * 1000, 0.0f);
+            q.process(junk.data(), 1000);
+            q.setTargets(a);
+        });
+        CHECK(maxStep(v, 0, frames) < lim * 1.2f);
+    }
+    // movimiento continuo de frecuencia (barrido) y de ganancia: sin saltos
+    {
+        ParamEq q;
+        q.prepare(kSr);
+        PadEq e;
+        e.band[1] = EqBand{true, EqType::Bell, 300.0f, 10.0f, 2.0f};
+        q.setTargets(e, true);
+        std::vector<float> v = sine(frames, 220.0, 0.3f);
+        for (int pos = 0, k = 0; pos < frames; pos += 64, ++k) {
+            e.band[1].freq = 300.0f * std::pow(2.0f, 4.0f * std::sin(static_cast<float>(k) * 0.02f));
+            e.band[1].gainDb = 10.0f * std::sin(static_cast<float>(k) * 0.05f);
+            q.setTargets(e);
+            q.process(v.data() + 2 * pos, std::min(64, frames - pos));
+        }
+        CHECK(allFiniteBelow(v, 10.0f));
+        CHECK(maxStep(v, 0, frames) < 0.5f);
+    }
+}
+
+TEST(param_eq_extreme_parameters_never_produce_nan) {
+    Rng rng;
+    const float freqs[] = {20.0f, 21.0f, 8000.0f, 19000.0f, 20000.0f, 1e9f, -5.0f, std::nanf("")};
+    const float gains[] = {-18.0f, 18.0f, 1e9f, -1e9f, std::nanf("")};
+    const float qs[] = {0.3f, 10.0f, 0.0f, 1e6f, std::nanf("")};
+    for (int sr : {44100, 48000, 96000}) {
+        for (int t = 0; t < kEqTypes; ++t) {
+            ParamEq q;
+            q.prepare(sr);
+            PadEq e;
+            std::vector<float> v(2 * 4000);
+            for (float f : freqs)
+                for (float g : gains)
+                    for (float qq : qs) {
+                        for (EqBand& b : e.band) b = EqBand{true, static_cast<EqType>(t), f, g, qq};
+                        q.setTargets(e, (static_cast<int>(f) + t) % 3 == 0);
+                        for (float& x : v) x = rng.bi();  // ruido a escala completa
+                        q.process(v.data(), 2000);
+                        // 4 bandas iguales a +-18 dB con Q 10 pueden sumar > 120 dB: solo se exige que sea finito y acotado
+                        CHECK(allFiniteBelow(v, 1e9f));
+                    }
+        }
+    }
+    // todas las bandas con Q 10 y +18 dB a la vez, con ruido: finito y acotado
+    ParamEq q;
+    q.prepare(kSr);
+    PadEq e;
+    for (int i = 0; i < kEqBands; ++i) e.band[i] = EqBand{true, EqType::Bell, 300.0f * static_cast<float>(i + 1), 18.0f, 10.0f};
+    q.setTargets(e, true);
+    std::vector<float> v(2 * kSr);
+    for (float& x : v) x = rng.bi();
+    q.process(v.data(), kSr);
+    CHECK(allFiniteBelow(v, 1e4f));
+    // parametros aleatorios cambiando cada 32 muestras
+    uint32_t seed = 7;
+    auto rnd = [&seed](float lo, float hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<float>(seed >> 8) / 16777216.0f;
+    };
+    for (int pos = 0; pos < kSr; pos += 32) {
+        for (EqBand& b : e.band) {
+            b.type = static_cast<EqType>(static_cast<int>(rnd(0.0f, 6.0f)) % 6);
+            b.freq = 20.0f * std::pow(1000.0f, rnd(0.0f, 1.0f));
+            b.gainDb = rnd(-18.0f, 18.0f);
+            b.q = rnd(0.3f, 10.0f);
+            b.on = rnd(0.0f, 1.0f) > 0.2f;
+        }
+        e.on = rnd(0.0f, 1.0f) > 0.1f;
+        q.setTargets(e);
+        q.process(v.data() + 2 * pos, std::min(32, kSr - pos));
+    }
+    CHECK(allFiniteBelow(v, 1e5f));
+}
+
+TEST(param_eq_is_independent_of_block_size) {
+    Rng rng;
+    std::vector<float> in(2 * 9600);
+    for (float& x : in) x = 0.3f * rng.bi();
+    PadEq e;
+    e.band[0] = EqBand{true, EqType::LowCut, 90.0f, 0.0f, 0.9f};
+    e.band[1].gainDb = -7.0f;
+    e.band[3].gainDb = 5.0f;
+    std::vector<float> a[2];
+    int k = 0;
+    for (int block : {7, 480}) {
+        ParamEq q;
+        q.prepare(kSr);
+        PadEq flat;
+        q.setTargets(flat, true);
+        a[k] = in;
+        for (int pos = 0; pos < 9600; pos += block) {
+            if (pos >= 2400 && pos - block < 2400) q.setTargets(e);  // el cambio llega entre bloques
+            q.process(a[k].data() + 2 * pos, std::min(block, 9600 - pos));
+        }
+        ++k;
+    }
+    // el instante de recepcion del cambio difiere unas muestras entre troceos: la diferencia queda en el orden de la rampa
+    CHECK(maxDiff(a[0], a[1]) < 0.05f);
+    // y con el mismo instante y distinto troceo es identico
+    std::vector<float> b[2];
+    k = 0;
+    for (int block : {64, 16}) {
+        ParamEq q;
+        q.prepare(kSr);
+        q.setTargets(e, true);
+        b[k] = in;
+        for (int pos = 0; pos < 9600; pos += block) q.process(b[k].data() + 2 * pos, std::min(block, 9600 - pos));
+        ++k;
+    }
+    CHECK(maxDiff(b[0], b[1]) < 1e-6f);
+}
+
+TEST(param_eq_in_the_mixer_channels_flat_uses_no_channel_and_cuts_shape_the_sound) {
+    float lvl[3] = {0, 0, 0};
+    for (int k = 0; k < 3; ++k) {
+        Rig g;
+        g.eng.sampler().setSample(0, makeSample(sineMono(2 * kSr, 100.0, 0.5f)));
+        PadParams pp;
+        pp.pan = -1.0f;
+        if (k == 1) pp.eq.band[0] = EqBand{true, EqType::LowCut, 1000.0f, 0.0f, 0.7071f};  // sin ganancia: no plano
+        if (k == 2) {                                                                       // el mismo pero en bypass: plano
+            pp.eq.band[0] = EqBand{true, EqType::LowCut, 1000.0f, 0.0f, 0.7071f};
+            pp.eq.on = false;
+        }
+        g.eng.sampler().setPadParams(0, pp);
+        g.run(4800);
+        g.eng.sampler().noteOn(0, 127);
+        const std::vector<float> o = g.run(kSr);
+        lvl[k] = peakRange(o, kSr / 2, kSr);
+        CHECK(g.eng.sampler().activeChannels() == (k == 1 ? 1 : 0));
+    }
+    CHECK(lvl[0] > 0.2f);
+    CHECK(lvl[1] < lvl[0] * 0.03f);  // 100 Hz por un LOW CUT de 1 kHz: -40 dB
+    CHECK(std::fabs(lvl[2] - lvl[0]) < 1e-6f);
+    // el canal se libera al quitar el EQ y su cola acaba
+    Rig g;
+    g.eng.sampler().setSample(0, makeSample(std::vector<float>(kSr, 0.1f)));
+    PadParams pp;
+    pp.eq.band[2] = EqBand{true, EqType::Bell, 1000.0f, 6.0f, 1.0f};
+    g.eng.sampler().setPadParams(0, pp);
+    g.eng.sampler().noteOn(0, 100);
+    g.run(4800);
+    CHECK(g.eng.sampler().activeChannels() == 1);
+    pp.eq.band[2].gainDb = 0.0f;
+    g.eng.sampler().setPadParams(0, pp);
+    g.run(2 * kSr);
+    CHECK(g.eng.sampler().activeChannels() == 0);
+}
+
+TEST(param_eq_does_not_allocate_in_the_audio_thread) {
+    Rig g;
+    g.eng.sampler().setSample(0, makeSample(std::vector<float>(4 * kSr, 0.3f)));
+    g.eng.sampler().setSample(1, makeSample(sineMono(4 * kSr, 440.0, 0.3f)));
+    PadParams pp;
+    pp.eq.band[1].gainDb = 6.0f;
+    g.eng.sampler().setPadParams(0, pp);
+    g.eng.sampler().setPadParams(1, pp);
+    std::vector<float> buf(2 * 480);
+    g.eng.process(buf.data(), 480, 0);
+    g.eng.sampler().noteOn(0, 100);
+    g.eng.sampler().noteOn(1, 100);
+    for (int round = 0; round < 8; ++round) {
+        // los comandos (copia de PadParams a la cola) van fuera del conteo; el audio los consume dentro
+        PadParams q = pp;
+        q.eq.band[round % 4] = EqBand{round % 3 != 0, static_cast<EqType>(round % kEqTypes), 80.0f * static_cast<float>(round + 1), 9.0f - round, 0.5f + round};
+        q.eq.on = round != 5;
+        g.eng.sampler().setPadParams(0, q);
+        g.eng.sampler().setPadParams(1, q);
+        g_allocCount = 0;
+        g_countAllocs = true;
+        for (int b = 0; b < 30; ++b) g.eng.process(buf.data(), 480, 0);
+        g_countAllocs = false;
+        CHECK(g_allocCount.load() == 0L);
+    }
+    // y el ParamEq suelto
+    ParamEq e;
+    e.prepare(kSr);
+    PadEq pe;
+    std::vector<float> v(2 * 1000, 0.1f);
+    g_allocCount = 0;
+    g_countAllocs = true;
+    for (int i = 0; i < 100; ++i) {
+        pe.band[i % 4].gainDb = static_cast<float>(i % 13) - 6.0f;
+        pe.band[(i + 1) % 4].type = static_cast<EqType>(i % kEqTypes);
+        e.setTargets(pe, i % 10 == 0);
+        e.process(v.data(), 1000);
+    }
+    g_countAllocs = false;
+    CHECK(g_allocCount.load() == 0L);
+}
+
+TEST(perf_param_eq_16_channels_with_4_active_bands) {
+    Rng rng;
+    std::vector<float> noise(6 * kSr);
+    for (float& x : noise) x = 0.05f * rng.bi();
+    auto smp = makeSample(noise);
+    double pct[3] = {0, 0, 0};
+    const char* label[3] = {"16 pads con EQ plano (camino rapido)", "16 pads con 1 banda activa", "16 pads con las 4 bandas activas"};
+    for (int k = 0; k < 3; ++k) {
+        Rig g;
+        PadParams pp;
+        if (k >= 1) pp.eq.band[0].gainDb = 4.0f;
+        if (k == 2) {
+            pp.eq.band[1] = EqBand{true, EqType::Bell, 400.0f, -3.0f, 1.0f};
+            pp.eq.band[2] = EqBand{true, EqType::LowCut, 80.0f, 0.0f, 0.7071f};
+            pp.eq.band[3].gainDb = 2.0f;
+        }
+        for (int i = 0; i < 16; ++i) {
+            g.eng.sampler().setSample(i, smp);
+            g.eng.sampler().setPadParams(i, pp);
+        }
+        g.run(4800);
+        for (int i = 0; i < 16; ++i) g.eng.sampler().noteOn(i, 100);
+        pct[k] = runPerf(g, 3 * kSr, label[k]);
+        CHECK(g.eng.sampler().activeChannels() == (k == 0 ? 0 : 16));
+    }
+    // ParamEq a pelo: 16 canales x 4 bandas, bloques de 256, 3 s
+    {
+        std::vector<ParamEq> eqs(16);
+        PadEq e;
+        e.band[0].gainDb = 4.0f;
+        e.band[1] = EqBand{true, EqType::Bell, 400.0f, -3.0f, 1.0f};
+        e.band[2] = EqBand{true, EqType::LowCut, 80.0f, 0.0f, 0.7071f};
+        e.band[3].gainDb = 2.0f;
+        for (ParamEq& q : eqs) {
+            q.prepare(kSr);
+            q.setTargets(e, true);
+        }
+        std::vector<float> v(2 * 256);
+        for (float& x : v) x = 0.1f * rng.bi();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int blk = 0; blk < 3 * kSr / 256; ++blk)
+            for (ParamEq& q : eqs) q.process(v.data(), 256);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double p = 100.0 * ms / 3000.0;
+        std::printf("  [perf] ParamEq 16 canales x 4 bandas: %.1f ms para 3 s = %.2f %% de tiempo real\n", ms, p);
+        CHECK(p < 15.0);
+    }
+    std::printf("  [perf] el EQ de 4 bandas anade %.1f puntos de tiempo real a 16 pads (plano %.1f %%, 4 bandas %.1f %%)\n", pct[2] - pct[0], pct[0], pct[2]);
+    CHECK(pct[2] < 25.0);
 }
 
 int main() {

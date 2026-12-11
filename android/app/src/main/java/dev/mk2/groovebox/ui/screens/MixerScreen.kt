@@ -1,8 +1,11 @@
 package dev.mk2.groovebox.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +26,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -31,9 +35,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mk2.groovebox.ui.components.DragControl
 import dev.mk2.groovebox.ui.components.FaderCurve
+import dev.mk2.groovebox.ui.components.Knob
 import dev.mk2.groovebox.ui.components.Lcd
 import dev.mk2.groovebox.ui.components.LcdChoice
 import dev.mk2.groovebox.ui.components.LcdConfirmBand
@@ -53,15 +63,31 @@ import dev.mk2.groovebox.ui.components.StereoMeter
 import dev.mk2.groovebox.ui.components.panText
 import dev.mk2.groovebox.ui.components.slotLabel
 import dev.mk2.groovebox.ui.state.AuxInfo
+import dev.mk2.groovebox.ui.state.ChannelEq
+import dev.mk2.groovebox.ui.state.EQ_BANDS
+import dev.mk2.groovebox.ui.state.EQ_MAX_DB
+import dev.mk2.groovebox.ui.state.EQ_MAX_HZ
+import dev.mk2.groovebox.ui.state.EQ_MAX_Q
+import dev.mk2.groovebox.ui.state.EQ_MIN_HZ
+import dev.mk2.groovebox.ui.state.EQ_MIN_Q
+import dev.mk2.groovebox.ui.state.EQ_P_FREQ
+import dev.mk2.groovebox.ui.state.EQ_P_GAIN
+import dev.mk2.groovebox.ui.state.EQ_P_ON
+import dev.mk2.groovebox.ui.state.EQ_P_Q
+import dev.mk2.groovebox.ui.state.EQ_P_RESET
+import dev.mk2.groovebox.ui.state.EQ_P_TYPE
+import dev.mk2.groovebox.ui.state.EQ_TYPE_NAMES
+import dev.mk2.groovebox.ui.state.EqBandInfo
+import dev.mk2.groovebox.ui.state.EqMath
+import dev.mk2.groovebox.ui.state.defaultEqBand
 import dev.mk2.groovebox.ui.state.FakeData
 import dev.mk2.groovebox.ui.state.MixerChannel
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.theme.LocalLcdPalette
 import dev.mk2.groovebox.ui.theme.Vt323
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
@@ -285,12 +311,13 @@ private fun InsChip(type: String, modifier: Modifier = Modifier, onTap: () -> Un
     ) { MixText(if (on) type.uppercase().take(6) else "-", size = 14.sp, inverse = on) }
 }
 
-/** Mini indicador del EQ: 3 barras (LOW, MID, HIGH) desde la línea central, ±15 dB. Tocar = abrir el panel. */
+/** Mini indicador del EQ: la curva de respuesta de las 4 bandas (±18 dB, eje log) sobre la línea de 0 dB. Tocar = abrir el panel. */
 @Composable
 private fun EqBox(ch: MixerChannel, onTap: () -> Unit) {
     val p = LocalLcdPalette.current
     val tap by rememberUpdatedState(onTap)
     val flat = ch.eqFlat
+    val curve = remember(ch.eq) { if (ch.eq.flat) FloatArray(0) else EqMath.curve(ch.eq, 40) }
     Box(
         Modifier
             .fillMaxWidth()
@@ -300,16 +327,16 @@ private fun EqBox(ch: MixerChannel, onTap: () -> Unit) {
     ) {
         Canvas(Modifier.fillMaxSize().alpha(if (flat) 0.45f else 1f)) {
             val mid = size.height / 2f
-            val gains = floatArrayOf(ch.eqLow, ch.eqMid, ch.eqHigh)
-            val cell = size.width / 3f
-            for (i in 0 until 3) {
-                val h = (gains[i] / 15f).coerceIn(-1f, 1f) * (mid - 2.dp.toPx())
-                val w = cell * 0.5f
-                val x = cell * i + (cell - w) / 2f
-                if (h >= 0f) drawRect(p.ink, Offset(x, mid - h), Size(w, maxOf(h, 1.dp.toPx())))
-                else drawRect(p.ink, Offset(x, mid), Size(w, -h))
-            }
             drawLine(p.ink.copy(alpha = 0.7f), Offset(0f, mid), Offset(size.width, mid), strokeWidth = 1.dp.toPx())
+            if (curve.size > 1) {
+                val amp = mid - 2.dp.toPx()
+                var prev = Offset(0f, mid - (curve[0] / EQ_MAX_DB).coerceIn(-1f, 1f) * amp)
+                for (i in 1 until curve.size) {
+                    val cur = Offset(size.width * i / (curve.size - 1), mid - (curve[i] / EQ_MAX_DB).coerceIn(-1f, 1f) * amp)
+                    drawLine(p.ink, prev, cur, strokeWidth = 2.dp.toPx())
+                    prev = cur
+                }
+            }
         }
         if (flat) MixText("EQ", Modifier.align(Alignment.Center), size = 14.sp)
     }
@@ -441,23 +468,45 @@ private fun BusStrip(
 // Panel de EQ
 // ---------------------------------------------------------------------------------------------
 
-private const val EQ_HZ_MIN = 200f
-private const val EQ_HZ_MAX = 8000f
-
-private fun eqGainFrac(db: Float) = ((db + 15f) / 30f).coerceIn(0f, 1f)
-private fun eqGainFromFrac(f: Float): Float = (Math.round((f * 30f - 15f) * 2f) / 2f).let { if (abs(it) < 0.25f) 0f else it }
-private fun eqHzFrac(hz: Float) = (ln(hz.coerceIn(EQ_HZ_MIN, EQ_HZ_MAX) / EQ_HZ_MIN) / ln(EQ_HZ_MAX / EQ_HZ_MIN)).coerceIn(0f, 1f)
-private fun eqHzFromFrac(f: Float): Float = Math.round(EQ_HZ_MIN * exp(f.coerceIn(0f, 1f) * ln(EQ_HZ_MAX / EQ_HZ_MIN))).toFloat()
-private fun eqGainText(db: Float) = (if (db > 0f) "+" else "") + String.format(Locale.US, "%.1f", db) + " dB"
-private fun eqHzText(hz: Float) = if (hz >= 1000f) String.format(Locale.US, "%.2f kHz", hz / 1000f) else "${hz.roundToInt()} Hz"
-
 /**
- * Panel modal del EQ de un canal: LOW, MID, FREQ (log 200 Hz..8 kHz) y HIGH como barras arrastrables (doble toque =
- * plano / 1 kHz), RESET y CERRAR. Tocar fuera cierra. Va sobre el LCD (el fondo no recibe toques mientras está abierto).
+ * Panel modal del EQ paramétrico de un canal: curva de respuesta (suma de las 4 bandas con las mismas fórmulas RBJ del núcleo,
+ * eje log 20 Hz..20 kHz, ±18 dB) con un nodo arrastrable por banda (X = frecuencia, Y = ganancia; en CUT y NOTCH solo X; doble
+ * toque en un nodo = esa banda por defecto), selector de banda y ON, selector de tipo, knobs FREQ / GAIN / Q, EQ ON (bypass
+ * general) y RESET. Tocar fuera cierra. Va sobre el LCD (el fondo no recibe toques mientras está abierto).
+ *
+ * Todo cambio va al núcleo con `mixSetEq` (el mismo camino que el MIXER del MK2). Mientras se edita se muestra un borrador local
+ * ([draft]) para que la curva siga al dedo sin esperar al sondeo; se descarta 800 ms después del último cambio.
  */
 @Composable
 private fun BoxScope.EqPanel(ui: Mk2Ui, slot: Int, ch: MixerChannel, onClose: () -> Unit) {
     val p = LocalLcdPalette.current
+    var sel by remember(slot) { mutableIntStateOf(0) }
+    var draft by remember(slot) { mutableStateOf<ChannelEq?>(null) }
+    var edits by remember(slot) { mutableIntStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
+    LaunchedEffect(edits) {
+        if (edits > 0) {
+            delay(800)
+            if (!dragging) draft = null
+        }
+    }
+    val eq = draft ?: ch.eq
+    val eqNow by rememberUpdatedState(eq)
+    val b = eq.band(sel)
+    // Cambia un parámetro de una banda: borrador local + orden al núcleo.
+    fun setParam(i: Int, param: Int, v: Float) {
+        val cur = eqNow.band(i)
+        val nb = when (param) {
+            EQ_P_TYPE -> cur.copy(type = v.roundToInt().coerceIn(0, 5))
+            EQ_P_FREQ -> cur.copy(freq = v.coerceIn(EQ_MIN_HZ, EQ_MAX_HZ))
+            EQ_P_GAIN -> cur.copy(gain = v.coerceIn(-EQ_MAX_DB, EQ_MAX_DB))
+            EQ_P_Q -> cur.copy(q = v.coerceIn(EQ_MIN_Q, EQ_MAX_Q))
+            else -> cur.copy(on = v >= 0.5f)
+        }
+        draft = eqNow.with(i, nb)
+        edits++
+        ui.cmd { mixSetEq(slot, i, param, v) }
+    }
     Box(
         Modifier.matchParentSize().background(p.ink.copy(alpha = 0.4f))
             .pointerInput(Unit) { detectTapGestures(onTap = { onClose() }) },
@@ -465,7 +514,7 @@ private fun BoxScope.EqPanel(ui: Mk2Ui, slot: Int, ch: MixerChannel, onClose: ()
     Column(
         Modifier
             .align(Alignment.Center)
-            .width(720.dp)
+            .width(980.dp)
             .background(p.bgTop)
             .border(3.dp, p.ink)
             .padding(14.dp)
@@ -474,37 +523,202 @@ private fun BoxScope.EqPanel(ui: Mk2Ui, slot: Int, ch: MixerChannel, onClose: ()
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MixText("EQ  ${slotLabel(slot)} ${ui.nameOf(slot).take(14)}", Modifier.weight(1f), size = 30.sp)
+            LcdChoice(if (eq.on) "EQ ON" else "EQ OFF", eq.on, {
+                val v = !eqNow.on
+                draft = eqNow.copy(on = v)
+                edits++
+                ui.cmd { mixSetEq(slot, -1, EQ_P_ON, if (v) 1f else 0f) }
+            }, Modifier.width(150.dp), size = 24.sp)
             LcdChoice("RESET", false, {
-                ui.cmd { mixSetEq(slot, 0, 0f); mixSetEq(slot, 1, 0f); mixSetEq(slot, 2, 1000f); mixSetEq(slot, 3, 0f) }
+                draft = ChannelEq()
+                edits++
+                ui.cmd { mixSetEq(slot, -1, EQ_P_RESET, 0f) }
             }, Modifier.width(130.dp), size = 24.sp)
             LcdChoice("CERRAR", true, onClose, Modifier.width(130.dp), size = 24.sp)
         }
-        EqRow("LOW", eqGainFrac(ch.eqLow), 0.5f, { eqGainText(eqGainFromFrac(it)) }) { f -> val v = eqGainFromFrac(f); ui.cmd { mixSetEq(slot, 0, v) } }
-        EqRow("MID", eqGainFrac(ch.eqMid), 0.5f, { eqGainText(eqGainFromFrac(it)) }) { f -> val v = eqGainFromFrac(f); ui.cmd { mixSetEq(slot, 1, v) } }
-        EqRow("FREQ", eqHzFrac(ch.eqHz), eqHzFrac(1000f), { eqHzText(eqHzFromFrac(it)) }) { f -> val v = eqHzFromFrac(f); ui.cmd { mixSetEq(slot, 2, v) } }
-        EqRow("HIGH", eqGainFrac(ch.eqHigh), 0.5f, { eqGainText(eqGainFromFrac(it)) }) { f -> val v = eqGainFromFrac(f); ui.cmd { mixSetEq(slot, 3, v) } }
-        MixText("DOBLE TOQUE = RESET DE LA BANDA", size = 18.sp, modifier = Modifier.alpha(0.7f))
+        EqCurve(
+            eq = eq, sel = sel, onSelect = { sel = it },
+            onDrag = { i, hz, db, hasGain ->
+                setParam(i, EQ_P_FREQ, hz)
+                if (hasGain) setParam(i, EQ_P_GAIN, db)
+            },
+            onDragState = { dragging = it; if (!it) edits++ },
+            onReset = { i ->
+                val d = defaultEqBand(i)
+                draft = eqNow.with(i, d)
+                edits++
+                ui.cmd {
+                    mixSetEq(slot, i, EQ_P_TYPE, d.type.toFloat()); mixSetEq(slot, i, EQ_P_FREQ, d.freq); mixSetEq(slot, i, EQ_P_GAIN, 0f)
+                    mixSetEq(slot, i, EQ_P_Q, d.q); mixSetEq(slot, i, EQ_P_ON, 1f)
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(230.dp),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (i in 0 until EQ_BANDS) {
+                val bi = eq.band(i)
+                LcdChoice("B${i + 1}" + if (bi.on) "" else "-", sel == i, { sel = i }, Modifier.width(78.dp), size = 24.sp)
+            }
+            LcdChoice(if (b.on) "BANDA ON" else "BANDA OFF", b.on, { setParam(sel, EQ_P_ON, if (b.on) 0f else 1f) }, Modifier.width(170.dp), size = 22.sp)
+            Spacer(Modifier.weight(1f))
+            MixText("DOBLE TOQUE EN NODO/KNOB = DEFECTO", size = 16.sp, modifier = Modifier.alpha(0.7f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (t in 0 until 6) {
+                LcdChoice(EQ_TYPE_NAMES[t], b.type == t, { setParam(sel, EQ_P_TYPE, t.toFloat()) }, Modifier.weight(1f), size = 20.sp)
+            }
+        }
+        // key(banda): el estado local de los knobs no pasa de una banda a la siguiente.
+        key(sel) {
+            val d = defaultEqBand(sel)
+            Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Knob(
+                    "FREQ", EqMath.freqToFrac(b.freq), { f -> setParam(sel, EQ_P_FREQ, EqMath.fracToFreq(f)) }, Modifier.weight(1f).fillMaxHeight(),
+                    textFor = { EqMath.freqText(EqMath.fracToFreq(it)) }, defaultFrac = EqMath.freqToFrac(d.freq),
+                    labelSize = 22.sp, valueSize = 26.sp,
+                )
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    Knob(
+                        "GAIN", EqMath.gainToFrac(b.gain), { f -> setParam(sel, EQ_P_GAIN, snapGain(EqMath.fracToGain(f))) }, Modifier.fillMaxSize().alpha(if (b.hasGain) 1f else 0.3f),
+                        textFor = { if (b.hasGain) EqMath.gainText(snapGain(EqMath.fracToGain(it))) else "--" },
+                        bipolar = true, defaultFrac = 0.5f, labelSize = 22.sp, valueSize = 26.sp,
+                    )
+                    if (!b.hasGain) Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } })  // CUT / NOTCH: sin ganancia
+                }
+                Knob(
+                    "Q", EqMath.qToFrac(b.q), { f -> setParam(sel, EQ_P_Q, EqMath.fracToQ(f)) }, Modifier.weight(1f).fillMaxHeight(),
+                    textFor = { String.format(Locale.US, "%.2f", EqMath.fracToQ(it)) }, defaultFrac = EqMath.qToFrac(d.q),
+                    labelSize = 22.sp, valueSize = 26.sp,
+                )
+            }
+        }
     }
 }
 
+/** Ganancia a pasos de 0,1 dB con zona muerta alrededor de 0 (±0,25). */
+private fun snapGain(db: Float): Float = (Math.round(db * 10f) / 10f).let { if (abs(it) < 0.25f) 0f else it }
+
+/**
+ * Curva de respuesta del EQ con sus 4 nodos. Nodo = círculo numerado (relleno = banda sonando, hueco = apagada o plana, aro =
+ * seleccionada). Arrastrar un nodo cambia FREQ (X) y, si el tipo tiene ganancia, GAIN (Y); doble toque = banda por defecto.
+ */
 @Composable
-private fun EqRow(name: String, value: Float, defaultFrac: Float, text: (Float) -> String, onSend: (Float) -> Unit) {
+private fun EqCurve(
+    eq: ChannelEq,
+    sel: Int,
+    onSelect: (Int) -> Unit,
+    onDrag: (band: Int, hz: Float, db: Float, hasGain: Boolean) -> Unit,
+    onDragState: (Boolean) -> Unit,
+    onReset: (Int) -> Unit,
+    modifier: Modifier,
+) {
     val p = LocalLcdPalette.current
-    Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        MixText(name, Modifier.width(100.dp), size = 30.sp)
-        DragControl(
-            value = value, vertical = false, absolute = true, defaultFrac = defaultFrac, onSend = onSend,
-            modifier = Modifier.weight(1f).fillMaxHeight().border(2.dp, p.ink),
-        ) { f ->
-            Canvas(Modifier.fillMaxSize()) {
-                val c = size.width * defaultFrac
-                val x = size.width * f
-                drawRect(p.ink.copy(alpha = 0.38f), Offset(minOf(c, x), 0f), Size(abs(x - c), size.height))
-                val w = 6.dp.toPx()
-                drawRect(p.ink, Offset((x - w / 2f).coerceIn(0f, size.width - w), 0f), Size(w, size.height))
-                drawLine(p.ink.copy(alpha = 0.6f), Offset(c, 0f), Offset(c, size.height), strokeWidth = 1.dp.toPx())
+    val measurer = rememberTextMeasurer()
+    val eqNow by rememberUpdatedState(eq)
+    val select by rememberUpdatedState(onSelect)
+    val drag by rememberUpdatedState(onDrag)
+    val dragState by rememberUpdatedState(onDragState)
+    val reset by rememberUpdatedState(onReset)
+    var widthPx by remember { mutableIntStateOf(0) }
+    val curve = remember(eq, widthPx) { EqMath.curve(eq, (widthPx / 3).coerceIn(2, 400)) }
+    fun nodeOf(b: EqBandInfo, w: Float, h: Float) = Offset(EqMath.freqToFrac(b.freq) * w, if (b.hasGain) (1f - EqMath.gainToFrac(b.gain)) * h else h / 2f)
+    Canvas(
+        modifier
+            .border(2.dp, p.ink)
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { pos ->
+                    val w = size.width.toFloat(); val h = size.height.toFloat()
+                    val i = (0 until EQ_BANDS).minByOrNull { (nodeOf(eqNow.band(it), w, h) - pos).getDistance() } ?: return@detectTapGestures
+                    if ((nodeOf(eqNow.band(i), w, h) - pos).getDistance() <= 40.dp.toPx()) { select(i); reset(i) }
+                })
             }
-            MixText(text(f), Modifier.align(Alignment.CenterEnd).padding(end = 10.dp), size = 28.sp, align = TextAlign.End)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val w = size.width.toFloat(); val h = size.height.toFloat()
+                    val r = 40.dp.toPx()
+                    var best = -1
+                    var bestD = r
+                    for (i in 0 until EQ_BANDS) {
+                        val d = (nodeOf(eqNow.band(i), w, h) - down.position).getDistance()
+                        if (d <= bestD) { best = i; bestD = d }
+                    }
+                    if (best < 0) return@awaitEachGesture
+                    select(best)
+                    val hasGain = eqNow.band(best).hasGain
+                    var active = false
+                    var lastAt = 0L
+                    var lastHz = Float.NaN
+                    var lastDb = Float.NaN
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!c.pressed) break
+                            if (!active && (c.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                active = true
+                                dragState(true)
+                            }
+                            if (active) {
+                                lastHz = EqMath.fracToFreq(c.position.x / w)
+                                lastDb = snapGain(EqMath.fracToGain(1f - c.position.y / h))
+                                val now = SystemClock.uptimeMillis()
+                                if (now - lastAt >= 30L) { drag(best, lastHz, lastDb, hasGain); lastAt = now; lastHz = Float.NaN }
+                                c.consume()
+                            }
+                        }
+                    } finally {
+                        if (active) {
+                            if (!lastHz.isNaN()) drag(best, lastHz, lastDb, hasGain)  // último valor si la limitación se lo saltó
+                            dragState(false)
+                        }
+                    }
+                }
+            },
+    ) {
+        val w = size.width
+        val h = size.height
+        widthPx = w.toInt()
+        val grid = p.ink.copy(alpha = 0.18f)
+        val tick = TextStyle(fontFamily = Vt323, fontSize = 15.sp, color = p.ink.copy(alpha = 0.75f))
+        // rejilla: décadas y medias décadas en X; 0 dB, ±6, ±12 y ±18 en Y
+        for ((hz, label) in listOf(20f to "20", 50f to "50", 100f to "100", 200f to "200", 500f to "500", 1000f to "1k", 2000f to "2k", 5000f to "5k", 10000f to "10k", 20000f to "")) {
+            val x = EqMath.freqToFrac(hz) * w
+            drawLine(if (hz == 100f || hz == 1000f || hz == 10000f) p.ink.copy(alpha = 0.32f) else grid, Offset(x, 0f), Offset(x, h), strokeWidth = 1.dp.toPx())
+            if (label.isNotEmpty()) drawText(measurer, label, Offset(x + 3.dp.toPx(), h - 18.dp.toPx()), tick)
+        }
+        for (db in listOf(-18, -12, -6, 0, 6, 12, 18)) {
+            val y = (1f - EqMath.gainToFrac(db.toFloat())) * h
+            drawLine(if (db == 0) p.ink.copy(alpha = 0.7f) else grid, Offset(0f, y), Offset(w, y), strokeWidth = (if (db == 0) 2 else 1).dp.toPx())
+            if (db != 0 && db != 18 && db != -18) drawText(measurer, (if (db > 0) "+" else "") + db, Offset(3.dp.toPx(), y - 14.dp.toPx()), tick)
+        }
+        // curva y relleno hasta la línea de 0 dB
+        if (curve.size > 1) {
+            val zero = h / 2f
+            fun yOf(db: Float) = (1f - EqMath.gainToFrac(db)) * h
+            val line = Path()
+            val fill = Path()
+            for (i in curve.indices) {
+                val x = w * i / (curve.size - 1)
+                val y = yOf(curve[i])
+                if (i == 0) { line.moveTo(x, y); fill.moveTo(x, zero); fill.lineTo(x, y) } else { line.lineTo(x, y); fill.lineTo(x, y) }
+            }
+            fill.lineTo(w, zero)
+            fill.close()
+            drawPath(fill, p.ink.copy(alpha = if (eq.on) 0.2f else 0.08f))
+            drawPath(line, p.ink.copy(alpha = if (eq.on) 1f else 0.5f), style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
+        }
+        // nodos
+        for (i in 0 until EQ_BANDS) {
+            val bd = eq.band(i)
+            val c = nodeOf(bd, w, h)
+            val live = eq.on && bd.on
+            val rr = 13.dp.toPx()
+            if (live && bd.needed) drawCircle(p.ink, rr, c) else drawCircle(p.bgTop, rr, c)
+            drawCircle(p.ink.copy(alpha = if (live) 1f else 0.5f), rr, c, style = Stroke(2.dp.toPx()))
+            if (i == sel) drawCircle(p.ink, rr + 5.dp.toPx(), c, style = Stroke(2.dp.toPx()))
+            val tl = measurer.measure("${i + 1}", TextStyle(fontFamily = Vt323, fontSize = 20.sp, color = if (live && bd.needed) p.lit else p.ink))
+            drawText(tl, topLeft = Offset(c.x - tl.size.width / 2f, c.y - tl.size.height / 2f))
         }
     }
 }

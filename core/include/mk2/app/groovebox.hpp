@@ -261,7 +261,7 @@ struct MixerChStatus {
     float vol = 0.0f;   // PadParams::gainDb
     float pan = 0.0f;   // -1..1
     float send[kAux] = {0.0f, 0.0f, 0.0f, 0.0f};  // envios A..D, 0..1
-    float eqLow = 0.0f, eqMid = 0.0f, eqHz = 1000.0f, eqHigh = 0.0f;  // dB, dB, Hz, dB
+    PadEq eq;           // EQ parametrico de 4 bandas del canal (ver fx.hpp)
     bool solo = false;
     FxType ins[2] = {FxType::Off, FxType::Off};  // tipos de los 2 inserts del pad
 };
@@ -584,7 +584,9 @@ public:
     void mixSetVol(int slot, float db);                      // -60..+6
     void mixSetPan(int slot, float pan);                     // -1..1
     void mixSetSend(int slot, int aux, float amount);        // aux 0..3 = A..D; 0..1
-    void mixSetEq(int slot, int band, float value);          // band 0 = LOW dB, 1 = MID dB, 2 = MID Hz (200..8000), 3 = HIGH dB
+    // EQ parametrico del canal. band 0..3: param 0 TYPE (EqType), 1 FREQ Hz (20..20000), 2 GAIN dB (+-18), 3 Q (0,3..10), 4 ON (>= 0,5).
+    // band -1: param 4 = EQ del canal ON / bypass, param 5 = valores por defecto (value ignorado).
+    void mixSetEq(int slot, int band, int param, float value);
     void mixSetSolo(int slot, bool on);                      // el solo no se guarda en el proyecto
     void pgmSetVol(int bank, float db);                      // vol del programa (banco), -60..+6
     // fxSetType carga fxDefaults(type) (conserva el mix si el slot no estaba en OFF). Devuelve false (y avisa "FX FULL

@@ -161,10 +161,7 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     p.gainDb = clampf(p.gainDb, -96.0f, 24.0f);
     p.pan = clampf(p.pan, -1.0f, 1.0f);
     for (float& sd : p.send) sd = clampf(sd, 0.0f, 1.0f);
-    p.eqLowDb = clampf(p.eqLowDb, -Eq3::kMaxDb, Eq3::kMaxDb);
-    p.eqMidDb = clampf(p.eqMidDb, -Eq3::kMaxDb, Eq3::kMaxDb);
-    p.eqHighDb = clampf(p.eqHighDb, -Eq3::kMaxDb, Eq3::kMaxDb);
-    p.eqMidHz = clampf(p.eqMidHz, 200.0f, 8000.0f);
+    eqSanitize(p.eq);
     p.tuneSemis = clampf(p.tuneSemis, -24.0f, 24.0f);
     p.attackMs = clampf(p.attackMs, 0.0f, 60000.0f);
     p.decayMs = clampf(p.decayMs, 0.0f, 60000.0f);
@@ -911,16 +908,14 @@ void Sampler::renderSlice(MixIO& io, int frames) {
     for (const auto& v : voices_)
         if (v.active) slotAct_[v.slot] = 1;
     const bool force = forceChan_.load(std::memory_order_relaxed);
-    auto padEqOn = [](const PadParams& p) {
-        return std::fabs(p.eqLowDb) > 0.005f || std::fabs(p.eqMidDb) > 0.005f || std::fabs(p.eqHighDb) > 0.005f;
-    };
+    auto padEqOn = [](const PadParams& p) { return !eqIsFlat(p.eq); };
 
     // (1) canales ya asignados: objetivos del EQ, y se liberan si no queda nada que procesar o su cola acabo (1 s).
     for (int ci = 0; ci < kChannels; ++ci) {
         Chan& c = chan_[ci];
         if (c.slot < 0) continue;
         const PadParams& p = slots_[c.slot].params;
-        c.eq.setTargets(p.eqLowDb, p.eqMidDb, p.eqMidHz, p.eqHighDb);
+        c.eq.setTargets(p.eq);
         const bool chainOn = io.chains && io.chains[c.slot].active();
         const bool keep = force || c.eq.active() || chainOn;
         if (!keep || (!slotAct_[c.slot] && c.idle >= sampleRate_)) freeChannel(ci);
@@ -962,7 +957,7 @@ void Sampler::renderSlice(MixIO& io, int frames) {
         for (const auto& v : voices_)
             if (v.active && v.slot == sl && v.age <= voiceMarker_) fresh = false;
         c.eq.prepare(sampleRate_);
-        c.eq.setTargets(p.eqLowDb, p.eqMidDb, p.eqMidHz, p.eqHighDb, fresh);
+        c.eq.setTargets(p.eq, fresh);
         if (io.chains) io.chains[sl].settle();  // la cadena no se procesaba: sus fundidos pendientes no tienen sentido
         for (int k = 0; k < kAux; ++k) c.sCur[k] = sendMute_[sl] ? 0.0f : p.send[k];
     }

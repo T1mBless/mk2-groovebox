@@ -426,23 +426,20 @@ private fun parseSeq(o: JSONObject?): SeqInfo? {
 }
 
 /**
- * Canal del mixer (un pad del banco visible): [vol] en dB (-60..+6), [pan] -1..1, envíos [send] A..D 0..1, EQ de
- * 3 bandas ([eqLow]/[eqMid]/[eqHigh] en dB, ±15, y [eqHz] de MID, 200..8000) e [ins] = tipos de los 2 inserts ("off" = vacío).
+ * Canal del mixer (un pad del banco visible): [vol] en dB (-60..+6), [pan] -1..1, envíos [send] A..D 0..1, EQ paramétrico
+ * de 4 bandas [eq] (ver [ChannelEq]) e [ins] = tipos de los 2 inserts ("off" = vacío).
  */
 @androidx.compose.runtime.Immutable
 data class MixerChannel(
     val vol: Float = 0f,
     val pan: Float = 0f,
     val send: List<Float> = List(4) { 0f },
-    val eqLow: Float = 0f,
-    val eqMid: Float = 0f,
-    val eqHz: Float = 1000f,
-    val eqHigh: Float = 0f,
+    val eq: ChannelEq = ChannelEq(),
     val solo: Boolean = false,
     val ins: List<String> = List(2) { "off" },
 ) {
-    /** true si las tres ganancias son 0 dB (el núcleo no procesa el EQ). */
-    val eqFlat: Boolean get() = eqLow == 0f && eqMid == 0f && eqHigh == 0f
+    /** true si el núcleo no procesa el EQ (bypass, o plano y sin CUT / NOTCH). */
+    val eqFlat: Boolean get() = eq.flat
 }
 
 /** Programa (banco) visible: vol en dB y 2 inserts. */
@@ -595,6 +592,25 @@ data class MixerInfo(
     fun auxAt(i: Int): AuxInfo = aux.getOrElse(i) { AuxInfo() }
 }
 
+/** `eq` de un canal: {"on", "b": [{"on", "t" (tipo 0..5), "f" Hz, "g" dB, "q"} x4]}; lo que falte toma los valores por defecto. */
+private fun parseEq(o: JSONObject?): ChannelEq {
+    o ?: return ChannelEq()
+    val bA = o.optJSONArray("b")
+    fun JSONObject.f(k: String, d: Float): Float = optDouble(k, d.toDouble()).let { if (it.isNaN()) d else it.toFloat() }
+    val bands = List(EQ_BANDS) { i ->
+        val d = defaultEqBand(i)
+        val x = bA?.optJSONObject(i) ?: return@List d
+        EqBandInfo(
+            on = x.optBoolean("on", true),
+            type = x.optInt("t", d.type).coerceIn(0, 5),
+            freq = x.f("f", d.freq).coerceIn(EQ_MIN_HZ, EQ_MAX_HZ),
+            gain = x.f("g", 0f).coerceIn(-EQ_MAX_DB, EQ_MAX_DB),
+            q = x.f("q", d.q).coerceIn(EQ_MIN_Q, EQ_MAX_Q),
+        )
+    }
+    return ChannelEq(o.optBoolean("on", true), bands)
+}
+
 private fun parseMixer(o: JSONObject?): MixerInfo {
     o ?: return MixerInfo()
     fun JSONObject.f(k: String, d: Double): Float = optDouble(k, d).let { if (it.isNaN()) d.toFloat() else it.toFloat() }
@@ -605,15 +621,12 @@ private fun parseMixer(o: JSONObject?): MixerInfo {
         val c = chA?.optJSONObject(i)
         if (c == null) MixerChannel() else {
             val sA = c.optJSONArray("s")
-            val eA = c.optJSONArray("eq")
+            val eO = c.optJSONObject("eq")
             MixerChannel(
                 vol = c.f("vol", 0.0).coerceIn(-60f, 6f),
                 pan = c.f("pan", 0.0).coerceIn(-1f, 1f),
                 send = List(4) { k -> sA.fl(k, 0.0).coerceIn(0f, 1f) },
-                eqLow = eA.fl(0, 0.0).coerceIn(-15f, 15f),
-                eqMid = eA.fl(1, 0.0).coerceIn(-15f, 15f),
-                eqHz = eA.fl(2, 1000.0).coerceIn(200f, 8000f),
-                eqHigh = eA.fl(3, 0.0).coerceIn(-15f, 15f),
+                eq = parseEq(eO),
                 solo = c.optBoolean("solo"),
                 ins = c.optJSONArray("ins").types(2),
             )

@@ -974,11 +974,12 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetSolo(JNIEnv*, j
     if (g.gb) g.gb->mixSetSolo(slot, on == JNI_TRUE);
 }
 
-// band 0 = LOW dB, 1 = MID dB, 2 = MID Hz, 3 = HIGH dB (valores reales).
-JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetEq(JNIEnv*, jobject, jint slot, jint band,
+// EQ parametrico del canal. band 0..3: param 0 TYPE (0 LOW CUT, 1 LOW SHELF, 2 BELL, 3 HIGH SHELF, 4 HIGH CUT, 5 NOTCH), 1 FREQ Hz,
+// 2 GAIN dB, 3 Q, 4 ON (0/1). band -1: param 4 = EQ ON / bypass, param 5 = valores por defecto.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_mixSetEq(JNIEnv*, jobject, jint slot, jint band, jint param,
                                                                     jfloat value) {
     std::lock_guard<std::mutex> lk(g.mu);
-    if (g.gb) g.gb->mixSetEq(slot, band, value);
+    if (g.gb) g.gb->mixSetEq(slot, band, param, value);
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_pgmSetVol(JNIEnv*, jobject, jint bank, jfloat db) {
@@ -1433,8 +1434,14 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             const mk2::app::MixerChStatus& c = x.ch[i];
             j += std::string(i ? "," : "") + "{\"vol\":" + jsonNum(c.vol) + ",\"pan\":" + jsonNum(c.pan) + ",\"s\":[";
             for (int a = 0; a < mk2::kAux; ++a) j += (a ? "," : "") + jsonNum(c.send[a]);
-            j += "],\"eq\":[" + jsonNum(c.eqLow) + "," + jsonNum(c.eqMid) + "," + jsonNum(c.eqHz) + "," + jsonNum(c.eqHigh) +
-                 "],\"solo\":" + jsonBool(c.solo) + ",\"ins\":" + typeList(c.ins, 2) + "}";
+            // EQ parametrico: {on, b:[{on, t = indice de EqType, f Hz, g dB, q} x4]}
+            j += std::string("],\"eq\":{\"on\":") + jsonBool(c.eq.on) + ",\"b\":[";
+            for (int b = 0; b < mk2::kEqBands; ++b) {
+                const mk2::EqBand& e = c.eq.band[b];
+                j += std::string(b ? "," : "") + "{\"on\":" + jsonBool(e.on) + ",\"t\":" + std::to_string(static_cast<int>(e.type)) +
+                     ",\"f\":" + jsonNum(e.freq) + ",\"g\":" + jsonNum(e.gainDb) + ",\"q\":" + jsonNum(e.q) + "}";
+            }
+            j += std::string("]},\"solo\":") + jsonBool(c.solo) + ",\"ins\":" + typeList(c.ins, 2) + "}";
         }
         j += "],\"pgm\":{\"bank\":" + std::to_string(x.pgmBank) + ",\"vol\":" + jsonNum(x.pgmVol) +
              ",\"ins\":" + typeList(x.pgmIns, 2) + "},\"aux\":[";

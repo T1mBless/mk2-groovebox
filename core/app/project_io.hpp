@@ -16,6 +16,9 @@
 
 namespace mk2::app {
 
+// Version 8: `eq` por pad pasa a objeto {on, bands[4]: {on, type, freq, gain, q}} (EQ parametrico de 4 bandas; type = lowcut | lowshelf |
+// bell | highshelf | highcut | notch). Una v5..v7 (`eq` = array de 4 numeros) se migra: LOW -> B1 LOW SHELF 100 Hz, MID -> B2 BELL en el MID Hz
+// viejo (Q 0,9), HIGH -> B4 HIGH SHELF 8 kHz y B3 plana; sin `eq` carga el EQ por defecto (plano).
 // Version 7 (M7.2): el bloque "beatfx" anade `multi` (varios efectos a la vez, por defecto true) y `page` (pagina activa 1 | 2, por
 // defecto 1). M8 parte B anade sus campos a ESTA misma v7 (no sube de version). Una v6 carga con multi = true y page = 1.
 // Version 6 (M7): bloque "beatfx" (quant 0..4, latch, wet 0..1) y bloque "strip" (spring, throwAux 0..3 y el destino del
@@ -28,7 +31,7 @@ namespace mk2::app {
 // Version 3: 16 secuencias (nombre, longitud y eventos), secuencia activa y song (pasos, songMode, songLoop).
 // Version 2: bloque "machine" (maquina global y Res) y `machine` por pad. Las versiones 1 y 2 se siguen leyendo y su
 // secuencia unica (`loopBars` + `sequence`) pasa a la secuencia 1.
-constexpr int kProjectVersion = 7;
+constexpr int kProjectVersion = 8;
 constexpr const char* kAutosaveId = "_autosave";
 
 struct ProjectSlot {

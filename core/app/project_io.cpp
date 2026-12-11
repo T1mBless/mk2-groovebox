@@ -215,7 +215,13 @@ void writeParams(json::Writer& w, const PadParams& p) {
     w.key("send").beginArray();
     for (float v : p.send) w.numF(v);
     w.endArray();
-    w.key("eq").beginArray().numF(p.eqLowDb).numF(p.eqMidDb).numF(p.eqMidHz).numF(p.eqHighDb).endArray();
+    // v8: EQ parametrico {on, bands[4]: {on, type, freq, gain, q}}
+    w.key("eq").beginObject().kvBool("on", p.eq.on);
+    w.key("bands").beginArray();
+    for (const EqBand& b : p.eq.band) {
+        w.beginObject().kvBool("on", b.on).kv("type", eqTypeId(b.type)).kvF("freq", b.freq).kvF("gain", b.gainDb).kvF("q", b.q).endObject();
+    }
+    w.endArray().endObject();
     w.kv("machine", p.machine < 0 ? "global" : machinePreset(p.machine).id);
     w.endObject();
 }
@@ -261,15 +267,43 @@ PadParams readParams(Reader& r, const Value& o) {
             }
         }
     }
-    if (const Value* ev = o.get("eq")) {                           // v5: LOW dB, MID dB, MID Hz, HIGH dB
-        if (!ev->isArray() || ev->items.size() != 4 || !ev->items[0].isNumber() || !ev->items[1].isNumber() ||
-            !ev->items[2].isNumber() || !ev->items[3].isNumber()) {
-            r.fail("params.eq no valido");
+    if (const Value* ev = o.get("eq")) {
+        if (ev->isArray()) {  // v5..v7: LOW dB, MID dB, MID Hz, HIGH dB -> B1 LOW SHELF 100 Hz, B2 BELL (Q 0,9), B3 plana, B4 HIGH SHELF 8 kHz
+            if (ev->items.size() != 4 || !ev->items[0].isNumber() || !ev->items[1].isNumber() || !ev->items[2].isNumber() ||
+                !ev->items[3].isNumber()) {
+                r.fail("params.eq no valido");
+            } else {
+                auto db = [](double v) { return static_cast<float>(std::min(std::max(v, -15.0), 15.0)); };
+                p.eq.setDefaults();
+                p.eq.band[0].gainDb = db(ev->items[0].n);
+                p.eq.band[1].gainDb = db(ev->items[1].n);
+                p.eq.band[1].freq = static_cast<float>(std::min(std::max(ev->items[2].n, 200.0), 8000.0));
+                p.eq.band[1].q = 0.9f;
+                p.eq.band[3].gainDb = db(ev->items[3].n);
+            }
+        } else if (ev->isObject()) {  // v8
+            p.eq.on = r.boolean(*ev, "on", true);
+            const Value* bv = ev->get("bands");
+            if (!bv || !bv->isArray() || bv->items.size() != static_cast<size_t>(kEqBands)) {
+                r.fail("params.eq.bands no valido");
+            } else {
+                for (int k = 0; k < kEqBands; ++k) {
+                    const Value& e = bv->items[static_cast<size_t>(k)];
+                    if (!e.isObject()) {
+                        r.fail("params.eq.bands no valido");
+                        break;
+                    }
+                    EqBand& b = p.eq.band[k];
+                    b.on = r.boolean(e, "on", true);
+                    const Value* tv = e.get("type");
+                    if (!tv || !tv->isString() || !eqTypeFromId(tv->s, b.type)) r.fail("params.eq type no valido");
+                    b.freq = static_cast<float>(r.num(e, "freq", b.freq, kEqMinHz, kEqMaxHz));
+                    b.gainDb = static_cast<float>(r.num(e, "gain", 0.0, -kEqMaxDb, kEqMaxDb));
+                    b.q = static_cast<float>(r.num(e, "q", b.q, kEqMinQ, kEqMaxQ));
+                }
+            }
         } else {
-            p.eqLowDb = static_cast<float>(std::min(std::max(ev->items[0].n, -15.0), 15.0));
-            p.eqMidDb = static_cast<float>(std::min(std::max(ev->items[1].n, -15.0), 15.0));
-            p.eqMidHz = static_cast<float>(std::min(std::max(ev->items[2].n, 200.0), 8000.0));
-            p.eqHighDb = static_cast<float>(std::min(std::max(ev->items[3].n, -15.0), 15.0));
+            r.fail("params.eq no valido");
         }
     }
     if (const Value* mv = o.get("machine")) {  // ausente (version 1) = GLOBAL

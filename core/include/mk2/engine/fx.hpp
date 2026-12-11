@@ -11,7 +11,8 @@
 //     cambiar de efecto (el viejo sale y el nuevo entra a la vez). El efecto viejo no se destruye en el hilo de audio: queda
 //     en `retired` y el Engine lo manda a la cola de basura que vacía collectGarbage().
 //   - FxChain: de 2 a 4 slots en serie. swap() reordena dos slots sin clics (dip de 4 ms + 4 ms de la parte húmeda).
-//   - Eq3: EQ fijo de 3 bandas (shelf grave, pico y shelf agudo) sin reservas; lo usan los canales de los pads y el efecto EQ.
+//   - Eq3: EQ fijo de 3 bandas (shelf grave, pico y shelf agudo) sin reservas; lo usa el efecto EQ.
+//   - ParamEq: EQ parametrico de 4 bandas (LOW CUT, LOW SHELF, BELL, HIGH SHELF, HIGH CUT, NOTCH) de los canales de los pads.
 //
 // process()/render() no reservan, no bloquean, no hacen E/S ni lanzan excepciones. El resultado NO depende del troceo del
 // bloque: todo el estado avanza por muestra y los recálculos de coeficientes usan un contador de muestras propio.
@@ -230,6 +231,91 @@ private:
     float z_[3][2][2] = {};  // [banda][canal][z1, z2]
     float coef_ = 0.01f;
     int ctl_ = 0;
+};
+
+// --- EQ parametrico del canal de pad (4 bandas, biquads RBJ) ---------------------------------------------------------------
+// Sustituye al EQ fijo de 3 bandas del pad (M6.1); el efecto EQ de los inserts sigue usando Eq3.
+// Tipos: LOW CUT / HIGH CUT = pasa-altos / pasa-bajos de 12 dB/oct (un biquad; `q` = resonancia; no hay `slope` de 24 dB:
+// no cabia limpio), LOW SHELF / HIGH SHELF (q = Q de RBJ; 0,707 = pendiente S = 1), BELL, NOTCH. LOW CUT, HIGH CUT y NOTCH
+// no usan `gainDb`.
+enum class EqType : uint8_t { LowCut, LowShelf, Bell, HighShelf, HighCut, Notch };
+constexpr int kEqTypes = 6;
+constexpr int kEqBands = 4;
+constexpr float kEqMinHz = 20.0f, kEqMaxHz = 20000.0f;
+constexpr float kEqMaxDb = 18.0f;
+constexpr float kEqMinQ = 0.3f, kEqMaxQ = 10.0f;
+
+struct EqBand {
+    bool on = true;
+    EqType type = EqType::Bell;
+    float freq = 1000.0f;   // Hz, 20..20000
+    float gainDb = 0.0f;    // +-18 (no aplica a CUT / NOTCH)
+    float q = 1.0f;         // 0,3..10
+};
+// Las cuatro bandas de un canal y su interruptor general (on = false: bypass). Por defecto: B1 LOW SHELF 100 Hz, B2 BELL 400 Hz
+// Q 1, B3 BELL 2,5 kHz Q 1, B4 HIGH SHELF 8 kHz; todas a 0 dB y ON (EQ plano).
+struct PadEq {
+    bool on = true;
+    EqBand band[kEqBands];
+    PadEq() { setDefaults(); }
+    void setDefaults();
+    void setDefaultBand(int i);
+};
+
+const char* eqTypeId(EqType t);                       // "lowcut" "lowshelf" "bell" "highshelf" "highcut" "notch"
+bool eqTypeFromId(const std::string& id, EqType& out);
+const char* eqTypeName(EqType t);                     // "LOW CUT"... (tablet)
+const char* eqTypeShort(EqType t);                    // "LCUT" "LSH" "BELL" "HSH" "HCUT" "NTCH" (LCD)
+inline bool eqTypeHasGain(EqType t) { return t == EqType::LowShelf || t == EqType::Bell || t == EqType::HighShelf; }
+// Recorta a rangos validos (NaN -> valor por defecto de la banda).
+void eqSanitize(PadEq& e);
+// true si el EQ no cambia la senal: en bypass o con todas las bandas apagadas, o BELL / SHELF a 0 dB (|g| <= 0,005) sin CUT ni NOTCH.
+bool eqBandNeeded(const EqBand& b);                   // la banda (ya encendida) modifica la senal
+bool eqIsFlat(const PadEq& e);
+// Coeficientes normalizados (b0 b1 b2 a1 a2; a0 = 1) de la banda a `sampleRate`, en doble precision (funcion pura).
+void eqBandCoefs(const EqBand& b, double sampleRate, double out[5]);
+// Respuesta compuesta en dB (suma de las bandas necesarias; 0 si esta en bypass) a la frecuencia `hz`.
+double eqResponseDb(const PadEq& e, double hz, double sampleRate = 48000.0);
+
+// Procesador del EQ de un canal. Cada banda tiene un biquad estereo (TDF2) cuyos coeficientes se recalculan cada 16 muestras SOLO si
+// algo se mueve (ganancia, frecuencia y Q se suavizan ~10 ms). Una banda que entra o sale (ON, bypass, ganancia 0 <-> no 0, cambio
+// de TIPO) lo hace con un fundido de ~6 ms entre la senal seca y la filtrada, con el estado del filtro a cero al entrar: sin
+// chasquidos. Con el EQ plano (o todas las bandas fuera) process() no hace nada. Sin reservas.
+class ParamEq {
+public:
+    void prepare(int sampleRate);
+    void reset();  // borra los estados de los filtros (no los objetivos)
+    // Objetivos (se recortan al rango). Con `snap` las bandas necesarias entran ya completas (sin fundido).
+    void setTargets(const PadEq& e, bool snap = false);
+    // true si alguna banda se procesa ahora o se necesita (el canal del pad debe seguir existiendo).
+    bool active() const {
+        for (const Band& b : b_)
+            if (b.act || b.wanted) return true;
+        return false;
+    }
+    void process(float* buf, int frames);  // estereo intercalado, in situ
+
+private:
+    struct Band {
+        EqBand tgt;
+        EqType curType = EqType::Bell;
+        float curFreq = 1000.0f, curGain = 0.0f, curQ = 1.0f;
+        bool wanted = false;  // la banda debe sonar (on del canal y de la banda, y no es plana)
+        bool act = false;     // coeficientes y estado validos
+        float m = 0.0f, mTgt = 0.0f;  // mezcla seco/filtrado y su objetivo
+        float c[5] = {1, 0, 0, 0, 0};
+        float z[2][2] = {};
+    };
+    void tick();
+    void activate(Band& b);
+    void recalc(Band& b);
+    void runBand(Band& b, float* p, int n);
+    static constexpr int kCtl = 16;
+    int rate_ = 48000;
+    float coef_ = 0.01f;   // suavizado de ganancia / frecuencia / Q (~10 ms por control)
+    float mStep_ = 0.01f;  // paso de la mezcla por muestra (~6 ms)
+    int ctl_ = 0;
+    Band b_[kEqBands];
 };
 
 }  // namespace mk2
