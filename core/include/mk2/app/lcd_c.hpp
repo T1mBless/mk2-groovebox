@@ -77,6 +77,10 @@ struct Model {
     // LIVE CHOP: en seMarkNo va el numero de PAD (1..16); sePlayPx = cabezal (-1 = parada o fuera de la vista)
     bool seLive = false;
     int seLiveCount = 0, sePlayPx = -1;
+    // TRIM: la onda es el sample entero; seNbPx/seNbNo = columna e identificador (n.º de pad 1..16 si es del banco actual,
+    // 0 = de otro banco, solo marca) de los otros pads que comparten el sample
+    bool seTrim = false;
+    std::vector<int> seNbPx, seNbNo;
     // Pagina REC IN
     std::string riState, riTime;           // "REC", "00:03.4"
     int riL = 0, riR = 0, riThr = 0;       // medidores y linea del umbral, 0..100 (-60..0 dBFS)
@@ -151,7 +155,8 @@ struct Model {
                seStartPx == o.seStartPx && seEndPx == o.seEndPx && seCursorPx == o.seCursorPx &&
                seStartLeft == o.seStartLeft && seEndRight == o.seEndRight && seMarkPx == o.seMarkPx &&
                seMarkNo == o.seMarkNo && seSelA == o.seSelA && seSelB == o.seSelB && seCursorTxt == o.seCursorTxt &&
-               seLive == o.seLive && seLiveCount == o.seLiveCount && sePlayPx == o.sePlayPx &&
+               seLive == o.seLive && seLiveCount == o.seLiveCount && sePlayPx == o.sePlayPx && seTrim == o.seTrim &&
+               seNbPx == o.seNbPx && seNbNo == o.seNbNo &&
                riState == o.riState && riTime == o.riTime && riL == o.riL && riR == o.riR && riThr == o.riThr &&
                riDev == o.riDev && riWave == o.riWave && sqGrid == o.sqGrid && sqNames == o.sqNames && sqHead == o.sqHead && sqHeadPx == o.sqHeadPx &&
                stSteps == o.stSteps && nsCur == o.nsCur && nsNext == o.nsNext && nsUsed == o.nsUsed && nsPx == o.nsPx &&
@@ -481,6 +486,24 @@ inline void drawSample(Ctx& c, const Model& m) {
                 c.fb.drawText(x0 + px + 2, yTop + 1, t, c.ink, 1);
             }
         }
+        // TRIM: marcas tenues (punteadas, 1 de cada 4 pixeles) en el inicio de los pads vecinos, con su n.º de pad abajo
+        for (size_t i = 0; i < m.seNbPx.size(); ++i) {
+            const int px = m.seNbPx[i];
+            if (px < 0 || px >= kSeCols) continue;
+            for (int y = yTop; y < yTop + hgt; y += 4) c.fb.setPixel(x0 + px, y, c.ink);
+        }
+        for (size_t i = 0; i < m.seNbPx.size(); ++i) {
+            const int px = m.seNbPx[i];
+            if (px < 0 || px >= kSeCols || m.seNbNo[i] <= 0) continue;
+            const std::string t = std::to_string(m.seNbNo[i]);
+            const int tw = Framebuffer::textWidth(t, 1);
+            bool crowded = false;  // no se pisa con otro numero de la derecha
+            for (size_t k = 0; k < m.seNbPx.size(); ++k)
+                if (k != i && m.seNbNo[k] > 0 && m.seNbPx[k] > px && m.seNbPx[k] - px < tw + 3) crowded = true;
+            if (crowded) continue;
+            c.fb.fillRect(x0 + px + 1, yTop + hgt - 9, tw + 2, 9, c.bg);
+            c.fb.drawText(x0 + px + 2, yTop + hgt - 8, t, c.ink, 1);
+        }
         if (m.seCursorPx >= 0 && m.seCursorPx < kSeCols)
             for (int y = yTop; y < yTop + hgt; y += 2) c.fb.setPixel(x0 + m.seCursorPx, y, c.ink);
         if (m.sePlayPx >= 0 && m.sePlayPx < kSeCols) {  // cabezal de LIVE: linea continua y puntas
@@ -504,7 +527,9 @@ inline void drawSample(Ctx& c, const Model& m) {
         int x = 2;
         const std::string chop = val(m, "chop");
         x += seg(c, x, 53, chop, focused(m, "chop"));
-        if (chop == "LIVE") {
+        if (chop == "TRIM") {  // sin troceo: solo el enlace con los vecinos (el campo Slice no existe)
+            seg(c, x, 53, "LINK " + val(m, "link"), focused(m, "link"));
+        } else if (chop == "LIVE") {
             x += seg(c, x, 53, "SN " + val(m, "snap"), focused(m, "snap"));
             x += seg(c, x, 53, "M" + std::to_string(m.seLiveCount), false);
             x += seg(c, x, 53, val(m, "pads") == "THRU" ? "THRU" : "SLC", focused(m, "pads"));
@@ -516,15 +541,19 @@ inline void drawSample(Ctx& c, const Model& m) {
         }
         if (chop == "TRANS") x += seg(c, x, 53, "S" + val(m, "sens"), focused(m, "sens"));
         if (chop == "BPM") x += seg(c, x, 53, "B" + val(m, "bars"), focused(m, "bars"));
-        const std::string sl = "SL" + val(m, "slice");
-        seg(c, 158 - Framebuffer::textWidth(sl, 1), 53, sl, focused(m, "slice"));
+        if (chop != "TRIM") {
+            const std::string sl = "SL" + val(m, "slice");
+            seg(c, 158 - Framebuffer::textWidth(sl, 1), 53, sl, focused(m, "slice"));
+        }
     }
-    // Fila 3: destino, modo y acciones
+    // Fila 3: destino, modo y acciones (en TRIM solo CROP y UNDO)
     {
         int x = 2;
-        x += seg(c, x, 62, ">" + val(m, "dest"), focused(m, "dest"));
-        x += seg(c, x, 62, val(m, "amode"), focused(m, "amode"));
-        x += seg(c, x, 62, "APPLY", focused(m, "apply"));
+        if (val(m, "chop") != "TRIM") {
+            x += seg(c, x, 62, ">" + val(m, "dest"), focused(m, "dest"));
+            x += seg(c, x, 62, val(m, "amode"), focused(m, "amode"));
+            x += seg(c, x, 62, "APPLY", focused(m, "apply"));
+        }
         x += seg(c, x, 62, "CROP", focused(m, "crop"));
         seg(c, x, 62, "UNDO", focused(m, "undo"));
     }

@@ -4492,6 +4492,8 @@ TEST(sample_page_region_start_end_write_the_pad_params_after_chop) {
     CHECK_EQ(r.gb.status().sampleEdit.slot, 3);
     CHECK_EQ(r.gb.status().sampleEdit.start, 30000);
     CHECK_EQ(r.gb.status().sampleEdit.end, 40000);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));  // el pad es un corte: se ajusta, no se re-trocea
+    r.gb.sampleSetLink(false);   // aqui solo importa este pad (LINK moveria tambien al vecino)
     r.gb.sampleSetEnd(60000);    // agarradera de la tablet: tambien escribe el pad
     r.gb.sampleSetStart(45000);
     r.gb.setMode(Mode::Program);
@@ -4502,19 +4504,19 @@ TEST(sample_page_region_start_end_write_the_pad_params_after_chop) {
     const float hi = peakOf(r.capture(40));
     CHECK(hi > lo * 3.0f);
     r.render(40);
-    // Volver a la pagina SAMPLE no re-sincroniza: la region y el troceo EQUAL siguen siendo los editados.
+    // Volver a la pagina SAMPLE no re-sincroniza: la region editada sigue ahi y sigue en TRIM (un solo slice).
     r.gb.setMode(Mode::SampleEdit);
     auto se = r.gb.status().sampleEdit;
     CHECK_EQ(se.start, 45000);
     CHECK_EQ(se.end, 60000);
-    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
     CHECK_EQ(static_cast<int>(se.slices[0]), 45000);
-    // Con el jog desde el campo Start (EQUAL: region, no corte interior): el pad sigue la region y se re-trocea.
+    // Con el jog desde el campo Start: el pad sigue la region.
     r.press(Button::SAMPLE_START);
     r.jog(2);
     se = r.gb.status().sampleEdit;
     CHECK(se.start > 45000);
-    CHECK_EQ(se.slices.size(), static_cast<size_t>(8));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
     CHECK_EQ(static_cast<int>(se.slices[0]), static_cast<int>(se.start));
     r.gb.setMode(Mode::Program);
     CHECK(std::abs(num(fieldValue(r, "start")) - static_cast<double>(se.start) / kSeRate) < 0.0011);
@@ -5929,9 +5931,237 @@ TEST(sample_edit_with_trans_cancels_stale_analyses_and_a_new_pad_resets_the_stat
     CHECK_EQ(r.gb.status().sampleEdit.start, 0);
     CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trans"));
     r.gb.selectSlot(5);
-    CHECK(r.gb.status().sampleEdit.busy);  // volver al pad lanza otro analisis
+    // El pad 5 ya tiene la region recortada (start 3900): vuelve en TRIM, sin re-trocear
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));
+    CHECK(!r.gb.status().sampleEdit.busy);
+    CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(1));
+    CHECK(r.gb.sampleChop("trans", 16, 50, 1));  // trocear de verdad el fragmento lanza el analisis
+    CHECK(r.gb.status().sampleEdit.busy);
     settle(r);
     CHECK_EQ(r.gb.status().sampleEdit.slices.size(), static_cast<size_t>(4));
+}
+
+
+// ---------------------------------------------------------------------------
+// SAMPLE: TRIM (ajustar un corte ya aplicado en PADS en vez de volver a trocearlo) y LINK con los vecinos
+// ---------------------------------------------------------------------------
+namespace {
+// 4 cortes de 20000 frames de un sample de dos niveles (0,1 / 0,5) en los pads 0..3 (la fuente queda en el slot 20).
+void trimRig(Rig& r) {
+    seLoad(r, 20, synthSteps(80000));
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));
+    CHECK(r.gb.sampleApply(0, "pads"));
+    settle(r);
+}
+bool hasField(Rig& r, const char* id) { return fieldIdx(r, id) >= 0; }
+}  // namespace
+
+TEST(sample_trim_a_chopped_pad_enters_trim_and_hides_the_chop_fields) {
+    Rig r;
+    trimRig(r);
+    r.gb.selectSlot(1);
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slot, 1);
+    CHECK_EQ(se.chop, std::string("trim"));
+    CHECK(se.trim && se.trimAvail && se.link);
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK_EQ(se.start, 20000);
+    CHECK_EQ(se.end, 40000);
+    CHECK_EQ(static_cast<int>(se.slices[0]), 20000);
+    CHECK_EQ(fieldValue(r, "chop"), std::string("TRIM"));
+    CHECK_EQ(fieldValue(r, "link"), std::string("ON"));
+    for (const char* id : {"count", "sens", "bars", "slice", "dest", "amode", "choke", "apply", "snap", "pads"}) CHECK(!hasField(r, id));
+    for (const char* id : {"pad", "start", "end", "chop", "link", "zoom", "crop", "undo"}) CHECK(hasField(r, id));
+    // los otros 3 cortes, con su inicio (el slot 20 de la fuente es la region completa: no cuenta)
+    CHECK_EQ(se.neighbors.size(), static_cast<size_t>(3));
+    const int slots[3] = {0, 2, 3}, frames[3] = {0, 40000, 60000};
+    for (size_t i = 0; i < 3 && i < se.neighbors.size(); ++i) {
+        CHECK_EQ(se.neighbors[i].slot, slots[i]);
+        CHECK_EQ(static_cast<int>(se.neighbors[i].frame), frames[i]);
+    }
+    // el primer valor de la lista es TRIM: el jog sale hacia EQUAL y trocea el fragmento como antes
+    r.gb.adjustField(fieldIdx(r, "chop"), 1, false);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("equal"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(4));
+    CHECK_EQ(static_cast<int>(se.slices[0]), 20000);
+    CHECK_EQ(static_cast<int>(se.slices[1]), 25000);
+    CHECK(se.trimAvail && !se.trim);
+    CHECK(hasField(r, "count") && !hasField(r, "link"));
+    // y se puede volver a TRIM mientras el pad siga siendo un corte
+    r.gb.adjustField(fieldIdx(r, "chop"), -1, false);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("trim"));
+    CHECK_EQ(se.slices.size(), static_cast<size_t>(1));
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));
+    CHECK(r.gb.sampleChop("trim", 4, 50, 1));
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));
+}
+
+TEST(sample_trim_does_not_touch_the_global_chop_and_normal_pads_never_enter_trim) {
+    Rig r;
+    trimRig(r);
+    r.gb.selectSlot(20);  // la fuente: sample entero
+    CHECK(r.gb.sampleChop("bpm", 16, 50, 2));
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("bpm"));
+    CHECK(!se.trim && !se.trimAvail);
+    CHECK(se.neighbors.empty());
+    // un pad normal no ofrece TRIM: el jog hacia atras desde EQUAL se queda en EQUAL
+    r.gb.sampleChop("equal", 8, 50, 1);
+    r.gb.adjustField(fieldIdx(r, "chop"), -1, false);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("equal"));
+    CHECK(r.gb.sampleChop("trim", 8, 50, 1));  // se ignora
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("equal"));
+    CHECK(r.gb.sampleChop("bpm", 16, 50, 2));
+    // entrar en un corte: TRIM; elegir EQUAL alli es local a ese pad
+    r.gb.selectSlot(2);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));
+    r.gb.selectSlot(20);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("bpm"));  // el troceo global sigue ahi
+    r.gb.selectSlot(2);
+    CHECK(r.gb.sampleChop("manual", 8, 50, 2));
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("manual"));
+    r.gb.selectSlot(20);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.chop, std::string("bpm"));  // lo que se eligio en el corte no se lleva a los demas pads
+    CHECK_EQ(se.bars, 2);
+    // un pad vacio tampoco cambia nada
+    r.gb.selectSlot(60);
+    r.gb.selectSlot(1);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));
+    r.gb.selectSlot(60);  // vacio: sin sample, el status solo trae el slot
+    r.gb.selectSlot(20);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("bpm"));
+}
+
+TEST(sample_trim_link_end_moves_the_next_pad_start_and_start_moves_the_previous_pad_end) {
+    Rig r;
+    CHECK(r.attach());
+    trimRig(r);
+    r.gb.setMode(Mode::Program);
+    // referencia: el pad 3 [60000, 80000) suena en la mitad fuerte
+    r.padHit(3, 127);
+    const float hi = peakOf(r.capture(8));
+    r.render(120);  // que acabe (20000 frames)
+    r.gb.selectSlot(1);
+    r.gb.setMode(Mode::SampleEdit);
+    // END del pad 1 con LINK ON: el START del pad 2 (adyacente) lo sigue y el Sampler lo recibe
+    r.gb.sampleSetEnd(30000);
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.end, 30000);
+    r.gb.selectSlot(2);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.start, 30000);
+    CHECK_EQ(se.end, 60000);
+    r.gb.setMode(Mode::Program);
+    CHECK(std::abs(num(fieldValue(r, "start")) - 30000.0 / kSeRate) < 0.0011);
+    r.padHit(2, 127);
+    const float lo = peakOf(r.capture(8));
+    r.render(40);
+    CHECK(lo < hi * 0.5f);  // ahora arranca en la mitad suave
+    // los demas pads no se mueven
+    r.gb.selectSlot(3);
+    r.gb.setMode(Mode::SampleEdit);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 60000);
+    // LINK OFF: solo el propio pad (el vecino ya no es adyacente, queda donde esta)
+    r.gb.selectSlot(1);
+    r.gb.sampleSetLink(false);
+    CHECK_EQ(fieldValue(r, "link"), std::string("OFF"));
+    r.gb.sampleSetEnd(25000);
+    r.gb.selectSlot(2);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 30000);
+    r.gb.selectSlot(1);
+    CHECK_EQ(r.gb.status().sampleEdit.end, 25000);
+    // START con LINK: el END del pad 0 (su fin == inicio del pad 1) lo sigue
+    r.gb.sampleSetLink(true);
+    r.gb.sampleSetStart(15000);
+    r.gb.selectSlot(0);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.start, 0);
+    CHECK_EQ(se.end, 15000);
+    r.gb.selectSlot(1);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 15000);
+    // sin LINK el pad 0 no se toca
+    r.gb.sampleSetLink(false);
+    r.gb.sampleSetStart(16000);
+    r.gb.selectSlot(0);
+    CHECK_EQ(r.gb.status().sampleEdit.end, 15000);
+}
+
+TEST(sample_trim_link_never_crosses_the_other_edge_of_a_neighbour_or_of_the_pad) {
+    Rig r;
+    trimRig(r);
+    r.gb.selectSlot(1);  // [20000, 40000): vecinos [0, 20000) y [40000, 60000)
+    r.gb.sampleSetEnd(79000);  // el vecino de la derecha acaba en 60000: su inicio se queda 1 frame antes
+    CHECK_EQ(r.gb.status().sampleEdit.end, 59999);
+    r.gb.selectSlot(2);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 59999);
+    CHECK_EQ(r.gb.status().sampleEdit.end, 60000);
+    r.gb.selectSlot(1);
+    r.gb.sampleSetStart(-5000);  // el vecino de la izquierda empieza en 0: su final se queda 1 frame despues
+    CHECK_EQ(r.gb.status().sampleEdit.start, 1);
+    r.gb.selectSlot(0);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 0);
+    CHECK_EQ(r.gb.status().sampleEdit.end, 1);
+    r.gb.selectSlot(1);
+    r.gb.sampleSetEnd(0);  // y el propio pad deja siempre 1 frame
+    CHECK_EQ(r.gb.status().sampleEdit.end, 2);
+    r.gb.sampleSetStart(90000);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 1);
+    r.gb.sampleSetEnd(3);
+    r.gb.sampleSetStart(90000);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 2);
+    r.gb.selectSlot(2);
+    CHECK_EQ(r.gb.status().sampleEdit.start, 3);
+}
+
+TEST(sample_trim_lcd_draws_neighbour_marks_within_the_png_budget) {
+    Rig r;
+    trimRig(r);
+    r.gb.selectSlot(1);
+    const auto pg = r.gb.page();
+    app::lcdc::Model m;
+    m.mode = Mode::SampleEdit;
+    m.titleLeft = "SAMPLE A02";
+    m.titleRight = "steps";
+    m.fields = pg.fields;
+    for (int i = 0; i < app::lcdc::kSeCols; ++i) m.seWave.push_back(static_cast<std::uint8_t>(40 + (i * 7) % 200));
+    m.seValid = true;
+    m.seTrim = true;
+    m.seStartPx = 40;
+    m.seEndPx = 78;
+    m.seSelA = 40;
+    m.seSelB = 78;
+    m.seCursorPx = 40;
+    m.seCursorTxt = "0.450";
+    Framebuffer a, b;
+    app::lcdc::draw(a, m);
+    for (int i = 0; i < 4; ++i) {
+        m.seNbPx.push_back(i == 1 ? 6 : 6 + i * 36);
+        m.seNbNo.push_back(i == 1 ? 0 : i + 1);
+    }
+    app::lcdc::draw(b, m);
+    CHECK(!(a.toLcdMessages() == b.toLcdMessages()));  // las marcas de vecinos se ven
+    const auto msgs = b.toLcdMessages();
+    CHECK_EQ(msgs.size(), static_cast<size_t>(6));
+    std::size_t png = 0;
+    for (const auto& s : msgs) {
+        CHECK(s.size() <= kLcdMaxSysexSafe);
+        const Bytes payload = unpack7(s.data() + 7, s.size() - 8);
+        if (payload.size() >= 7) png += static_cast<std::size_t>(payload[5]) | (static_cast<std::size_t>(payload[6]) << 8);
+    }
+    std::printf("  LCD SAMPLE trim: %zu B de PNG\n", png);
+    CHECK(png < 3400u);
+    // y el LCD real (hilo de UI) dibuja TRIM con la vista completa y las marcas sin romperse
+    CHECK(r.attach());
+    r.gb.setMode(Mode::SampleEdit);
+    r.advanceMs(1200);
+    r.gb.pumpUi();
+    r.gb.adjustField(fieldIdx(r, "zoom"), 2, false);
+    r.advanceMs(200);
+    r.gb.pumpUi();
+    CHECK(!r.t.sysex.empty());
 }
 
 

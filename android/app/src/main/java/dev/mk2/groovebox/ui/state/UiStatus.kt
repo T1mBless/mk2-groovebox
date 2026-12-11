@@ -102,7 +102,7 @@ data class MachineInfo(val preset: String = "", val name: String = "") {
 
 /**
  * Bloque `sampleEdit` de statusJson. Con [frames] = 0 el pad no tiene sample. [slices] son los frames de inicio de
- * cada slice; [sel] el slice seleccionado (-1 = ninguno); [chop] es "equal", "trans", "bpm", "manual" o "live"; [amode] "pads" o "new".
+ * cada slice; [sel] el slice seleccionado (-1 = ninguno); [chop] es "equal", "trans", "bpm", "manual", "live" o "trim"; [amode] "pads" o "new".
  */
 @androidx.compose.runtime.Immutable
 data class SampleEditInfo(
@@ -136,6 +136,12 @@ data class SampleEditInfo(
     val livePlaying: Boolean = false,
     val playhead: Int = -1,
     val liveUndo: Boolean = false,
+    // TRIM (chop = "trim"): el pad ya es un corte; [trimAvail] = se puede volver a TRIM; [link] = mover un borde arrastra
+    // el del vecino adyacente; [neighbors] = otros pads con el mismo Sample (slot absoluto + frame de inicio)
+    val trim: Boolean = false,
+    val trimAvail: Boolean = false,
+    val link: Boolean = true,
+    val neighbors: List<SampleNeighbor> = emptyList(),
 ) {
     val isLive: Boolean get() = chop == "live"
     val isManual: Boolean get() = chop == "manual"
@@ -152,6 +158,10 @@ data class SampleEditInfo(
     fun sliceDurationSec(i: Int): Double =
         if (i !in slices.indices || rate <= 0) 0.0 else (sliceEnd(i) - slices[i]).coerceAtLeast(0).toDouble() / rate
 }
+
+/** Pad vecino de TRIM: [pad] = slot absoluto 0..127, [frame] = inicio de su región. */
+@androidx.compose.runtime.Immutable
+data class SampleNeighbor(val pad: Int, val frame: Int)
 
 private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
     o ?: return null
@@ -187,6 +197,12 @@ private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
         livePlaying = o.optBoolean("livePlaying"),
         playhead = o.optInt("playhead", -1),
         liveUndo = o.optBoolean("liveUndo"),
+        trim = o.optBoolean("trim"),
+        trimAvail = o.optBoolean("trimAvail"),
+        link = o.optBoolean("link", true),
+        neighbors = o.optJSONArray("neighbors").let { a ->
+            if (a == null) emptyList() else List(a.length()) { SampleNeighbor(a.optJSONObject(it)?.optInt("pad", -1) ?: -1, a.optJSONObject(it)?.optInt("frame") ?: 0) }
+        },
     )
 }
 

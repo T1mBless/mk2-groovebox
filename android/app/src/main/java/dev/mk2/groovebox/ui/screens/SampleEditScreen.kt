@@ -165,6 +165,8 @@ private fun NoSamplePanel(ui: Mk2Ui, info: SampleEditInfo?) {
 // ---------------------------------------------------------------------------------------------
 
 private val ChopModes = listOf("equal" to "EQUAL", "trans" to "TRANS", "bpm" to "BPM", "manual" to "MANUAL", "live" to "LIVE")
+// TRIM solo se ofrece en un pad que ya es un corte (sampleEdit.trimAvail); va primero, como en el campo `chop` del MK2
+private val ChopModesTrim = listOf("trim" to "TRIM") + ChopModes
 
 @Composable
 private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
@@ -173,12 +175,20 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            ChopModes.forEach { (id, label) ->
+            (if (info.trimAvail) ChopModesTrim else ChopModes).forEach { (id, label) ->
                 LcdChoice(label, info.chop == id, { chop(mode = id) }, Modifier.weight(1f))
             }
         }
         Row(Modifier.fillMaxWidth().height(if (info.isLive || info.isManual) 52.dp else 44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (info.isLive) {
+            if (info.trim) {
+                // TRIM: el pad ya es un corte (no se vuelve a trocear). START/END = región del pad; con LINK, mover un
+                // borde arrastra el borde adyacente del pad vecino que comparte el sample.
+                LcdChoice(if (info.link) "LINK ON" else "LINK OFF", info.link, { ui.cmd { sampleSetLink(!info.link) } }, Modifier.width(170.dp))
+                LcdText(
+                    "AJUSTA START/END · ${info.neighbors.size} VECINOS",
+                    Modifier.padding(start = 6.dp), size = 22.sp,
+                )
+            } else if (info.isLive) {
                 // LIVE CHOP: PLAY lanza la región start..end por la preescucha; tocar la onda (o los pads) mientras suena
                 // pone un marcador en el cabezal. El núcleo asigna el siguiente pad libre al tocar la onda.
                 LcdButton(
@@ -389,7 +399,7 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                         }
                         var bestSl: DragState? = null
                         var dSl = handleR
-                        inf.slices.forEachIndexed { i, f ->
+                        if (!inf.trim) inf.slices.forEachIndexed { i, f ->
                             val d = abs(xOf(f) - x)
                             if (d <= dSl) { dSl = d; bestSl = DragState(DRAG_SLICE, i, f) }
                         }
@@ -498,7 +508,7 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                             } else if (target == null) {
                                 val f = frameOf(down.position.x)
                                 val now = SystemClock.uptimeMillis()
-                                if (now - lastTapAt <= 350 && abs(down.position.x - lastTapX) < 40.dp.toPx()) {
+                                if (!inf0.trim && now - lastTapAt <= 350 && abs(down.position.x - lastTapX) < 40.dp.toPx()) {
                                     lastTapAt = 0L
                                     ui.cmd { sliceAdd(f) }
                                 } else {
@@ -573,6 +583,7 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
         val tagStyle = TextStyle(fontFamily = Vt323, fontSize = 20.sp, color = p.lit)
         val tagStyleInk = TextStyle(fontFamily = Vt323, fontSize = 20.sp, color = p.ink)
         slices.forEachIndexed { i, f ->
+            if (info.trim) return@forEachIndexed  // TRIM: el único "corte" es Start (ya tiene su asa)
             val x = xOf(f)
             if (x < -2f || x > w + 2f) return@forEachIndexed
             // LIVE: el corte 0 es start (lo dibuja su asa) y cada marcador lleva el número de su pad
@@ -587,6 +598,26 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
             val tagOnInk = !(i == sel)
             drawRect(if (tagOnInk) p.ink else p.lit, Offset(tx, bw), Size(tw, th))
             drawText(measurer, label, Offset(tx + 4.dp.toPx(), bw + 1.dp.toPx()), if (tagOnInk) tagStyle else tagStyleInk)
+        }
+
+        // TRIM: inicio de los otros pads que comparten el sample, tenue y punteado, con su número de pad (el del banco
+        // actual; de otro banco, su etiqueta "B03"). Con LINK, durante el arrastre de End el vecino adyacente lo sigue.
+        if (info.trim) {
+            val nbStyle = TextStyle(fontFamily = Vt323, fontSize = 18.sp, color = p.ink)
+            info.neighbors.forEach { nb ->
+                val fr = if (info.link && d?.kind == DRAG_END && abs(nb.frame - endBase) <= 1) d.frame else nb.frame
+                val x = xOf(fr)
+                if (x < -2f || x > w + 2f) return@forEach
+                drawLine(
+                    p.ink.copy(alpha = 0.55f), Offset(x, 0f), Offset(x, h), strokeWidth = 2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 8.dp.toPx())),
+                )
+                val label = if (nb.pad / 16 == info.slot / 16) "${nb.pad % 16 + 1}" else slotLabel(nb.pad)
+                val tw = (6 + 8 * label.length).dp.toPx()
+                val ty = h * 0.42f
+                drawRect(p.ink.copy(alpha = 0.55f), Offset(x + 1.dp.toPx(), ty), Size(tw, 20.dp.toPx()))
+                drawText(measurer, label, Offset(x + 4.dp.toPx(), ty), tagStyle.copy(fontSize = nbStyle.fontSize))
+            }
         }
 
         // Asas de Start (bandera a la derecha) y End (a la izquierda), abajo.
@@ -702,6 +733,7 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
     val has = info != null && info.hasSample
     val n = info?.slices?.size ?: 0
     val sel = info?.sel ?: -1
+    val trim = info?.trim == true
     fun go(delta: Int) {
         if (n <= 0) return
         val idx = if (sel !in 0 until n) (if (delta > 0) 0 else n - 1) else (sel + delta + n) % n
@@ -711,13 +743,13 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
     }
     FKeyRow(
         listOf(
-            FKey("◄ SLICE", enabled = has && n > 0, onPress = { go(-1) }),
-            FKey("SLICE ►", enabled = has && n > 0, onPress = { go(1) }),
+            FKey("◄ SLICE", enabled = has && n > 0 && !trim, onPress = { go(-1) }),
+            FKey("SLICE ►", enabled = has && n > 0 && !trim, onPress = { go(1) }),
             // PLAY de la página: región start..end por la preescucha con el cabezal (cualquier troceo; no toca el transporte)
             FKey(if (info?.livePlaying == true) "■ PARAR" else "PLAY", enabled = has, active = info?.livePlaying == true, onPress = {
                 ui.cmd { sampleLiveToggle() }
             }),
-            FKey("APLICAR → PADS", enabled = has && n > 0, onPress = { ui.openMenu(UiMenu.SAMPLE_APPLY) }),
+            FKey("APLICAR → PADS", enabled = has && n > 0 && !trim, onPress = { ui.openMenu(UiMenu.SAMPLE_APPLY) }),
             if (info?.cropUndo == true) {
                 FKey("DESHACER", enabled = has, onPress = {
                     // Deshacer el recorte = la acción "undo" de la página del núcleo; sin ella, sampleCrop() alterna.
@@ -727,7 +759,7 @@ private fun SampleFKeys(ui: Mk2Ui, info: SampleEditInfo?, auditioning: Boolean, 
             } else {
                 FKey("RECORTAR", enabled = has, onPress = { ui.openMenu(UiMenu.SAMPLE_CROP) })
             },
-            FKey("LIMPIAR SLICES", enabled = has && n > 0, onPress = { ui.cmd { sliceClear() } }),
+            FKey("LIMPIAR SLICES", enabled = has && n > 0 && !trim, onPress = { ui.cmd { sliceClear() } }),
         ),
     )
 }
@@ -786,8 +818,10 @@ private fun InfoPanel(info: SampleEditInfo?) {
         LcdText(String.format(Locale.US, "RATE  %.1f kHz", info.rate / 1000.0), size = 26.sp)
         LcdText("CANAL ${info.channels} (${fmtCh(info.channels)})", size = 26.sp)
         LcdText(if (info.bpm > 0) String.format(Locale.US, "BPM   ~%.1f", info.bpm) else "BPM   --", size = 26.sp)
-        LcdText(if (info.isLive) "MARCADORES ${info.liveCount}" else "SLICES ${info.slices.size}", size = 26.sp)
-        if (info.isLive) {
+        LcdText(if (info.isLive) "MARCADORES ${info.liveCount}" else if (info.trim) "TRIM  LINK ${if (info.link) "ON" else "OFF"}" else "SLICES ${info.slices.size}", size = 26.sp)
+        if (info.trim) {
+            LcdText(String.format(Locale.US, "REGIÓN: %.3f s", info.sliceDurationSec(0)), size = 26.sp)
+        } else if (info.isLive) {
             val pad = info.slicePad.getOrElse(info.sel) { -1 }
             if (pad >= 0) LcdText(String.format(Locale.US, "PAD %d: %.3f s", pad + 1, info.sliceDurationSec(info.sel)), size = 26.sp)
             else LcdText("SEL --", size = 26.sp)

@@ -553,7 +553,7 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sliceClear(JNIEnv*, j
     if (g.gb) g.gb->sliceClear();
 }
 
-// mode: "equal" | "trans" | "bpm" | "manual"; sens 0..100.
+// mode: "equal" | "trans" | "bpm" | "manual" | "live" | "trim"; sens 0..100.
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleChop(JNIEnv* env, jobject, jstring mode, jint count,
                                                                       jfloat sens, jint bars) {
     const std::string m = toStd(env, mode);
@@ -620,6 +620,12 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetChoke(JNIEnv
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleAuditionSlice(JNIEnv*, jobject, jint index) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->sampleAuditionSlice(index);
+}
+
+// TRIM: con LINK mover start/end del pad arrastra el borde adyacente de los pads vecinos que comparten su Sample.
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetLink(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->sampleSetLink(on != JNI_FALSE);
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetSnap(JNIEnv*, jobject, jboolean on) {
@@ -1351,7 +1357,16 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             j += "],\"liveCount\":" + std::to_string(e.liveCount);
             j += std::string(",\"livePlaying\":") + jsonBool(e.livePlaying);
             j += ",\"playhead\":" + std::to_string(e.playhead);
-            j += std::string(",\"liveUndo\":") + jsonBool(e.liveUndo) + "}";
+            j += std::string(",\"liveUndo\":") + jsonBool(e.liveUndo);
+            // TRIM: el pad es un corte; vecinos = otros pads con el mismo Sample (slot absoluto y frame de inicio)
+            j += std::string(",\"trim\":") + jsonBool(e.trim);
+            j += std::string(",\"trimAvail\":") + jsonBool(e.trimAvail);
+            j += std::string(",\"link\":") + jsonBool(e.link);
+            j += ",\"neighbors\":[";
+            for (size_t i = 0; i < e.neighbors.size(); ++i)
+                j += std::string(i ? "," : "") + "{\"pad\":" + std::to_string(e.neighbors[i].slot) +
+                     ",\"frame\":" + std::to_string(e.neighbors[i].frame) + "}";
+            j += "]}";
         }
     }
 

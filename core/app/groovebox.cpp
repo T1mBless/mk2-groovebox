@@ -461,7 +461,8 @@ struct BakeUndo {
 };
 
 // --- Edicion de samples (pagina SAMPLE) ---
-enum class SeChop { Equal, Trans, Bpm, Manual, Live };
+// Trim = el pad ya es un corte (sub-rango de un Sample compartido): no se trocea, solo se ajusta su region.
+enum class SeChop { Equal, Trans, Bpm, Manual, Live, Trim };
 struct SeUndoPad {
     int slot = 0;
     std::shared_ptr<const Sample> sample;
@@ -482,6 +483,13 @@ struct SeState {
     int sel = 0;
     int zoomIdx = 0;  // zoom = 1 << zoomIdx (1..64)
     SeChop chop = SeChop::Equal;
+    // TRIM: trimOk = el pad seleccionado es un sub-rango del sample (se fija al sincronizar y dura mientras se queda en
+    // el pad, aunque la region se estire hasta el sample entero). Con trimOk el chop efectivo pasa a Trim y el troceo
+    // "global" que tenia el usuario se guarda en savedChop (hasSaved) para devolverlo al ir a un pad que no es corte.
+    bool trimOk = false;
+    bool hasSaved = false;
+    SeChop savedChop = SeChop::Equal;
+    bool link = true;  // TRIM: mover un borde mueve tambien el borde adyacente del pad vecino
     int count = 8, sens = 50, bars = 1;
     int destSlot = -1;  // -1 = automatico (pad 1 del banco siguiente)
     bool amodeNew = false;
@@ -816,6 +824,9 @@ struct PageSnap {
     // Pagina SAMPLE
     struct SeLcd {
         bool valid = false;
+        bool trim = false;             // chop == TRIM
+        int slot = 0;
+        std::vector<std::pair<int, std::int64_t>> nb;  // TRIM: otros pads con el mismo Sample (slot, frame de inicio)
         std::shared_ptr<const Sample> smp;
         std::int64_t vs = 0, vl = 1, start = 0, end = 0, cursor = 0;
         std::vector<std::uint32_t> slices;
@@ -3800,7 +3811,7 @@ struct Groovebox::Impl {
         return secs > 0.0 ? se.bars * 4.0 * 60.0 / secs : 0.0;
     }
     static const char* seChopId(SeChop c) {
-        static const char* const n[5] = {"equal", "trans", "bpm", "manual", "live"};
+        static const char* const n[6] = {"equal", "trans", "bpm", "manual", "live", "trim"};
         return n[static_cast<int>(c)];
     }
     bool seFreeFormLocked() const { return se.chop == SeChop::Manual || se.chop == SeChop::Live; }  // cortes editables a mano
@@ -3839,6 +3850,7 @@ struct Groovebox::Impl {
                 se.slicePad = std::move(vp);
                 break;
             }
+            case SeChop::Trim: se.slices.assign(1, st); break;  // sin trocear: solo el inicio de la region
             case SeChop::Equal: se.slices = chopEqual(st, en, se.count); break;
             case SeChop::Bpm: se.slices = chopBpm(st, en, se.smp->sampleRate, se.smp->acidBpm, se.bars, se.count); break;
             case SeChop::Manual: {
@@ -3872,9 +3884,20 @@ struct Groovebox::Impl {
         se.slot = slot;
         se.smp = smp;
         se.sel = 0;
+        // Un pad que no es corte devuelve el troceo global que el usuario tenia antes de entrar en TRIM
+        const auto leaveTrim = [this] {
+            se.trimOk = false;
+            if (se.hasSaved) {
+                se.chop = se.savedChop;
+                se.hasSaved = false;
+            } else if (se.chop == SeChop::Trim) {
+                se.chop = SeChop::Equal;
+            }
+        };
         if (!smp || smp->frames() == 0) {
             se.smp = nullptr;
             se.start = se.end = se.cursor = 0;
+            leaveTrim();
             seRecomputeLocked(true);
             return;
         }
@@ -3887,7 +3910,39 @@ struct Groovebox::Impl {
             se.end = fr;
         }
         se.cursor = se.start;
+        if (se.start > 0 || se.end < fr) {  // el pad ya es un corte: se ajusta, no se vuelve a trocear
+            se.trimOk = true;
+            if (!se.hasSaved) {
+                se.savedChop = se.chop == SeChop::Trim ? SeChop::Equal : se.chop;
+                se.hasSaved = true;
+            }
+            se.chop = SeChop::Trim;
+        } else {
+            leaveTrim();
+        }
         seRecomputeLocked(true);
+    }
+    // Otros pads (cualquier banco) que comparten el MISMO Sample y son un corte (sub-rango): slot y region.
+    struct SeNb {
+        int slot = 0;
+        std::int64_t a = 0, b = 0;
+    };
+    std::vector<SeNb> seNeighborsLocked() const {
+        std::vector<SeNb> v;
+        if (!se.smp) return v;
+        const std::int64_t fr = seFramesLocked();
+        std::lock_guard<std::mutex> lk(smpMu);
+        for (int s = 0; s < kSlots; ++s) {
+            if (s == se.slot || samples[static_cast<size_t>(s)] != se.smp) continue;
+            const PadParams& q = padParams[static_cast<size_t>(s)];
+            SeNb n;
+            n.slot = s;
+            n.a = q.sampleStart;
+            n.b = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, fr) : fr;
+            if (n.a >= n.b || (n.a == 0 && n.b >= fr)) continue;  // vacio o region completa: no es un corte
+            v.push_back(n);
+        }
+        return v;
     }
     void seToManualLocked() {
         if (seFreeFormLocked()) return;  // MANUAL y LIVE ya admiten edicion a mano
@@ -3915,9 +3970,21 @@ struct Groovebox::Impl {
         seSyncLocked();
         if (!se.smp) return;
         f = std::min(std::max<std::int64_t>(f, 0), se.end - 1);
+        // LINK (TRIM): el final de los vecinos adyacentes (su fin == mi inicio, +-1 frame) sigue a mi inicio y no cruza
+        // el inicio de ese vecino
+        std::vector<int> linked;
+        if (se.chop == SeChop::Trim && se.link) {
+            for (const SeNb& n : seNeighborsLocked())
+                if (std::llabs(n.b - se.start) <= 1) {
+                    linked.push_back(n.slot);
+                    f = std::max(f, n.a + 1);
+                }
+            f = std::min(f, se.end - 1);
+        }
         if (f == se.start) return;
         se.start = f;
         sePushRegionLocked();
+        for (int s : linked) editPad(s, [&](PadParams& q) { q.sampleEnd = static_cast<std::uint32_t>(f); });
         if (seFreeFormLocked()) {
             const bool live = se.chop == SeChop::Live && se.slicePad.size() == se.slices.size();
             std::vector<std::uint32_t> v(1, static_cast<std::uint32_t>(f));
@@ -3938,9 +4005,21 @@ struct Groovebox::Impl {
         seSyncLocked();
         if (!se.smp) return;
         f = std::min(std::max<std::int64_t>(f, se.start + 1), seFramesLocked());
+        // LINK (TRIM): el inicio de los vecinos adyacentes (su inicio == mi final, +-1 frame) sigue a mi final y no cruza
+        // el final de ese vecino
+        std::vector<int> linked;
+        if (se.chop == SeChop::Trim && se.link) {
+            for (const SeNb& n : seNeighborsLocked())
+                if (std::llabs(n.a - se.end) <= 1) {
+                    linked.push_back(n.slot);
+                    f = std::min(f, n.b - 1);
+                }
+            f = std::max(f, se.start + 1);
+        }
         if (f == se.end) return;
         se.end = f;
         sePushRegionLocked();
+        for (int s : linked) editPad(s, [&](PadParams& q) { q.sampleStart = static_cast<std::uint32_t>(f); });
         if (seFreeFormLocked()) {
             while (se.slices.size() > 1 && static_cast<std::int64_t>(se.slices.back()) >= f) {
                 se.slices.pop_back();
@@ -4027,7 +4106,7 @@ struct Groovebox::Impl {
     }
     void seAddLocked(std::int64_t f) {
         seSyncLocked();
-        if (!se.smp) return;
+        if (!se.smp || se.chop == SeChop::Trim) return;  // TRIM no trocea (para cortar, cambiar el chop)
         if (f <= se.start || f >= se.end) {
             say("OUT OF REGION");
             return;
@@ -4314,7 +4393,7 @@ struct Groovebox::Impl {
     }
     void seRemoveLocked(int i) {
         seSyncLocked();
-        if (!se.smp || i <= 0 || i >= static_cast<int>(se.slices.size())) return;  // el corte 0 (start) no se quita
+        if (!se.smp || se.chop == SeChop::Trim || i <= 0 || i >= static_cast<int>(se.slices.size())) return;  // el corte 0 (start) no se quita
         seToManualLocked();
         se.slices.erase(se.slices.begin() + i);
         if (se.slicePad.size() > static_cast<size_t>(i)) se.slicePad.erase(se.slicePad.begin() + i);
@@ -4344,6 +4423,7 @@ struct Groovebox::Impl {
             seSetStartLocked(f);
             return;
         }
+        if (se.chop == SeChop::Trim) return;
         const std::int64_t lo = static_cast<std::int64_t>(se.slices[static_cast<size_t>(i) - 1]) + 1;
         const std::int64_t hi = (i + 1 < static_cast<int>(se.slices.size()) ? static_cast<std::int64_t>(se.slices[static_cast<size_t>(i) + 1]) : se.end) - 1;
         if (hi < lo) return;
@@ -4353,7 +4433,7 @@ struct Groovebox::Impl {
     }
     void seClearLocked() {
         seSyncLocked();
-        if (!se.smp) return;
+        if (!se.smp || se.chop == SeChop::Trim) return;
         seToManualLocked();
         se.slices.assign(1, static_cast<std::uint32_t>(se.start));
         if (se.chop == SeChop::Live) se.slicePad.assign(1, -1);
@@ -4365,6 +4445,7 @@ struct Groovebox::Impl {
         se.count = std::min(std::max(count, kSeCountMin), kSeCountMax);
         se.sens = std::min(std::max(sens, 0), 100);
         se.bars = std::min(std::max(bars, 1), 16);
+        if (c == SeChop::Trim && !se.trimOk) c = se.chop == SeChop::Trim ? SeChop::Equal : se.chop;  // TRIM solo en un corte
         const bool changed = c != se.chop;
         const bool wasLive = se.chop == SeChop::Live;
         se.chop = c;
@@ -4431,6 +4512,10 @@ struct Groovebox::Impl {
         }
         if (seBusyLocked()) {
             say("BUSY");
+            return;
+        }
+        if (se.chop == SeChop::Trim) {
+            say("TRIM: CHANGE CHOP");
             return;
         }
         se.amodeNew = newMode;
@@ -4505,6 +4590,10 @@ struct Groovebox::Impl {
         }
         std::string text;
         if (kind == 5) {
+            if (se.chop == SeChop::Trim) {
+                say("TRIM: CHANGE CHOP");
+                return;
+            }
             const bool live = se.chop == SeChop::Live;
             if (live && seLiveCountLocked() == 0) {
                 say("NO MARKERS");
@@ -4763,6 +4852,7 @@ struct Groovebox::Impl {
     void sampleFields(std::vector<Field>& f) {
         seSyncLocked();
         const bool has = se.smp != nullptr;
+        const bool trim = se.chop == SeChop::Trim;  // los campos de troceo / apply no se muestran en TRIM
         const int sr = has && se.smp->sampleRate > 0 ? se.smp->sampleRate : 1;
         auto secs = [&](std::int64_t fr) { return has ? fmt("%.3f", static_cast<double>(fr) / sr) : std::string("-"); };
         {
@@ -4801,14 +4891,29 @@ struct Groovebox::Impl {
             f.push_back(std::move(x));
         }
         {
-            static const char* const n[5] = {"EQUAL", "TRANS", "BPM", "MANUAL", "LIVE"};
+            // Lista de valores: TRIM (primero) solo si el pad es un corte; el resto como siempre
+            static const char* const n[6] = {"EQUAL", "TRANS", "BPM", "MANUAL", "LIVE", "TRIM"};
             Field x = mk("chop", "Chop", n[static_cast<int>(se.chop)]);
             x.adjust = [this](int d, Gran g) {
-                const int i = std::min(std::max(static_cast<int>(se.chop) + enumStep(d, g), 0), 4);
-                seSetChopLocked(static_cast<SeChop>(i), se.count, se.sens, se.bars);
+                const int base = se.trimOk ? 0 : 1;  // posicion 0 = TRIM, 1.. = EQUAL..LIVE
+                const int cur = se.chop == SeChop::Trim ? 0 : static_cast<int>(se.chop) + 1;
+                const int i = std::min(std::max(cur + enumStep(d, g), base), 5);
+                seSetChopLocked(i == 0 ? SeChop::Trim : static_cast<SeChop>(i - 1), se.count, se.sens, se.bars);
             };
-            x.setDefault = [this] { seSetChopLocked(SeChop::Equal, se.count, se.sens, se.bars); };
-            x.norm = [this](double v) { seSetChopLocked(static_cast<SeChop>(std::min(4, static_cast<int>(v * 5))), se.count, se.sens, se.bars); };
+            x.setDefault = [this] { seSetChopLocked(se.trimOk ? SeChop::Trim : SeChop::Equal, se.count, se.sens, se.bars); };
+            x.norm = [this](double v) {
+                const int base = se.trimOk ? 0 : 1;
+                const int i = base + std::min(5 - base, static_cast<int>(v * (6 - base)));
+                seSetChopLocked(i == 0 ? SeChop::Trim : static_cast<SeChop>(i - 1), se.count, se.sens, se.bars);
+            };
+            f.push_back(std::move(x));
+        }
+        if (trim) {  // LINK: mover un borde arrastra el borde adyacente del pad vecino
+            Field x = mk("link", "Link", se.link ? "ON" : "OFF");
+            x.adjust = [this](int d, Gran) { se.link = d > 0; };
+            x.setDefault = [this] { se.link = true; };
+            x.norm = [this](double v) { se.link = v >= 0.5; };
+            x.enter = [this] { se.link = !se.link; };
             f.push_back(std::move(x));
         }
         if (se.chop == SeChop::Live || se.chop == SeChop::Manual) {  // solo en LIVE / MANUAL: ajuste de cada golpe al transitorio
@@ -4827,29 +4932,29 @@ struct Groovebox::Impl {
             x.enter = [this] { se.thru = !se.thru; };
             f.push_back(std::move(x));
         }
-        {
-            Field x = mk("count", "Count", std::to_string(se.count));
+        if (!trim) {
+            Field x = mk("count","Count", std::to_string(se.count));
             x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count + d * pick(g, 1, 1, 4), se.sens, se.bars); };
             x.setDefault = [this] { seSetChopLocked(se.chop, 8, se.sens, se.bars); };
             x.norm = [this](double v) { seSetChopLocked(se.chop, kSeCountMin + static_cast<int>(v * (kSeCountMax - kSeCountMin)), se.sens, se.bars); };
             f.push_back(std::move(x));
         }
-        {
-            Field x = mk("sens", "Sens", std::to_string(se.sens) + "%");
+        if (!trim) {
+            Field x = mk("sens","Sens", std::to_string(se.sens) + "%");
             x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count, se.sens + d * pick(g, 5, 1, 25), se.bars); };
             x.setDefault = [this] { seSetChopLocked(se.chop, se.count, 50, se.bars); };
             x.norm = [this](double v) { seSetChopLocked(se.chop, se.count, static_cast<int>(std::lround(v * 100.0)), se.bars); };
             f.push_back(std::move(x));
         }
-        {
-            Field x = mk("bars", "Bars", std::to_string(se.bars));
+        if (!trim) {
+            Field x = mk("bars","Bars", std::to_string(se.bars));
             x.adjust = [this](int d, Gran g) { seSetChopLocked(se.chop, se.count, se.sens, se.bars + d * pick(g, 1, 1, 4)); };
             x.setDefault = [this] { seSetChopLocked(se.chop, se.count, se.sens, 1); };
             x.norm = [this](double v) { seSetChopLocked(se.chop, se.count, se.sens, 1 + static_cast<int>(v * 16)); };
             f.push_back(std::move(x));
         }
-        {  // MANUAL: el jog mueve el cursor y pulsar el jog corta ahi (SHIFT + pulsar quita el corte mas cercano);
-           // el resto: el jog elige el slice
+        if (!trim) {  // MANUAL: el jog mueve el cursor y pulsar el jog corta ahi (SHIFT + pulsar quita el corte mas cercano);
+                      // el resto: el jog elige el slice
             Field x = mk("slice", "Slice", has && !se.slices.empty() ? std::to_string(se.sel + 1) + "/" + std::to_string(se.slices.size()) : std::string("-"));
             x.adjust = [this](int d, Gran g) {
                 if (seFreeFormLocked()) seSetCursorLocked(se.cursor + d * seStep(g));
@@ -4866,20 +4971,20 @@ struct Groovebox::Impl {
             x.norm = [this](double v) { seSetZoomIdxLocked(std::min(6, static_cast<int>(v * 7))); };
             f.push_back(std::move(x));
         }
-        {
+        if (!trim) {
             Field x = mk("dest", "Dest", slotLabel(seDestLocked()));
             x.adjust = [this](int d, Gran g) { se.destSlot = std::min(std::max(seDestLocked() + d * pick(g, 1, 1, 16), 0), kSlots - 1); };
             x.setDefault = [this] { se.destSlot = -1; };
             f.push_back(std::move(x));
         }
-        {
-            Field x = mk("amode", "AMode", se.amodeNew ? "NEW" : "PADS");
+        if (!trim) {
+            Field x = mk("amode","AMode", se.amodeNew ? "NEW" : "PADS");
             x.adjust = [this](int d, Gran) { se.amodeNew = d > 0; };
             x.setDefault = [this] { se.amodeNew = false; };
             x.norm = [this](double v) { se.amodeNew = v >= 0.5; };
             f.push_back(std::move(x));
         }
-        {  // apply: ON = los trozos se cortan entre si (grupo de choke compartido + MONO), OFF = se pisan (POLY del origen)
+        if (!trim) {  // apply: ON = los trozos se cortan entre si (grupo de choke compartido + MONO), OFF = se pisan (POLY del origen)
             Field x = mk("choke", "Choke", se.choke ? "ON" : "OFF");
             x.adjust = [this](int d, Gran) { se.choke = d > 0; };
             x.setDefault = [this] { se.choke = true; };
@@ -4887,8 +4992,8 @@ struct Groovebox::Impl {
             x.enter = [this] { se.choke = !se.choke; };
             f.push_back(std::move(x));
         }
-        {
-            Field x = mk("apply", "Apply", seBusyLocked() ? "WORKING..." : "JOG=APPLY");
+        if (!trim) {
+            Field x = mk("apply","Apply", seBusyLocked() ? "WORKING..." : "JOG=APPLY");
             x.enter = [this] { seAskLocked(5); };
             f.push_back(std::move(x));
         }
@@ -4935,6 +5040,11 @@ struct Groovebox::Impl {
         o.playhead = seLivePlayheadLocked();  // PLAY de la pagina SAMPLE: vale en cualquier troceo
         o.livePlaying = o.playhead >= 0;
         o.liveUndo = !se.liveHist.empty();
+        o.trim = se.chop == SeChop::Trim;
+        o.trimAvail = se.trimOk;
+        o.link = se.link;
+        if (o.trim)
+            for (const SeNb& n : seNeighborsLocked()) o.neighbors.push_back({n.slot, n.a});
         if (se.chop == SeChop::Live) {
             o.slicePad = se.slicePad;
             o.liveCount = seLiveCountLocked();
@@ -4970,8 +5080,15 @@ struct Groovebox::Impl {
         m.seEndRight = s.end > vs + vl;
         if (inView(s.cursor)) m.seCursorPx = col(s.cursor);
         m.seLive = s.live;
+        m.seTrim = s.trim;
+        for (const auto& n : s.nb)
+            if (inView(n.second)) {
+                m.seNbPx.push_back(col(n.second));
+                m.seNbNo.push_back(n.first / kPadsPerBank == s.slot / kPadsPerBank ? n.first % kPadsPerBank + 1 : 0);
+            }
         const bool padsOk = s.live && s.slicePad.size() == s.slices.size();
         for (size_t i = 0; i < s.slices.size(); ++i) {
+            if (s.trim) break;  // TRIM: el unico "corte" es el inicio de la region (ya lo marca el corchete)
             if (padsOk && s.slicePad[i] >= 0) ++m.seLiveCount;
             if (!inView(s.slices[i])) continue;
             if (padsOk && s.slicePad[i] < 0) continue;  // LIVE: start sin pad no es un marcador (lo dibujan los corchetes)
@@ -6467,6 +6584,11 @@ struct Groovebox::Impl {
             ps.se.slices = se.slices;
             ps.se.sel = se.sel;
             ps.se.live = se.chop == SeChop::Live;
+            ps.se.trim = se.chop == SeChop::Trim;
+            ps.se.slot = se.slot;
+            ps.se.nb.clear();
+            if (ps.se.trim)
+                for (const SeNb& n : seNeighborsLocked()) ps.se.nb.emplace_back(n.slot, n.a);
             ps.se.slicePad = ps.se.live ? se.slicePad : std::vector<int>();
             ps.se.hue = se.slot >= 0 ? hueAt(se.slot) : Rgb{};
         }
@@ -8692,6 +8814,10 @@ void Groovebox::sampleSetChoke(bool on) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->se.choke = on;
 }
+void Groovebox::sampleSetLink(bool on) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->se.link = on;
+}
 void Groovebox::setPreviewLatencyMs(double ms) { p_->liveLatMs = ms; }
 void Groovebox::setOutputLatencyMs(double ms) {
     p_->latency = ms;
@@ -9354,6 +9480,7 @@ bool Groovebox::sampleChop(const std::string& mode, int count, float sens, int b
     else if (mode == "bpm") c = SeChop::Bpm;
     else if (mode == "manual") c = SeChop::Manual;
     else if (mode == "live") c = SeChop::Live;
+    else if (mode == "trim") c = SeChop::Trim;
     else return false;
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->seSetChopLocked(c, count, static_cast<int>(std::lround(sens)), bars);

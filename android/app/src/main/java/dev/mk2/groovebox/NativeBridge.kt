@@ -127,7 +127,7 @@ object NativeBridge {
     external fun sliceMove(index: Int, frame: Int)
     /** Deja solo el corte de start. */
     external fun sliceClear()
-    /** [mode] = "equal" | "trans" | "bpm" | "manual" | "live";[count] 2..64, [sens] 0..100 (%), [bars] 1..16. */
+    /** [mode] = "equal" | "trans" | "bpm" | "manual" | "live" | "trim" (solo si el pad es un corte: sampleEdit.trimAvail);[count] 2..64, [sens] 0..100 (%), [bars] 1..16. */
     external fun sampleChop(mode: String, count: Int, sens: Float, bars: Int)
     external fun sampleSelectSlice(index: Int)
     external fun sampleSetCursor(frame: Int)
@@ -149,6 +149,8 @@ object NativeBridge {
     /** MANUAL / LIVE: true = THRU (pad parado = play desde su region hasta end), false = SLICE (solo su region). */
     external fun sampleSetThru(on: Boolean)
     external fun sampleSetChoke(on: Boolean)
+    /** TRIM (sampleEdit.trim): true = mover start/end del pad arrastra el borde adyacente de los pads vecinos (por defecto true). */
+    external fun sampleSetLink(on: Boolean)
     /** Como sampleAudition pero solo esa region, sin play-through (en LIVE index = pad 0..15). */
     external fun sampleAuditionSlice(index: Int)
     /** Picos absolutos 0..1 por bucket de [fromFrame, toFrame); array vacio si no hay sample o el rango es nulo. */

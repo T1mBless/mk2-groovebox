@@ -174,7 +174,7 @@ struct SampleEditStatus {
     std::vector<std::uint32_t> slices;   // puntos de corte (frames), ordenados; el primero es start
     int sel = 0;                         // slice seleccionado
     std::int64_t cursor = 0;
-    std::string chop = "equal";          // "equal" | "trans" | "bpm" | "manual" | "live"
+    std::string chop = "equal";          // "equal" | "trans" | "bpm" | "manual" | "live" | "trim"
     int count = 8, sens = 50, bars = 1;  // count 2..64, sens 0..100 %, bars 1..16
     double bpm = 0.0;                    // acidBpm del sample o, si no hay, el de la region como bars compases de 4/4
     int zoom = 1;                        // 1, 2, 4 ... 64
@@ -192,6 +192,15 @@ struct SampleEditStatus {
     bool livePlaying = false;            // suena la preescucha LIVE
     std::int64_t playhead = -1;          // cabezal de la preescucha, en frames del sample (-1 = parada)
     bool liveUndo = false;               // hay un marcador que deshacer
+    // TRIM (chop == "trim"): el pad ya es un corte de un Sample compartido; start/end = su region, `slices` = solo [start],
+    // y los campos de troceo / apply no existen. trimAvail = se puede volver a TRIM desde otro chop. link = mover un
+    // borde mueve el borde adyacente del vecino. neighbors = otros pads (slot absoluto) con el mismo Sample y su inicio.
+    bool trim = false, trimAvail = false, link = true;
+    struct Neighbor {
+        int slot = 0;
+        std::int64_t frame = 0;
+    };
+    std::vector<Neighbor> neighbors;
 };
 
 // Entrada de audio elegible (la lista la da el anfitrion). id 0 = la de por defecto; es el valor de
@@ -642,7 +651,7 @@ public:
     void sliceRemove(int index);
     void sliceMove(int index, std::int64_t frame);
     void sliceClear();                       // deja solo el corte de start (modo manual)
-    // mode: "equal" | "trans" | "bpm" | "manual" (false si no existe). count 2..64, sens 0..100, bars 1..16.
+    // mode: "equal" | "trans" | "bpm" | "manual" | "live" | "trim" (false si no existe). count 2..64, sens 0..100, bars 1..16.
     bool sampleChop(const std::string& mode, int count, float sens, int bars);
     void sampleSelectSlice(int index);       // tambien mueve el cursor al inicio del slice
     void sampleSetCursor(std::int64_t frame);
@@ -671,6 +680,10 @@ public:
     //   sampleSetChoke: campo `choke` (apply): true = los pads que reciben los cortes comparten un grupo de choke libre
     //                   (o el del pad de origen) y van en MONO, asi un trozo corta al anterior; false = POLY sin choke.
     void sampleSetChoke(bool on);
+    //   sampleSetLink: campo `link` (solo en TRIM): true (por defecto) = mover start / end del pad mueve tambien el borde
+    //                  adyacente de los pads vecinos que comparten su Sample (end de este == start del vecino, +-1 frame).
+    //                  sampleChop("trim", ...) entra en TRIM (solo si el pad es un corte; si no se ignora).
+    void sampleSetLink(bool on);
     void sampleAuditionSlice(int index);
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
