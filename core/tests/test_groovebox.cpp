@@ -11082,6 +11082,242 @@ TEST(m8b_project_v7_saves_the_full_params_and_old_projects_load_with_the_default
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Cambio de secuencia (NEXT SEQ) por el flujo real del MK2: botones, pads y reloj del host.
+namespace {
+
+struct SwLog {
+    long long abs;
+    Engine::HookKind kind;
+    int slot;
+};
+
+// Rig con registro de golpes por muestra absoluta. `now()` es la muestra donde empieza el proximo bloque.
+struct SwRig {
+    explicit SwRig(double bpm = 110.0, double latMs = 10.0) : bpm(bpm) {
+        r.gb.loadTestKit(0);
+        r.gb.engine().setHook(&SwRig::hook, this);
+        r.gb.engine().setLatencyCompensationMs(latMs);
+        r.attach();
+        r.gb.setBpm(bpm);
+        r.render(2);
+        blocks = 2;
+        r.gb.seqSetLength(1);
+        r.render(1);
+        ++blocks;
+        // Secuencia A (0): slot 0 en el tick 0 y slot 1 en el ultimo 1/16. B (1): slot 2 y slot 3.
+        r.gb.seqSelect(1);
+        blk(2);
+        r.gb.seqSetLength(1);
+        blk(1);
+        r.gb.eventAdd(2, 0, 100, 0);
+        r.gb.eventAdd(3, kTicksPerBar - 240, 100, 0);
+        blk(2);
+        r.gb.seqSelect(0);
+        blk(2);
+        r.gb.eventAdd(0, 0, 100, 0);
+        r.gb.eventAdd(1, kTicksPerBar - 240, 100, 0);
+        blk(2);
+        log.clear();
+    }
+    static void hook(void* ctx, int off, Engine::HookKind k, int slot, int) {
+        auto* s = static_cast<SwRig*>(ctx);
+        s->log.push_back({s->blocks * kBlock + off, k, slot});
+    }
+    long long now() const { return blocks * kBlock; }
+    void blk(int n = 1) {
+        for (int i = 0; i < n; ++i) {
+            r.render(1);
+            ++blocks;
+        }
+    }
+    double loopSamples() const { return 11520000.0 / bpm; }
+    // Pulsa un boton y deja que el motor lo procese.
+    void press(Button b) {
+        r.press(b);
+        blk(1);
+    }
+    // Entra en NEXT SEQ, encola la secuencia `seq` con su pad y vuelve a MAIN (para que los pads toquen).
+    void queueSeq(int seq) {
+        modePad(r, 11);
+        r.padHit(seq, 100);
+        blk(1);
+        r.press(Button::MAIN);
+        blk(1);
+    }
+    // Arranca el transporte: devuelve la muestra del tick 0.
+    long long startPlay() {
+        r.press(Button::PLAY);
+        const long long p = now();
+        blk(1);
+        return p;
+    }
+    // Golpe fisico en la muestra S (el instante del evento), que llega al motor en el primer bloque que empieza en
+    // o despues de S + delay.
+    void hitAt(long long S, int pad, int delay = 0) {
+        while (now() < S + delay) blk(1);
+        const long long d = now() - S;
+        r.samples -= d;
+        r.padHit(pad, 100);
+        r.samples += d;
+    }
+    std::vector<long long> frames(int slot) const {
+        std::vector<long long> v;
+        for (const auto& h : log)
+            if (h.kind == Engine::HookKind::NoteOn && h.slot == slot) v.push_back(h.abs);
+        return v;
+    }
+    void dump(const char* tag, long long p) const {
+        std::printf("  [%s] P=%lld L=%.1f:", tag, p, loopSamples());
+        for (const auto& h : log)
+            if (h.kind == Engine::HookKind::NoteOn) std::printf(" s%d@%lld", h.slot, h.abs - p);
+        std::printf("\n");
+    }
+    Rig r;
+    double bpm;
+    long long blocks = 0;
+    std::vector<SwLog> log;
+};
+
+}  // namespace
+
+// Reproduccion NEXT SEQ sin grabar: el golpe del tick 0 de B suena en la primera pasada tras el cambio, a cualquier tempo
+// (con el bucle no entero en muestras el cambio deja un resto fraccionario de ticks y resyncCursor se saltaba el tick 0).
+TEST(next_seq_via_pads_plays_tick_0_of_the_new_sequence_on_its_first_pass) {
+    for (double bpm : {110.0, 97.0, 133.3, 120.0}) {
+        SwRig s(bpm);
+        const long long p = s.startPlay();
+        s.blk(20);
+        s.queueSeq(1);
+        s.blk(static_cast<int>(s.loopSamples() * 2.2 / kBlock));
+        const long long L = static_cast<long long>(s.loopSamples());
+        const auto a0 = s.frames(0), a1 = s.frames(1), b2 = s.frames(2), b3 = s.frames(3);
+        CHECK_EQ(a0.size(), static_cast<size_t>(1));  // A suena una sola vez (no se repite al cambiar)
+        CHECK_EQ(a1.size(), static_cast<size_t>(1));
+        CHECK(b2.size() >= 2);                         // tick 0 de B: en el cambio y en la segunda pasada
+        CHECK(b3.size() >= 1);
+        if (!b2.empty()) CHECK(std::llabs(b2[0] - (p + L)) <= 2);  // exactamente en el cambio
+        if (b2.size() >= 2) CHECK(std::llabs(b2[1] - (p + 2 * L)) <= 3);
+        if (!b3.empty()) CHECK(std::llabs(b3[0] - (p + L + L * 15 / 16)) <= 3);
+    }
+}
+
+// Mismo cambio con el modo SONG: A, B.
+TEST(song_mode_change_plays_tick_0_of_the_next_step_on_its_first_pass) {
+    SwRig s(110.0);
+    s.r.gb.songInsert(0, 0, 1);
+    s.r.gb.songInsert(1, 1, 1);
+    s.r.gb.songSetMode(true);
+    s.blk(2);
+    const long long p = s.startPlay();
+    s.blk(static_cast<int>(s.loopSamples() * 1.6 / kBlock));
+    const long long L = static_cast<long long>(s.loopSamples());
+    const auto b2 = s.frames(2);
+    CHECK_EQ(s.frames(0).size(), static_cast<size_t>(1));
+    CHECK(!b2.empty());
+    if (!b2.empty()) CHECK(std::llabs(b2[0] - (p + L)) <= 2);
+}
+
+namespace {
+// Graba (REC o OVERDUB, con o sin cuenta previa), encola B con NEXT SEQ y golpea el pad 5 `hitOff` muestras alrededor del
+// cambio (el golpe llega al motor `delay` muestras despues).
+void recAcrossCheck(bool useRec, bool countIn, bool quant, double lat, long long hitOff, int delay) {
+    SwRig s(110.0, lat);
+    s.r.gb.engine().setMetronome(ClickMode::Off, countIn);
+    s.blk(1);
+    if (quant) {
+        s.r.press(Button::QUANTIZE);
+        s.blk(1);
+    }
+    long long p;
+    if (useRec) {
+        s.r.press(Button::RECORD);
+        s.blk(1);
+        p = s.startPlay();
+        if (countIn) {
+            CHECK(s.r.gb.status().transport == Transport::CountIn);
+            p += static_cast<long long>(s.loopSamples());
+        }
+    } else {
+        p = s.startPlay();
+        s.blk(5);
+        s.r.press(Button::OVERDUB);
+        s.blk(1);
+    }
+    while (s.now() < p + 3000) s.blk(1);
+    s.queueSeq(1);
+    const long long change = p + static_cast<long long>(s.loopSamples());
+    s.hitAt(change + hitOff, 5, delay);
+    s.blk(static_cast<int>(s.loopSamples() * 0.5 / kBlock));
+    const auto st = s.r.gb.engine().snapshotStatus();
+    const auto a = readRangeOf(s.r, 0);
+    const auto b = readRangeOf(s.r, 1);
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "rec=%d count=%d q=%d lat=%.0f off=%lld delay=%d", useRec, countIn, quant, lat, hitOff, delay);
+    int inA = 0, inB = 0;
+    std::uint32_t tickB = 99999;
+    for (const auto& e : a)
+        if (e.slot == 5) ++inA;
+    for (const auto& e : b)
+        if (e.slot == 5) {
+            ++inB;
+            tickB = e.tick;
+        }
+    if (inA != 0 || inB != 1 || b.size() != 3 || a.size() != 2) std::fprintf(stderr, "  caso: %s (A=%zu B=%zu s5 en A=%d en B=%d)\n", tag, a.size(), b.size(), inA, inB);
+    CHECK_EQ(inA, 0);
+    CHECK_EQ(inB, 1);
+    CHECK_EQ(a.size(), static_cast<size_t>(2));  // A intacta
+    CHECK_EQ(b.size(), static_cast<size_t>(3));  // B conserva sus 2 golpes y suma el nuevo
+    if (hitOff <= 500) CHECK(tickB <= 5u);       // alrededor del cambio: tick 0 de B
+    else CHECK(tickB < 240u);                    // poco despues: aun en el primer 1/16 de B
+    if (quant) CHECK_EQ(tickB, 0u);
+    CHECK_EQ(st.curSeq, 1);
+    CHECK(st.transport == Transport::Recording);  // el cambio no desarma la grabacion
+    CHECK(st.recordArmed);
+}
+}  // namespace
+
+TEST(recording_across_next_seq_keeps_hits_around_the_change_in_the_new_sequence) {
+    const bool modes[3][2] = {{false, false}, {true, false}, {true, true}};  // OVERDUB; REC sin cuenta; REC con cuenta previa
+    for (const auto& m : modes)
+        for (bool quant : {false, true})
+            for (double lat : {10.0, 25.0})
+                for (long long off : {-3000LL, -500LL, -100LL, 100LL, 500LL, 3000LL})
+                    for (int delay : {0, 1000}) recAcrossCheck(m[0], m[1], quant, lat, off, delay);
+}
+
+// REC no enciende el LED de OVERDUB (el motor siempre suma, pero el LED refleja que boton armo la toma).
+TEST(rec_button_does_not_light_the_overdub_led_but_overdub_does) {
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        CHECK(r.attach());
+        r.press(Button::PLAY);
+        r.render(4);
+        r.press(Button::RECORD);  // en marcha: entra a grabar
+        r.render(4);
+        r.advanceMs(300);
+        r.gb.pumpUi();
+        CHECK(r.gb.status().transport == Transport::Recording);
+        CHECK_EQ(r.lastLed(static_cast<int>(Button::RECORD)), 2);
+        CHECK_EQ(r.lastLed(static_cast<int>(Button::OVERDUB)), 1);
+    }
+    {
+        Rig r;
+        r.gb.loadTestKit(0);
+        CHECK(r.attach());
+        r.press(Button::PLAY);
+        r.render(4);
+        r.press(Button::OVERDUB);
+        r.render(4);
+        r.advanceMs(300);
+        r.gb.pumpUi();
+        CHECK(r.gb.status().transport == Transport::Recording);
+        CHECK_EQ(r.lastLed(static_cast<int>(Button::OVERDUB)), 2);
+    }
+}
+
 // ---------------------------------------------------------------------------
 int main() {
 #ifdef _MSC_VER

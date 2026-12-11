@@ -1223,6 +1223,9 @@ void Engine::onLoopEnd() {
             }
         }
         switchSeq(target);
+        // El bucle acaba de envolver: los eventos de la nueva secuencia desde el tick 0 ya vencen (tickPos_ puede traer un
+        // resto fraccionario de ticks del cambio de bloque; resyncCursor lo trata como salto y se saltaria el tick 0).
+        nextIdx_ = 0;
         if (state_ == Transport::Playing || state_ == Transport::Recording) {
             for (int k = 0; k < nMoved; ++k) {
                 const SeqEvent& e = moved[k];
@@ -1755,7 +1758,7 @@ void Engine::padDownNow(const BlockCmd& bc) {
         downT_[slot] = static_cast<double>(samplesDone_) + bc.offF;
         // Golpe en los ultimos kPreRollMs antes de un cambio de secuencia: se marca para pasarlo a la nueva (onLoopEnd).
         const double L = static_cast<double>(loopTicks());
-        if (raw >= L - preRollTicks() && raw < L && loopEndTarget() >= 0) {
+        if (raw + latTicks >= L - preRollTicks() && raw < L && loopEndTarget() >= 0) {  // ventana FISICA, como el inicio
             swMark_[slot] = true;
             swTick_[slot] = tick;
             swPass_[slot] = pass_;

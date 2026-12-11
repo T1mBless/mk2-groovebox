@@ -639,6 +639,7 @@ int applyMix(Engine& e, const MixCtl& m) {
 // Estado de los controles del Engine. Protegido por Impl::ctlMu.
 struct Ctl {
     bool armed = false;
+    bool overdubMode = false;  // la grabacion en curso se armo con OVERDUB (solo para el LED); REC la apaga
     bool userStopped = false;  // el último STOP dejó el transporte parado
     // Espejo de los niveles de undo/redo para el mensaje "UNDO n/16" (el Engine los publica desde el
     // hilo de audio; aqui se anticipan las pulsaciones que aun no ha procesado).
@@ -792,7 +793,7 @@ struct PageSnap {
     int selectedSlot = 0, levelsSlot = 0, palette = 0;
     StripMode strip = StripMode::Tune;
     int recThreshDb = -24, recDevIdx = 0;
-    bool levels16 = false, tuneHeld = false, copyHeld = false;
+    bool levels16 = false, tuneHeld = false, copyHeld = false, overdub = false;
     Levels16Type lv16 = Levels16Type::Vel;
     int scaleLen = 12;  // notas de la escala (los pads raiz son k % scaleLen == 0)
     std::array<bool, kSlots> muted{}, noteOn{}, solo{};
@@ -1176,6 +1177,7 @@ struct Groovebox::Impl {
     }
     void doRecord() {
         ctl.armed = !ctl.armed;
+        ctl.overdubMode = false;
         engine.setRecordArmed(ctl.armed);
         say(ctl.armed ? "REC ARMED" : "REC OFF");
     }
@@ -6004,6 +6006,7 @@ struct Groovebox::Impl {
                     say("PLAY FIRST");
                 } else {  // armar en marcha entra al instante en grabacion (sin cuenta previa)
                     ctl.armed = !(st.transport == Transport::Recording);
+                    ctl.overdubMode = ctl.armed;
                     engine.setRecordArmed(ctl.armed);
                     say(ctl.armed ? "OVERDUB" : "OVERDUB OFF");
                 }
@@ -6400,6 +6403,7 @@ struct Groovebox::Impl {
         ps.lv16 = ctl.lv16;
         ps.scaleLen = scaleLength(ctl.scale);
         ps.tuneHeld = ctl.tuneHeld;
+        ps.overdub = ctl.overdubMode;
         ps.copyHeld = ctl.copyHeld;
         ps.about = ctl.aboutOpen;
         ps.recThreshDb = ctl.rp.threshDb;
@@ -6685,7 +6689,7 @@ struct Groovebox::Impl {
                 else if (rs == RecState::Recording) recLed = 2;
             }
             put(Button::RECORD, recLed);
-            put(Button::OVERDUB, saver ? 0 : (est.transport == Transport::Recording ? 2 : dim));
+            put(Button::OVERDUB, saver ? 0 : (est.transport == Transport::Recording && ps.overdub ? 2 : dim));  // REC no enciende OVERDUB
             lit(Button::ERASE, est.eraseHeld);
             // UNDO: apagado sin nada que deshacer; con algo, tenue (siempre visible aun con reposo APAGADO, como antes) y pleno al pulsar
             put(Button::UNDO, saver || !est.undoAvailable ? 0 : (held(Button::UNDO) ? 2 : 1));
