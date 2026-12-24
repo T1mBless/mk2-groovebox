@@ -785,12 +785,17 @@ JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileToSlot(JN
     return (g.gb && g.gb->loadFileToSlot(i, n, slot, openSample != JNI_FALSE)) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jint JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileToFreeSlot(JNIEnv* env, jobject, jstring id,
-                                                                              jstring name) {
+JNIEXPORT jint JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileTracked(JNIEnv* env, jobject, jstring id,
+                                                                           jstring name, jint slot) {
     const std::string i = toStd(env, id);
     const std::string n = toStd(env, name);
     std::lock_guard<std::mutex> lk(g.mu);
-    return g.gb ? g.gb->loadFileToFreeSlot(i, n) : -1;
+    return g.gb ? g.gb->loadFileTracked(i, n, slot) : -1;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_loadResult(JNIEnv* env, jobject, jint ticket) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    return toJava(env, g.gb ? g.gb->loadResult(ticket) : std::string("MOTOR NO DISPONIBLE"));
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetFilter(JNIEnv* env, jobject, jstring text) {

@@ -665,6 +665,7 @@ struct Job {
     bool openSample = false;  // LoadSlot: al cargar bien, pasa a la pagina SAMPLE con ese pad
     int maxSeconds = kMaxLoadSeconds;  // LoadSlot: limite de duracion
     bool freeSlot = false;             // LoadSlot: el destino se decide al cargar y nunca pisa un pad ocupado
+    int ticket = 0;                    // LoadSlot: > 0 = alguien espera el resultado (ver loadResult)
     std::uint32_t gen = 0;
     // Edicion de samples (SeApply / SeCrop): el sample, los frames de inicio de los slices y el fin de la region
     std::shared_ptr<const Sample> smp;
@@ -8089,6 +8090,18 @@ struct Groovebox::Impl {
         return -1;
     }
 
+    // Resultados de las ultimas cargas con identificador (ctlMu): "OK" o el motivo del fallo.
+    std::array<std::pair<int, std::string>, 16> loadDone;
+    int loadIssued = 0;
+    void loadDoneLocked(const Job& j, const std::string& result) {
+        if (j.ticket > 0) loadDone[static_cast<size_t>(j.ticket) % loadDone.size()] = {j.ticket, result};
+    }
+    void loadFailed(const Job& j, const std::string& err) {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        loadDoneLocked(j, upperAscii(err));
+        failLocked(err);
+    }
+
     void jobLoadSlot(const Job& j) {
         std::shared_ptr<MediaLibrary> l;
         {
@@ -8096,23 +8109,25 @@ struct Groovebox::Impl {
             l = lib;
         }
         if (!l) {
-            fail("SIN BIBLIOTECA");
+            loadFailed(j, "SIN BIBLIOTECA");
             return;
         }
         std::shared_ptr<const Sample> smp;
         std::string err;
         if (!decodeLibFile(*l, j.id, j.name, smp, err, j.maxSeconds)) {
-            fail(err);
+            loadFailed(j, err.empty() ? std::string("FORMATO NO SOPORTADO") : err);
             return;
         }
         {
             std::lock_guard<std::mutex> lk(ctlMu);
             const int slot = j.freeSlot ? freePadSlotLocked() : j.slot;
             if (slot < 0) {
+                loadDoneLocked(j, "NO EMPTY PAD");
                 failLocked("NO EMPTY PAD");
                 return;
             }
             if (!engine.sampler().setSample(slot, smp)) {
+                loadDoneLocked(j, "COLA LLENA");
                 failLocked("COLA LLENA");
                 return;
             }
@@ -8125,6 +8140,7 @@ struct Groovebox::Impl {
             if (j.freeSlot && slot / kPadsPerBank != bank.load()) setBankLocked(slot / kPadsPerBank);
             ctl.selectedSlot = slot;
             br.error.clear();
+            loadDoneLocked(j, "OK");
             say("LOADED " + slotLabel(slot));
             if (j.play) engine.sampler().noteOn(slot, static_cast<std::uint8_t>(j.vel));  // sin grabar
             if (j.openSample) setModeLocked(Mode::SampleEdit);
@@ -9833,25 +9849,34 @@ int Groovebox::freePadSlot() const {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     return p_->freePadSlotLocked();
 }
-int Groovebox::loadFileToFreeSlot(const std::string& id, const std::string& name) {
+int Groovebox::loadFileTracked(const std::string& id, const std::string& name, int slot) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     Impl& i = *p_;
-    if (!i.lib || id.empty()) return -1;
-    const int slot = i.freePadSlotLocked();
-    if (slot < 0) {
-        i.say("NO EMPTY PAD");
-        return -1;
-    }
+    if (!i.lib || id.empty() || slot >= kSlots) return -1;
     Job j;
+    j.freeSlot = slot < 0;
+    if (j.freeSlot) {
+        slot = i.freePadSlotLocked();
+        if (slot < 0) {
+            i.say("NO EMPTY PAD");
+            return -2;
+        }
+    }
     j.kind = JobKind::LoadSlot;
     j.id = id;
     j.name = name;
     j.slot = slot;
-    j.freeSlot = true;
     j.openSample = true;
     j.maxSeconds = kMaxLoadByIdSeconds;
+    j.ticket = ++i.loadIssued;
     i.post(std::move(j));
-    return slot;
+    return i.loadIssued;
+}
+std::string Groovebox::loadResult(int ticket) const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (ticket <= 0) return {};
+    const auto& e = p_->loadDone[static_cast<size_t>(ticket) % p_->loadDone.size()];
+    return e.first == ticket ? e.second : std::string();
 }
 void Groovebox::browseSetFilter(const std::string& text) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);

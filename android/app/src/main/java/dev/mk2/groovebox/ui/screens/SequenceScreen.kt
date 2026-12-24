@@ -212,9 +212,9 @@ private fun SeqToolbar(
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             LcdText("LEN", Modifier.padding(end = 2.dp), size = 22.sp)
-            LcdChoice("-", false, { val b = (seq.bars - 1).coerceAtLeast(1); ui.cmd { seqSetLength(b) } }, Modifier.width(44.dp), size = 28.sp)
+            LcdChoice("-", false, { val b = LENGTHS.lastOrNull { it < seq.bars } ?: LENGTHS.first(); ui.cmd { seqSetLength(b) } }, Modifier.width(44.dp), size = 28.sp)
             Box(Modifier.width(34.dp), contentAlignment = Alignment.Center) { LcdText("${seq.bars}", size = 28.sp) }
-            LcdChoice("+", false, { val b = (seq.bars + 1).coerceAtMost(MAX_BARS); ui.cmd { seqSetLength(b) } }, Modifier.width(44.dp), size = 28.sp)
+            LcdChoice("+", false, { val b = LENGTHS.firstOrNull { it > seq.bars } ?: LENGTHS.last(); ui.cmd { seqSetLength(b) } }, Modifier.width(44.dp), size = 28.sp)
             LcdText("GRID", Modifier.padding(start = 8.dp, end = 2.dp), size = 22.sp)
             LcdChoice("<", false, { onGrid((gridIdx + 7) % 8) }, Modifier.width(44.dp), size = 28.sp)
             Box(Modifier.width(60.dp), contentAlignment = Alignment.Center) { LcdText(gridLabel(gridIdx), size = 26.sp) }
@@ -238,7 +238,16 @@ private fun SeqToolbar(
             }
             LcdChoice("USADOS", usedView, { onUsedView(true) }, Modifier.width(104.dp), size = 22.sp)
             LcdText("COMPÁS", Modifier.padding(start = 8.dp, end = 4.dp), size = 22.sp)
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Con hasta 32 compases no caben todos: el elegido (tambien con SEGUIR) se mantiene a la vista.
+            val barScroll = rememberScrollState()
+            val density = LocalDensity.current
+            LaunchedEffect(bar, seq.bars, showAll, barScroll.viewportSize) {
+                if (showAll) return@LaunchedEffect
+                val item = with(density) { 56.dp.roundToPx() } // tecla de 52 + separacion de 4
+                val target = bar * item - (barScroll.viewportSize - item) / 2
+                barScroll.animateScrollTo(target.coerceIn(0, barScroll.maxValue))
+            }
+            Row(Modifier.weight(1f).horizontalScroll(barScroll), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (b in 0 until seq.bars) {
                     LcdChoice("${b + 1}", !showAll && b == bar, { onAll(false); onBar(b) }, Modifier.width(52.dp))
                 }
@@ -249,7 +258,8 @@ private fun SeqToolbar(
     }
 }
 
-private const val MAX_BARS = 16
+/** Largos de secuencia que acepta el nucleo (compases). */
+private val LENGTHS = intArrayOf(1, 2, 4, 8, 16, 32)
 
 /** Elegir un pad de cualquier banco para añadir como pista (pestañas A–H locales; no cambia el banco del núcleo). */
 @Composable
@@ -510,8 +520,8 @@ private fun CellsCanvas(
     Canvas(modifier) {
         val cw = size.width / cols
         val lh = size.height / lanes.size
-        val gap = 1.5.dp.toPx()
-        val stroke = if (cw >= 10.dp.toPx()) 1.5.dp.toPx() else 0.8.dp.toPx()
+        val gap = minOf(1.5.dp.toPx(), cw * 0.25f)
+        val stroke = minOf(if (cw >= 10.dp.toPx()) 1.5.dp.toPx() else 0.8.dp.toPx(), cw * 0.2f)
         val absBase = from / stepTicks
         val pv = preview()
         val hasPending = pending.isNotEmpty()

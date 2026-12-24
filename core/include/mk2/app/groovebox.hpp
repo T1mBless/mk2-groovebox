@@ -526,7 +526,11 @@ public:
     // Compartir desde otra app: el pad vacio donde caeria (seleccionado, banco actual, demas bancos; -1 = ninguno) y la
     // carga en el, abriendo SAMPLE. Nunca sobrescribe: el destino se vuelve a elegir al terminar de decodificar.
     int freePadSlot() const;
-    int loadFileToFreeSlot(const std::string& id, const std::string& name);  // pad previsto o -1
+    // Como loadFileToSlot (abre SAMPLE) pero con resultado: devuelve un identificador > 0, -1 (sin biblioteca, id o pad
+    // no validos) o -2 (no quedan pads vacios). slot < 0 = un pad vacio, elegido otra vez al terminar de decodificar.
+    int loadFileTracked(const std::string& id, const std::string& name, int slot);
+    // Resultado de ese identificador: "" mientras no ha terminado, "OK" o el motivo del fallo (se guardan los 16 ultimos).
+    std::string loadResult(int ticket) const;
     void seqSetLength(int bars);                  // 1,2,4,8,16,32 de la activa; solo parado ("STOP FIRST")
     void seqSetName(int index, const std::string& name);
     // Eventos de la secuencia activa con fromTick <= tick < toTick (espera al hilo de audio; false si no responde).

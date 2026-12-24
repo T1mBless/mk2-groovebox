@@ -95,7 +95,8 @@ el pad seleccionado (límite 10 min por esta vía) y pasa a SAMPLE. El estado ("
 descargan). `MainActivity` lo recoge en `onCreate` (solo sin estado guardado y sin venir de recientes) y en `onNewIntent`, y sustituye el
 intent para no atenderlo dos veces. El intent no es de fiar: solo `content://` de otra app; el hilo importador comprueba tipo y tamaño
 (máx. 2 GB; WAV 200 MB, se copia tal cual con la cabecera RIFF/WAVE verificada; el resto se decodifica, máx. 10 min). El archivo va a
-`Samples (app)/compartido/`, espera a que el motor haya restaurado la sesión y llama a `loadFileToFreeSlot` (nunca pisa un pad). El
+`Samples (app)/compartido/`, espera a que el motor haya restaurado la sesión y llama a `loadFileTracked` (nunca pisa un pad). VIDEO y Compartir esperan el resultado de su propia carga (`loadResult`, máx.
+90 s) antes de decir LISTO; un audio sin nombre útil se llama `AUDIO_<fecha>`. El
 progreso se ve en un aviso arriba de la pantalla. No se añaden permisos.
 Máximo 5 minutos (`MAS DE 5 MIN`). `.aif/.aiff` aparecen en la lista pero Android no los decodifica en la mayoría de equipos:
 dará `FORMATO NO SOPORTADO`; conviértelos a WAV. Un archivo que cambia de frecuencia o canales a mitad de la decodificación también

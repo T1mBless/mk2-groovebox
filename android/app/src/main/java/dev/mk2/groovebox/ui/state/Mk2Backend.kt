@@ -104,8 +104,9 @@ interface Mk2Backend {
     fun seqClear(index: Int)
     fun seqFork()
     fun seqDouble()
-    /** Pad vacio donde se cargo (ver [NativeBridge.loadFileToFreeSlot]) o -1. */
-    fun loadFileToFreeSlot(id: String, name: String): Int
+    /** Ver [NativeBridge.loadFileTracked] y [NativeBridge.loadResult]. */
+    fun loadFileTracked(id: String, name: String, slot: Int): Int
+    fun loadResult(ticket: Int): String
     fun seqSetLength(bars: Int)
     /** Bloques de 7 enteros de la secuencia activa: tick, slot, vel, durTicks, tune, cutoff y length. */
     fun seqEvents(fromTick: Int, toTick: Int): IntArray
@@ -247,7 +248,8 @@ object NativeBackend : Mk2Backend {
     override fun seqClear(index: Int) { NativeBridge.seqClear(index) }
     override fun seqFork() { NativeBridge.seqFork() }
     override fun seqDouble() { NativeBridge.seqDouble() }
-    override fun loadFileToFreeSlot(id: String, name: String): Int = NativeBridge.loadFileToFreeSlot(id, name)
+    override fun loadFileTracked(id: String, name: String, slot: Int): Int = NativeBridge.loadFileTracked(id, name, slot)
+    override fun loadResult(ticket: Int): String = NativeBridge.loadResult(ticket)
     override fun seqSetLength(bars: Int) { NativeBridge.seqSetLength(bars) }
     override fun seqEvents(fromTick: Int, toTick: Int): IntArray = NativeBridge.seqEvents(fromTick, toTick)
     override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) { NativeBridge.eventAdd(slot, tick, vel, durTicks) }
@@ -375,7 +377,8 @@ object FakeBackend : Mk2Backend {
     override fun seqClear(index: Int) {}
     override fun seqFork() {}
     override fun seqDouble() {}
-    override fun loadFileToFreeSlot(id: String, name: String): Int = 0
+    override fun loadFileTracked(id: String, name: String, slot: Int): Int = 1
+    override fun loadResult(ticket: Int): String = "OK"
     override fun seqSetLength(bars: Int) {}
     override fun seqEvents(fromTick: Int, toTick: Int): IntArray = FakeData.seqEvents
     override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) {}

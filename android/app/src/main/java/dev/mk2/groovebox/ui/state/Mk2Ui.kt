@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.mk2.groovebox.library.LoadFailure
 import dev.mk2.groovebox.ui.components.PadTouch
 import dev.mk2.groovebox.ui.theme.LcdTheme
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +47,8 @@ enum class VelocityMode(val label: String) { PRESION("PRESIÓN"), POSICION("POSI
  *  - [names], [bank], [selectedSlot], [wave]: la cuadrícula de pads y el LCD.
  *  - [flash]: un estado por pad que PadButton lee al dibujar (el destello no recompone).
  */
+private const val LOAD_TIMEOUT_MS = 90_000L
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class Mk2Ui(
     private val backend: Mk2Backend,
@@ -400,7 +403,7 @@ class Mk2Ui(
         val slot = effectiveSlot
         val started = dev.mk2.groovebox.library.VideoImporter.start(
             uri,
-            { id, name -> cmd { loadFileToSlot(id, name, slot, true) }; null },
+            { id, name -> loadAndWait(id, name, slot) },
             { videoStatus = it },
         )
         if (!started) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: IMPORTACION NO DISPONIBLE", error = true)
@@ -424,20 +427,38 @@ class Mk2Ui(
         shareBanner = true
         val started = dev.mk2.groovebox.library.VideoImporter.start(
             media.uri, { id, name -> loadShared(id, name) }, { videoStatus = it },
-            shared = true, isWav = media.isWav,
+            shared = true, isWav = media.isWav, isAudio = media.isAudio,
         )
         if (!started) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: IMPORTACION NO DISPONIBLE", error = true)
     }
 
     // En el hilo del importador. En un arranque en frio el motor aun esta restaurando la sesion: hay que esperarlo para
     // que la restauracion no pise el pad (el servicio publica el controlador cuando ha terminado de cargar).
-    private fun loadShared(id: String, name: String): String? {
+    private fun loadShared(id: String, name: String): LoadFailure? {
         val limit = SystemClock.uptimeMillis() + 45_000
         while (dev.mk2.groovebox.AppState.controller == null) {
-            if (SystemClock.uptimeMillis() > limit) return "MOTOR NO DISPONIBLE"
+            if (SystemClock.uptimeMillis() > limit) return LoadFailure("MOTOR NO DISPONIBLE")
             Thread.sleep(100)
         }
-        return if (backend.loadFileToFreeSlot(id, name) < 0) "NO HAY PADS VACIOS" else null
+        return loadAndWait(id, name, -1)
+    }
+
+    // En el hilo del importador: pide la carga y espera SU resultado. null = cargado de verdad.
+    private fun loadAndWait(id: String, name: String, slot: Int): LoadFailure? {
+        val ticket = backend.loadFileTracked(id, name, slot)
+        if (ticket == -2) return LoadFailure("NO HAY PADS VACIOS")
+        if (ticket <= 0) return LoadFailure("BIBLIOTECA NO DISPONIBLE")
+        val limit = SystemClock.uptimeMillis() + LOAD_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < limit) {
+            when (val result = backend.loadResult(ticket)) {
+                "" -> Thread.sleep(100)
+                "OK" -> return null
+                "NO EMPTY PAD" -> return LoadFailure("NO HAY PADS VACIOS")
+                else -> return LoadFailure("ERROR: $result")
+            }
+        }
+        // La carga puede llegar tarde y el pad apuntaria al archivo: no se borra.
+        return LoadFailure("SIN CONFIRMACION DE CARGA", keepFile = true)
     }
 
     private var swingLocal = 50.0

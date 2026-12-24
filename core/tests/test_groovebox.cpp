@@ -6575,8 +6575,10 @@ TEST(load_file_to_free_slot_never_overwrites_and_warns_when_full) {
     const std::string id = l.lib->addFile(l.lib->addRoot("Shared"), "shared.wav", wavBytes(500, 44100, 1));
     r.gb.selectSlot(3);
     CHECK_EQ(r.gb.freePadSlot(), 3);  // el seleccionado esta vacio
-    CHECK_EQ(r.gb.loadFileToFreeSlot(id, "shared.wav"), 3);
+    const int t1 = r.gb.loadFileTracked(id, "shared.wav", -1);
+    CHECK(t1 > 0);
     r.gb.waitIdle(5000);
+    CHECK_EQ(r.gb.loadResult(t1), std::string("OK"));
     CHECK_EQ(r.gb.slotName(3), std::string("shared"));
     CHECK(r.gb.page().mode == Mode::SampleEdit);
     CHECK_EQ(r.gb.freePadSlot(), 0);  // ocupado: el primero vacio del banco
@@ -6589,8 +6591,29 @@ TEST(load_file_to_free_slot_never_overwrites_and_warns_when_full) {
     CHECK_EQ(r.gb.freePadSlot(), 16);  // banco lleno: el siguiente
     for (int i = 16; i < 128; ++i) CHECK(r.gb.loadSampleToSlot(i, smp, "x"));
     CHECK_EQ(r.gb.freePadSlot(), -1);
-    CHECK_EQ(r.gb.loadFileToFreeSlot(id, "shared.wav"), -1);
+    CHECK_EQ(r.gb.loadFileTracked(id, "shared.wav", -1), -2);
     CHECK_EQ(r.gb.slotName(3), std::string("shared"));
+}
+
+TEST(tracked_load_reports_its_own_result_and_not_another_loads) {
+    Lib l("share_result");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    r.render(4);
+    const auto root = l.lib->addRoot("Shared");
+    const std::string good = l.lib->addFile(root, "good.wav", wavBytes(500, 44100, 1));
+    const std::string bad = l.lib->addFile(root, "bad.wav", std::vector<std::uint8_t>(300, 9));
+    const int tBad = r.gb.loadFileTracked(bad, "bad.wav", -1);
+    const int tGood = r.gb.loadFileTracked(good, "good.wav", 5);
+    CHECK(tBad > 0 && tGood > 0 && tBad != tGood);
+    CHECK(r.gb.loadFileToSlot(bad, "bad.wav", 7, false));  // otra carga que falla, sin identificador
+    r.gb.waitIdle(5000);
+    const std::string err = r.gb.loadResult(tBad);
+    CHECK(!err.empty() && err != "OK");
+    CHECK_EQ(r.gb.loadResult(tGood), std::string("OK"));
+    CHECK_EQ(r.gb.slotName(5), std::string("good"));
+    CHECK_EQ(r.gb.loadResult(tGood + 100), std::string(""));  // desconocido: sin resultado
+    CHECK_EQ(r.gb.loadFileTracked("", "x.wav", -1), -1);
 }
 
 TEST(seq_edit_follows_the_playing_bar_until_changed_by_hand) {

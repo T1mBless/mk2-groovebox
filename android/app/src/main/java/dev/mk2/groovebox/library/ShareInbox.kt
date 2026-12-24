@@ -10,7 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 /** Un audio o video recibido desde el menu Compartir, pendiente de importar. */
-data class SharedMedia(val uri: Uri, val isWav: Boolean)
+data class SharedMedia(val uri: Uri, val isWav: Boolean, val isAudio: Boolean)
 
 /**
  * Buzon entre la Activity (recibe el intent) y la UI (lo importa). El intent viene de otra app y NO es de fiar: aqui
@@ -46,7 +46,10 @@ object ShareInbox {
                 rejected = "ARCHIVO NO VALIDO"
                 return true
             }
-            pending = SharedMedia(uri, type.endsWith("/wav") || type.endsWith("/x-wav") || type.endsWith("/wave"))
+            pending = SharedMedia(
+                uri, type.endsWith("/wav") || type.endsWith("/x-wav") || type.endsWith("/wave"),
+                isAudio = type.startsWith("audio/"),
+            )
         } catch (e: Throwable) {
             Log.w("MK2", "compartir: $e")
             rejected = "ARCHIVO NO VALIDO"

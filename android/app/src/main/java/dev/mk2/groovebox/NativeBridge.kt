@@ -220,8 +220,13 @@ object NativeBridge {
     external fun seqFork()
     /** Dobla (x2) el largo y el contenido de la secuencia activa; un solo undo lo deshace. */
     external fun seqDouble()
-    /** Carga el archivo [id] en el pad vacio (seleccionado, banco actual, demas) y abre SAMPLE. Pad previsto o -1. */
-    external fun loadFileToFreeSlot(id: String, name: String): Int
+    /**
+     * Carga el archivo [id] en el pad [slot] (< 0 = uno vacio) y abre SAMPLE. Identificador > 0 para [loadResult],
+     * -1 (no se puede) o -2 (no quedan pads vacios).
+     */
+    external fun loadFileTracked(id: String, name: String, slot: Int): Int
+    /** "" mientras no ha terminado, "OK" o el motivo del fallo de esa carga. */
+    external fun loadResult(ticket: Int): String
     /** Compases de la secuencia activa (1, 2, 4, 8, 16 o 32); solo con el transporte parado. */
     external fun seqSetLength(bars: Int)
     /** Extra: nombre de la secuencia [index] (vacio = "SEQnn"). */

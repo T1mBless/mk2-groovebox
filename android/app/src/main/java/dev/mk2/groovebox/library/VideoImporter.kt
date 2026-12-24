@@ -12,15 +12,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Estado que pinta la UI: [busy] = extrayendo; [message] corto en mayusculas ("" = nada que mostrar). */
 data class VideoImportStatus(val busy: Boolean = false, val message: String = "", val error: Boolean = false)
 
+/** La carga en el nucleo no salio: [message] para el aviso; [keepFile] = no se sabe como acabo. */
+class LoadFailure(val message: String, val keepFile: Boolean = false)
+
 /** Funciones puras de nombres y tiempos del importador (sin Android, probadas en JVM). */
 object VideoNames {
     private const val MAX_NAME = 40
 
     /**
      * Nombre de archivo (sin extension) valido para el LCD del MK2, que solo pinta ASCII: quita la extension, deja
-     * [A-Za-z0-9 _-().], colapsa espacios y recorta a ~40. Si no queda nada: "VIDEO_yyyyMMdd_HHmmss" con [now].
+     * [A-Za-z0-9 _-().], colapsa espacios y recorta a ~40. Si no queda nada: "[prefix]_yyyyMMdd_HHmmss" con [now].
      */
-    fun sanitize(display: String?, now: Date = Date()): String {
+    fun sanitize(display: String?, now: Date = Date(), prefix: String = "VIDEO"): String {
         var base = display?.trim().orEmpty()
         val dot = base.lastIndexOf('.')
         if (dot > 0 && base.length - dot <= 6) base = base.substring(0, dot)
@@ -37,7 +40,7 @@ object VideoNames {
         var s = sb.toString().replace(Regex(" {2,}"), " ").trim().trim('.')
         if (s.length > MAX_NAME) s = s.substring(0, MAX_NAME).trim().trim('.')
         if (s.isEmpty() || s.all { it == ' ' || it == '_' || it == '-' || it == '.' }) {
-            s = "VIDEO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
+            s = prefix + "_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
         }
         return s
     }
@@ -75,13 +78,13 @@ object VideoImporter {
 
     /**
      * Arranca la importacion de [uri] hacia [slot] (0..127). [onStatus] se llama desde el hilo de trabajo (los estados
-     * de Compose admiten escrituras desde cualquier hilo). [load] carga en el nucleo (id, nombre) y devuelve null o el
-     * motivo del fallo. Con [shared] (menu Compartir) se comprueban antes tipo y tamano, y un WAV ([isWav]) se copia tal
-     * cual en vez de decodificarlo. false si ya hay una importacion en curso o la biblioteca no esta lista.
+     * de Compose admiten escrituras desde cualquier hilo). [load] carga en el nucleo (id, nombre), espera el resultado y
+     * devuelve null o el fallo. Con [shared] (menu Compartir) se comprueban antes tipo y tamano, y un WAV ([isWav]) se
+     * copia tal cual en vez de decodificarlo. false si ya hay una importacion en curso o la biblioteca no esta lista.
      */
     fun start(
-        uri: Uri, load: (String, String) -> String?, onStatus: (VideoImportStatus) -> Unit,
-        shared: Boolean = false, isWav: Boolean = false,
+        uri: Uri, load: (String, String) -> LoadFailure?, onStatus: (VideoImportStatus) -> Unit,
+        shared: Boolean = false, isWav: Boolean = false, isAudio: Boolean = false,
     ): Boolean {
         val ctx = LibraryManager.context() ?: return false
         if (!running.compareAndSet(false, true)) return false
@@ -91,7 +94,7 @@ object VideoImporter {
             try {
                 if (shared) checkShared(ctx, uri)
                 val display = queryDisplayName(ctx, uri)
-                val name = VideoNames.sanitize(display)
+                val name = VideoNames.sanitize(display, prefix = if (isAudio) "AUDIO" else "VIDEO")
                 val dir = File(LibraryManager.samplesDir(), if (shared) SHARED_SUBDIR else SUBDIR).also { it.mkdirs() }
                 val file = VideoNames.uniqueFile(dir, name)
                 out = file
@@ -107,10 +110,11 @@ object VideoImporter {
                     truncated = res.truncated
                 }
                 val shown = file.nameWithoutExtension
-                val error = load(LibraryIds.file(file.absolutePath), file.name)
-                if (error != null) {
-                    file.delete()
-                    onStatus(VideoImportStatus(message = error, error = true))
+                onStatus(VideoImportStatus(busy = true, message = "CARGANDO $shown..."))
+                val failure = load(LibraryIds.file(file.absolutePath), file.name)
+                if (failure != null) {
+                    if (!failure.keepFile) file.delete()
+                    onStatus(VideoImportStatus(message = failure.message, error = true))
                 } else {
                     val ok = "LISTO: $shown" + if (seconds > 0) " (${VideoNames.clock(seconds)})" else ""
                     onStatus(
