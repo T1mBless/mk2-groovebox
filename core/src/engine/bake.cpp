@@ -43,6 +43,12 @@ int bakeQualityMachine(int q, MachineParams& global) {
     }
 }
 
+bool bakeStretches(const PadParams& pad, size_t frames, int sampleRate, double bpm) {
+    std::uint32_t s = 0, e = 0;
+    return pad.stretchMode != StretchMode::Off && bpm > 0.0 && stretchRegion(pad.sampleStart, pad.sampleEnd, frames, s, e) &&
+           stretchCheck(pad.stretchMode, e - s, sampleRate, pad.stretchBars, bpm) == StretchFit::Ok;
+}
+
 std::shared_ptr<Sample> bakeRender(const std::shared_ptr<const Sample>& src, const PadParams& pad,
                                    const MachineParams& global, int engineRate, const BakeOptions& o, std::string& err,
                                    bool* truncated) {
@@ -72,11 +78,34 @@ std::shared_ptr<Sample> bakeRender(const std::shared_ptr<const Sample>& src, con
         t.sustain = 1.0f;
     }
     MachineParams gm = o.mach ? global : MachineParams();
+    // STRETCH: se hornea lo que se oye (la region estirada), asi que la region del pad manda aunque no se marque el trim.
+    const bool stretched = bakeStretches(pad, frames, src->sampleRate, o.bpm);
+    std::shared_ptr<const StretchRender> sr;
+    double tape = 1.0;
+    if (stretched) {
+        t.sampleStart = pad.sampleStart;
+        t.sampleEnd = pad.sampleEnd;
+        std::uint32_t a = 0, b = 0;
+        stretchRegion(pad.sampleStart, pad.sampleEnd, frames, a, b);
+        const double ratio = stretchRatio(b - a, src->sampleRate, pad.stretchBars, o.bpm);
+        if (pad.stretchMode == StretchMode::Tape) {
+            tape = 1.0 / ratio;
+        } else {
+            sr = stretchRender(src, a, b, pad.stretchMode, ratio * static_cast<double>(b - a));
+            if (!sr) {
+                err = "STRETCH";
+                return nullptr;
+            }
+        }
+    } else {
+        t.stretchMode = StretchMode::Off;
+    }
 
     auto sm = std::make_unique<Sampler>();
     sm->prepare(engineRate, kBlock);
     sm->setMasterGainDb(kBakeMasterDb);
-    if (!sm->setSample(0, src) || !sm->setPadParams(0, t) || !sm->setMachine(gm)) {
+    sm->setTempoBpm(o.bpm);
+    if (!sm->setSample(0, src) || !sm->setPadParams(0, t) || !sm->setMachine(gm) || (sr && !sm->setStretch(0, sr))) {
         err = "QUEUE";
         return nullptr;
     }
@@ -93,7 +122,8 @@ std::shared_ptr<Sample> bakeRender(const std::shared_ptr<const Sample>& src, con
         err = "NOTHING TO BAKE";
         return nullptr;
     }
-    const size_t est = static_cast<size_t>(std::ceil(static_cast<double>(end - start) / step - 1e-9));
+    const double regionLen = sr ? sr->length : static_cast<double>(end - start);
+    const size_t est = static_cast<size_t>(std::ceil(regionLen / (step * tape) - 1e-9));
     const size_t limit = static_cast<size_t>(static_cast<double>(engineRate) * kBakeMaxSeconds);
 
     // Compensacion exacta de lo que hace startVoice con vel 127, velSens 0, 0 dB y pan central.
@@ -165,6 +195,7 @@ void bakeResetParams(PadParams& p, const BakeOptions& o, size_t oldFrames, size_
     if (o.tune) p.tuneSemis = 0.0f;
     if (o.mach) p.machine = kMachineClean;
     if (o.filt) p.filterType = FilterType::Off;
+    p.stretchMode = StretchMode::Off;  // lo estirado ya esta en el sample (y BAKE deja el pad sin stretch)
     if (o.env) {
         const PadParams d;
         p.attackMs = 0.0f;

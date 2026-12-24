@@ -149,6 +149,10 @@ object NativeBridge {
     /** MANUAL / LIVE: true = THRU (pad parado = play desde su region hasta end), false = SLICE (solo su region). */
     external fun sampleSetThru(on: Boolean)
     external fun sampleSetChoke(on: Boolean)
+    /** STRETCH del pad [slot] (0..127): [mode] "off" | "tape" | "beats" | "smooth". Estado en sampleEdit.stretch*. */
+    external fun padSetStretch(slot: Int, mode: String)
+    /** Largo del STRETCH en compases: 0.25, 0.5, 1, 2, 3, 4, 6, 8 o 16. */
+    external fun padSetStretchBars(slot: Int, bars: Float)
     /** TRIM (sampleEdit.trim): true = mover start/end del pad arrastra el borde adyacente de los pads vecinos (por defecto true). */
     external fun sampleSetLink(on: Boolean)
     /** Como sampleAudition pero solo esa region, sin play-through (en LIVE index = pad 0..15). */

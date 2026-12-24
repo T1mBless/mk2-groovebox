@@ -136,6 +136,7 @@ private fun SampleLcd(ui: Mk2Ui, info: SampleEditInfo?) {
         } else {
             val inf = info!!
             ChopBar(ui, inf)
+            StretchBar(ui, inf)
             // La vista (zoom y desplazamiento) vive mientras no cambie el sample (slot o nº de frames).
             val view = remember(inf.slot, inf.frames) { WaveView() }
             val stamp = "${inf.slot}|${inf.name}|${inf.frames}|${inf.cropUndo}|${inf.applyUndo}|${ui.waveVersion}"
@@ -231,6 +232,41 @@ private fun ChopBar(ui: Mk2Ui, info: SampleEditInfo) {
                     }
                 }
             }
+        }
+    }
+}
+
+private val StretchModes = listOf("off" to "OFF", "tape" to "TAPE", "beats" to "BEATS", "smooth" to "SMOOTH")
+private val StretchLens = listOf(0.25f to "1/4", 0.5f to "1/2", 1f to "1", 2f to "2", 3f to "3", 4f to "4", 6f to "6", 8f to "8", 16f to "16")
+
+/** STRETCH del pad: modo y largo en compases por toques, con la razón resultante o el estado del render. */
+@Composable
+private fun StretchBar(ui: Mk2Ui, info: SampleEditInfo) {
+    val on = info.stretch != "off"
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(40.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LcdText("STRETCH", size = 22.sp)
+        StretchModes.forEach { (id, label) ->
+            LcdChoice(label, info.stretch == id, { ui.cmd { padSetStretch(info.slot, id) } }, Modifier.weight(1.6f))
+        }
+        if (on) {
+            StretchLens.forEach { (bars, label) ->
+                LcdChoice(label, info.stretchBars == bars, { ui.cmd { padSetStretchBars(info.slot, bars) } }, Modifier.weight(1f))
+            }
+            val ratio = String.format(Locale.US, "x%.2f", info.stretchRatio)
+            val state = when (info.stretchState) {
+                "ready", "tape" -> "COMP $ratio"
+                "rendering" -> "CALCULANDO…"
+                "range" -> "FUERA $ratio"
+                "toolong" -> "MÁX 90 s"
+                "mem" -> "SIN MEMORIA"
+                else -> ""
+            }
+            Box(Modifier.width(150.dp), contentAlignment = Alignment.CenterEnd) { LcdText(state, size = 22.sp) }
+        } else {
+            LcdText("AJUSTA LA REGIÓN A COMPASES DEL TEMPO", Modifier.weight(9f).padding(start = 6.dp), size = 22.sp)
         }
     }
 }
@@ -519,7 +555,8 @@ private fun WaveEditor(ui: Mk2Ui, info: SampleEditInfo, view: WaveView, stamp: S
                                     if (idx != null && f < inf.sliceEnd(idx)) {
                                         // En LIVE el slice 0 es start (sin pad) y la audición se pide por pad
                                         val a = if (inf.isLive) inf.slicePad.getOrElse(idx) { -1 } else idx
-                                        if (a >= 0) ui.cmd { sampleSelectSlice(idx); sampleAudition(a) }
+                                        // TRIM: tocar la región golpea el pad seleccionado (sampleAudition(a) sería el pad 1 del banco)
+                                        if (a >= 0) ui.cmd { sampleSelectSlice(idx); if (inf.trim) sampleAuditionSlice(a) else sampleAudition(a) }
                                     }
                                 }
                             }
@@ -779,7 +816,7 @@ private fun SampleSide(ui: Mk2Ui, info: SampleEditInfo?, modifier: Modifier) {
     }
 }
 
-/** Minirejilla 4x4: cada pad hace sonar un slice (1..16) y lleva su número. */
+/** Minirejilla 4x4: cada pad hace sonar un slice (1..16) y lleva su número (en TRIM, el pad del banco). */
 @Composable
 private fun SliceGrid(ui: Mk2Ui, info: SampleEditInfo?) {
     val n = info?.slices?.size ?: 0
@@ -797,8 +834,13 @@ private fun SliceGrid(ui: Mk2Ui, info: SampleEditInfo?) {
                         modifier = Modifier.weight(1f),
                         height = 52.dp,
                         shadow = 2.dp,
-                        enabled = if (live) info?.hasSample == true else idx < n,
-                        active = if (live) (info?.markerOfPad(idx) ?: -1).let { it >= 0 && it == sel } else idx == sel,
+                        // TRIM: la rejilla son los 16 pads del banco (cada uno su corte), no los slices
+                        enabled = if (live || info?.trim == true) info?.hasSample == true else idx < n,
+                        active = when {
+                            live -> (info?.markerOfPad(idx) ?: -1).let { it >= 0 && it == sel }
+                            info?.trim == true -> info.slot >= 0 && info.slot % 16 == idx
+                            else -> idx == sel
+                        },
                     )
                 }
             }

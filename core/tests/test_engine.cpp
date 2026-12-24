@@ -2447,6 +2447,276 @@ TEST(bake_offline_render_does_not_allocate_in_the_audio_thread_before_during_and
 }
 
 // ---------------------------------------------------------------------------
+// STRETCH
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr double kStPi = 3.14159265358979323846;
+
+std::shared_ptr<Sample> stSine(size_t frames, double hz, int sr = kSr, int ch = 1) {
+    auto s = std::make_shared<Sample>();
+    s->name = "sine";
+    s->sampleRate = sr;
+    s->channels = ch;
+    s->data.resize(frames * static_cast<size_t>(ch));
+    for (size_t i = 0; i < frames; ++i) {
+        const float v = static_cast<float>(0.5 * std::sin(2.0 * kStPi * hz * static_cast<double>(i) / sr + 0.7));
+        s->data[i * static_cast<size_t>(ch)] = v;
+        if (ch == 2) s->data[i * 2 + 1] = -0.5f * v;  // R = -L/2: con la MISMA alineacion se mantiene exacto
+    }
+    return s;
+}
+double stFreq(const std::vector<float>& v, size_t step, size_t frames, int sr) {  // por cruces ascendentes
+    double first = -1.0, last = -1.0;
+    int n = 0;
+    for (size_t i = 1; i < frames; ++i) {
+        const float a = v[(i - 1) * step], b = v[i * step];
+        if (a < 0.0f && b >= 0.0f) {
+            const double t = static_cast<double>(i - 1) + static_cast<double>(-a) / static_cast<double>(b - a);
+            if (first < 0.0) first = t;
+            else ++n;
+            last = t;
+        }
+    }
+    return n > 0 ? static_cast<double>(n) * sr / (last - first) : 0.0;
+}
+size_t stLast(const std::vector<float>& v) {
+    size_t last = 0;
+    for (size_t i = 0; i < v.size(); ++i)
+        if (std::fabs(v[i]) > 1e-5f) last = i + 1;
+    return last;
+}
+PadParams stPad(StretchMode m, float bars) {
+    PadParams p;
+    p.velSens = 0.0f;
+    p.stretchMode = m;
+    p.stretchBars = bars;
+    return p;
+}
+
+}  // namespace
+
+TEST(stretch_ratio_limits_and_default_length) {
+    CHECK_NEAR(stretchTargetSeconds(1.0f, 120.0), 2.0, 1e-12);
+    CHECK_NEAR(stretchRatio(48000, 48000, 1.0f, 120.0), 2.0, 1e-12);
+    CHECK(stretchCheck(StretchMode::Tape, 48000, 48000, 0.25f, 120.0) == StretchFit::Ok);   // 0,5
+    CHECK(stretchCheck(StretchMode::Tape, 48000, 48000, 2.0f, 120.0) == StretchFit::Ok);    // 4
+    CHECK(stretchCheck(StretchMode::Tape, 48000, 48000, 3.0f, 120.0) == StretchFit::Range); // 6
+    CHECK(stretchCheck(StretchMode::Tape, 48000 * 9, 48000, 1.0f, 120.0) == StretchFit::Range);
+    CHECK(stretchCheck(StretchMode::Beats, 48000 * 60, 48000, 16.0f, 40.0) == StretchFit::TooLong);  // 96 s
+    CHECK(stretchCheck(StretchMode::Tape, 48000 * 60, 48000, 16.0f, 40.0) == StretchFit::Ok);
+    CHECK_NEAR(stretchDefaultBars(48000, 48000, 120.0), 0.5f, 1e-6);
+    CHECK_NEAR(stretchDefaultBars(48000 * 5, 48000, 120.0), 3.0f, 1e-6);  // 2,5 compases: en log, mas cerca de 3
+    CHECK_NEAR(stretchDefaultBars(100, 48000, 120.0), 0.25f, 1e-6);
+    CHECK_NEAR(stretchSnapBars(5.1f), 6.0f, 1e-6);
+}
+
+TEST(stretch_tape_duration_is_exact_and_changes_pitch) {
+    for (const double bpm : {87.3, 120.0, 174.0})
+        for (const float bars : {0.5f, 1.0f, 2.0f}) {
+            const size_t frames = 44100;  // 1 s a 44,1 kHz sobre un motor de 48 kHz
+            const double ratio = stretchRatio(frames, 44100, bars, bpm);
+            if (ratio < 0.25 || ratio > 4.0) continue;
+            Rig g;
+            g.sm.setTempoBpm(bpm);
+            g.sm.setSample(0, stSine(frames, 440.0, 44100));
+            g.sm.setPadParams(0, stPad(StretchMode::Tape, bars));
+            g.sm.noteOn(0, 127);
+            const Out o = g.run(static_cast<int>(stretchTargetSeconds(bars, bpm) * kSr) + 4000);
+            CHECK_NEAR(static_cast<double>(stLast(o.l)), stretchTargetSeconds(bars, bpm) * kSr, 1.5);
+            CHECK_NEAR(stFreq(o.l, 1, stLast(o.l) - 8, kSr), 440.0 / ratio, 440.0 / ratio * 0.01);
+        }
+}
+
+TEST(stretch_beats_and_smooth_keep_pitch_duration_coherence_and_have_no_jumps) {
+    for (const StretchMode mode : {StretchMode::Beats, StretchMode::Smooth})
+        for (const double ratio : {0.25, 0.5, 0.93, 1.5, 2.0, 3.7, 4.0})
+            for (const double hz : {110.0, 440.0, 1500.0}) {
+                const auto src = stSine(2 * kSr, hz, kSr, 2);
+                const double dst = ratio * 2 * kSr;
+                const auto r = stretchRender(src, 0, 2 * kSr, mode, dst);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                const auto& d = r->audio.data;
+                CHECK_EQ(static_cast<long long>(r->audio.frames()), static_cast<long long>(std::ceil(dst - 1e-6)));
+                float jump = 0.0f, incoh = 0.0f;
+                bool fin = true;
+                for (size_t i = 0; i < r->audio.frames(); ++i) {
+                    fin = fin && std::isfinite(d[2 * i]) && std::isfinite(d[2 * i + 1]);
+                    incoh = std::max(incoh, std::fabs(d[2 * i + 1] + 0.5f * d[2 * i]));
+                    if (i) jump = std::max(jump, std::fabs(d[2 * i] - d[2 * i - 2]));
+                }
+                CHECK(fin);
+                CHECK(incoh < 1e-5f);
+                const float srcStep = static_cast<float>(0.5 * 2.0 * std::sin(kStPi * hz / kSr));
+                CHECK(jump < 1.6f * srcStep + 0.01f);
+                const double f = stFreq(d, 2, r->audio.frames(), kSr);
+                CHECK_NEAR(f, hz, hz * 0.01);
+            }
+}
+
+TEST(stretch_beats_keeps_every_attack_at_its_proportional_position) {
+    auto s = std::make_shared<Sample>();
+    s->sampleRate = kSr;
+    s->channels = 1;
+    s->data.assign(2 * kSr, 0.0f);
+    const int at[] = {4800, 26400, 48000, 62400, 81600};
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    for (const int a : at)
+        for (int i = 0; i < 480; ++i) s->data[static_cast<size_t>(a + i)] = 0.8f * d(rng) * std::exp(-static_cast<float>(i) / 100.0f);
+    for (const double ratio : {0.6, 1.0, 1.7, 3.0}) {
+        const auto r = stretchRender(s, 0, 2 * kSr, StretchMode::Beats, ratio * 2 * kSr);
+        CHECK(r != nullptr);
+        if (!r) continue;
+        std::vector<long> found;
+        for (size_t i = 0; i < r->audio.data.size(); ++i)
+            if (std::fabs(r->audio.data[i]) > 0.25f && (found.empty() || static_cast<long>(i) - found.back() > 2400))
+                found.push_back(static_cast<long>(i));
+        CHECK_EQ(static_cast<int>(found.size()), 5);
+        for (size_t k = 0; k < found.size() && k < 5; ++k)
+            CHECK_NEAR(static_cast<double>(found[k]), at[k] * ratio, 0.005 * kSr);
+    }
+}
+
+TEST(stretch_very_short_regions_and_bad_input) {
+    const auto s = stSine(kSr, 440.0);
+    for (const std::uint32_t n : {1u, 3u, 10u, 100u, 500u, 2000u})
+        for (const double ratio : {0.25, 0.7, 1.0, 4.0})
+            for (const StretchMode m : {StretchMode::Beats, StretchMode::Smooth}) {
+                const auto r = stretchRender(s, 100, 100 + n, m, ratio * n);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                CHECK(r->audio.frames() >= 1);
+                bool fin = true;
+                for (float v : r->audio.data) fin = fin && std::isfinite(v) && std::fabs(v) < 0.75f;
+                CHECK(fin);
+            }
+    CHECK(!stretchRender(nullptr, 0, 10, StretchMode::Beats, 10.0));
+    CHECK(!stretchRender(s, 10, 10, StretchMode::Beats, 10.0));
+    CHECK(!stretchRender(s, 0, kSr + 1, StretchMode::Beats, 10.0));
+    CHECK(!stretchRender(s, 0, 10, StretchMode::Tape, 10.0));
+    CHECK(!stretchRender(s, 0, kSr, StretchMode::Smooth, 2.0 * kSr, [] { return true; }));  // cancelado
+}
+
+TEST(stretch_render_is_used_only_for_its_sample_and_region_and_off_is_bit_identical) {
+    const auto s = stSine(kSr, 440.0);
+    auto play = [&](const PadParams& p, bool install, double bpm) {
+        Rig g;
+        g.sm.setTempoBpm(bpm);
+        g.sm.setSample(0, s);
+        g.sm.setPadParams(0, p);
+        if (install) g.sm.setStretch(0, stretchRender(s, 0, kSr, StretchMode::Beats, 2.0 * kSr));
+        g.sm.noteOn(0, 127);
+        return g.run(3 * kSr);
+    };
+    const Out base = play(stPad(StretchMode::Off, 1.0f), false, 120.0);
+    const Out off = play(stPad(StretchMode::Off, 4.0f), true, 90.0);
+    CHECK(base.l == off.l && base.r == off.r);
+    const Out tapeBad = play(stPad(StretchMode::Tape, 16.0f), true, 120.0);  // fuera de rango: original
+    CHECK(base.l == tapeBad.l && base.r == tapeBad.r);
+    const Out on = play(stPad(StretchMode::Beats, 1.0f), true, 120.0);
+    CHECK_NEAR(static_cast<double>(stLast(on.l)), 2.0 * kSr, 1.0);
+    PadParams other = stPad(StretchMode::Beats, 1.0f);
+    other.sampleEnd = kSr / 2;  // otra region: el render no vale
+    CHECK_NEAR(static_cast<double>(stLast(play(other, true, 120.0).l)), kSr / 2.0, 1.0);
+    PadParams tuned = stPad(StretchMode::Beats, 1.0f);
+    tuned.tuneSemis = 12.0f;  // el tune va encima: mitad de duracion
+    CHECK_NEAR(static_cast<double>(stLast(play(tuned, true, 120.0).l)), kSr * 1.0, 1.0);
+    {  // otro sample en el pad: suena el nuevo, sin el render
+        Rig g;
+        g.sm.setSample(0, s);
+        g.sm.setPadParams(0, stPad(StretchMode::Beats, 1.0f));
+        g.sm.setStretch(0, stretchRender(s, 0, kSr, StretchMode::Beats, 2.0 * kSr));
+        g.sm.noteOn(0, 127);
+        g.run(512);
+        g.sm.setSample(0, stSine(kSr / 4, 220.0));
+        g.run(512);
+        CHECK_EQ(g.sm.activeVoices(), 0);  // la voz del render viejo se corta como la del sample viejo
+        g.sm.noteOn(0, 127);
+        CHECK_NEAR(static_cast<double>(stLast(g.run(kSr).l)), kSr / 4.0, 1.0);
+    }
+}
+
+TEST(stretch_replacing_renders_with_voices_playing_does_not_allocate_and_keeps_the_garbage_count) {
+    Rig g;
+    auto src = stSine(kSr / 4, 440.0);
+    PadParams p = stPad(StretchMode::Smooth, 1.0f);
+    for (int i = 0; i < 4; ++i) {
+        g.sm.setSample(i, src);
+        g.sm.setPadParams(i, p);
+    }
+    std::vector<std::weak_ptr<const StretchRender>> old;
+    std::vector<float> buf(kBlock * 2);
+    g.sm.render(buf.data(), kBlock);
+    const auto shared = stretchRender(src, 0, kSr / 4, StretchMode::Smooth, kSr / 2.0);
+    g_allocCount = 0;
+    g_freeCount = 0;
+    int accepted = 0;
+    const int total = 3000;  // mas que la capacidad de la cola de basura
+    for (int i = 0; i < total; ++i) {
+        std::shared_ptr<const StretchRender> r = i % 7 == 0 ? shared : stretchRender(src, 0, kSr / 4, StretchMode::Smooth, 600.0 + i % 500);
+        old.emplace_back(r);
+        accepted += g.sm.setStretch(i % 4, r) ? 1 : 0;
+        r.reset();
+        g.sm.noteOn((i + 1) % 4, 100);
+        g_countAllocs = true;
+        g.sm.render(buf.data(), kBlock);
+        g_countAllocs = false;
+        if (i % 16 == 0) g.sm.collectGarbage();
+    }
+    CHECK_EQ(accepted, total);
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    for (int i = 0; i < 4; ++i) g.sm.setStretch(i, nullptr);
+    g.sm.allNotesOff();
+    g.run(kSr);
+    g.sm.collectGarbage();
+    int alive = 0;
+    for (const auto& w : old)
+        if (!w.expired() && w.lock() != shared) ++alive;
+    CHECK_EQ(alive, 0);
+}
+
+TEST(stretch_bake_render_has_the_stretched_length_and_resets_the_pad) {
+    const auto s = stSine(kSr, 440.0);
+    for (const StretchMode m : {StretchMode::Tape, StretchMode::Beats, StretchMode::Smooth}) {
+        PadParams p = stPad(m, 1.0f);
+        BakeOptions o;
+        o.trim = false;
+        o.bpm = 100.0;
+        CHECK(bakeStretches(p, s->frames(), kSr, o.bpm));
+        std::string err;
+        const auto b = bakeRender(s, p, MachineParams(), kSr, o, err);
+        CHECK(b != nullptr);
+        if (!b) continue;
+        CHECK_NEAR(static_cast<double>(b->frames()), 2.4 * kSr, 1.0);
+        bakeResetParams(p, o, s->frames(), b->frames());
+        CHECK(p.stretchMode == StretchMode::Off);
+    }
+}
+
+TEST(stretch_render_time_of_a_10_second_stereo_loop) {
+    auto s = makeNoise(10 * 44100, 0.02f, 3u, 2);
+    s->sampleRate = 44100;
+    for (size_t i = 0; i < s->frames(); ++i) {  // bombo cada 0,5 s y un tono de fondo
+        const size_t k = i % 22050;
+        const float v = static_cast<float>(0.7 * std::exp(-static_cast<double>(k) / 2000.0) * std::sin(2.0 * kStPi * 60.0 * k / 44100.0) +
+                                           0.2 * std::sin(2.0 * kStPi * 330.0 * static_cast<double>(i) / 44100.0));
+        s->data[2 * i] += v;
+        s->data[2 * i + 1] += v;
+    }
+    for (const StretchMode m : {StretchMode::Beats, StretchMode::Smooth})
+        for (const double ratio : {0.9, 1.1, 2.0}) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = stretchRender(s, 0, 10 * 44100, m, ratio * 10 * 44100);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(r != nullptr);
+            std::printf("  STRETCH %s 10 s estereo x%.1f: %.0f ms\n", m == StretchMode::Beats ? "BEATS" : "SMOOTH", ratio, ms);
+        }
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     for (const auto& t : registry()) {
         const int before = g_failures;

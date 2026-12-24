@@ -27,7 +27,12 @@ struct BakeOptions {
     bool trim = true;        // inicio y fin
     bool env = false;        // la envolvente de amplitud (note-on completo con su release)
     bool normalize = false;  // pico a -1 dBFS al terminar
+    double bpm = 0.0;        // tempo del proyecto para el STRETCH del pad (0 = no aplicar)
 };
+
+// true si el STRETCH del pad se aplica (hay modo, region valida y razon / duracion dentro de los limites). En ese caso
+// bakeRender hornea SIEMPRE la region estirada (el llamador debe poner o.trim = true para bakeResetParams).
+bool bakeStretches(const PadParams& pad, size_t frames, int sampleRate, double bpm);
 
 constexpr double kBakeMaxSeconds = 300.0;  // limite del render (5 min a la frecuencia del motor)
 
@@ -48,7 +53,7 @@ std::shared_ptr<Sample> bakeRender(const std::shared_ptr<const Sample>& src, con
                                    bool* truncated = nullptr);  // truncated = true si se corto a kBakeMaxSeconds
 
 // Reinicia en `p` los parametros ya horneados para que el pad suene IGUAL con el sample nuevo: tune 0, maquina
-// CLEAN, filtro Off, start/end 0 y ADSR neutro. Lo no horneado se conserva; start/end (si no se hornea el trim) se
+// CLEAN, filtro Off, start/end 0, ADSR neutro y STRETCH OFF. Lo no horneado se conserva; start/end (si no se hornea el trim) se
 // reescalan por newFrames/oldFrames porque el sample cambio de duracion.
 void bakeResetParams(PadParams& p, const BakeOptions& o, size_t oldFrames, size_t newFrames);
 

@@ -131,6 +131,29 @@ bool Sampler::pushCommand(Command&& c) {
 
 bool Sampler::setSample(int slot, std::shared_ptr<const Sample> sample) {
     if (slot < 0 || slot >= kSlots) return false;
+    Command c;
+    c.type = CmdType::SetSample;
+    c.slot = slot;
+    c.sample = std::move(sample);
+    return pushOwning(std::move(c));
+}
+
+bool Sampler::setStretch(int slot, std::shared_ptr<const StretchRender> render) {
+    if (slot < 0 || slot >= kSlots) return false;
+    Command c;
+    c.type = CmdType::SetStretch;
+    c.slot = slot;
+    if (render) {
+        c.stSrc = render->src.get();
+        c.stStart = render->start;
+        c.stEnd = render->end;
+        c.stLen = render->length;
+        c.sample = std::shared_ptr<const Sample>(render, &render->audio);  // alias: no reserva
+    }
+    return pushOwning(std::move(c));
+}
+
+bool Sampler::pushOwning(Command&& c) {
     std::lock_guard<std::mutex> lk(ctlMutex_);
     if (garbageOutstanding_ >= kGarbageCap) {
         // Vaciar la basura ya soltada (equivale a collectGarbage con el lock tomado).
@@ -141,10 +164,6 @@ bool Sampler::setSample(int slot, std::shared_ptr<const Sample> sample) {
         }
         if (garbageOutstanding_ >= kGarbageCap) return false;
     }
-    Command c;
-    c.type = CmdType::SetSample;
-    c.slot = slot;
-    c.sample = std::move(sample);
     if (!pushCommand(std::move(c))) return false;
     ++garbageOutstanding_;
     return true;
@@ -174,6 +193,8 @@ bool Sampler::setPadParams(int slot, const PadParams& params) {
     p.filterEnvAmt = clampf(p.filterEnvAmt, -4.0f, 4.0f);
     p.filterEnvDecayMs = clampf(p.filterEnvDecayMs, 1.0f, 60000.0f);
     if (static_cast<uint8_t>(p.filterType) > static_cast<uint8_t>(FilterType::BP)) p.filterType = FilterType::Off;
+    if (static_cast<uint8_t>(p.stretchMode) > static_cast<uint8_t>(StretchMode::Smooth)) p.stretchMode = StretchMode::Off;
+    p.stretchBars = stretchSnapBars(p.stretchBars);
     std::lock_guard<std::mutex> lk(ctlMutex_);
     return pushCommand(std::move(c));
 }
@@ -321,19 +342,33 @@ void Sampler::startVoice(int slot, uint8_t vel, const HitMods& mods) {
         if (!slotV) return;  // imposible: con 64 activas y <=31 vivas hay fading
     }
 
+    // STRETCH: TAPE multiplica el paso; BEATS / SMOOTH leen el render si es de este sample y esta region.
+    const Sample* play = smp;
+    double from = static_cast<double>(start), to = static_cast<double>(end), tape = 1.0;
+    if (p.stretchMode == StretchMode::Tape) {
+        const double bpm = tempoBpm_.load(std::memory_order_relaxed);
+        if (stretchCheck(StretchMode::Tape, end - start, smp->sampleRate, p.stretchBars, bpm) == StretchFit::Ok)
+            tape = 1.0 / stretchRatio(end - start, smp->sampleRate, p.stretchBars, bpm);
+    } else if (p.stretchMode != StretchMode::Off && s.stretch && s.stSrc == smp && s.stStart == start && s.stEnd == end) {
+        play = s.stretch.get();
+        from = 0.0;
+        to = std::min(s.stLen, static_cast<double>(play->frames()));
+    }
+
     Voice& v = *slotV;
     v = Voice();
     v.active = true;
     v.slot = slot;
     v.mode = p.mode;
     v.chokeGroup = p.chokeGroup;
-    v.sample = smp;
+    v.sample = play;
     v.age = ++voiceCounter_;
-    v.pos = static_cast<double>(start);
-    v.endPos = static_cast<double>(end);
+    v.pos = from;
+    v.endPos = to;
     const int modTune = mods.tune < -kMaxHitTune ? -kMaxHitTune : (mods.tune > kMaxHitTune ? kMaxHitTune : static_cast<int>(mods.tune));
     v.stepBase = (static_cast<double>(smp->sampleRate) / static_cast<double>(sampleRate_)) *
                  std::pow(2.0, (static_cast<double>(p.tuneSemis) + static_cast<double>(modTune)) / 12.0);
+    if (tape != 1.0) v.stepBase *= tape;
     v.bend = slotBend_[slot];
     v.step = v.bend != 0.0f ? v.stepBase * std::exp2(static_cast<double>(v.bend) / 12.0) : v.stepBase;
     v.cutMod = mods.cutoff ? cutoffFromByte(mods.cutoff) : 0.0f;
@@ -375,21 +410,47 @@ void Sampler::applySetSample(int slot, std::shared_ptr<const Sample>&& np) {
     s.sample = std::move(np);
     const Sample* op = old.get();
 
-    // Las voces de este slot que leen el sample viejo se detienen con fade.
+    // Las voces de este slot que leen el sample viejo (o su render estirado) se detienen con fade.
     bool used = false;
     if (op) {
+        const bool changed = s.sample.get() != op;
+        const Sample* st = s.stretch.get();
         for (auto& v : voices_) {
-            if (v.active && v.slot == slot && v.sample == op) {
+            if (!v.active || v.slot != slot) continue;
+            if (v.sample == op) {
                 fadeKill(v);
                 used = true;
+            } else if (changed && st && v.sample == st) {
+                fadeKill(v);  // el render sigue en el slot (o en retired_) mientras dure el fade
             }
         }
     }
+    retireSample(std::move(old), used);
+}
+
+void Sampler::applySetStretch(Command& c) {
+    Slot& s = slots_[c.slot];
+    std::shared_ptr<const Sample> old = std::move(s.stretch);
+    s.stretch = std::move(c.sample);
+    s.stSrc = c.stSrc;
+    s.stStart = c.stStart;
+    s.stEnd = c.stEnd;
+    s.stLen = c.stLen;
+    // Las voces que suenan con el render viejo terminan solas (un render puede estar compartido por varios slots).
+    bool used = false;
+    if (old)
+        for (const auto& v : voices_)
+            if (v.active && v.sample == old.get()) used = true;
+    retireSample(std::move(old), used);
+}
+
+void Sampler::retireSample(std::shared_ptr<const Sample>&& old, bool used) {
     if (!used) {
         garbage_.try_push(std::move(old));  // nunca llena (ver cabecera); `old` nulo si no había
         return;
     }
-    // El sample viejo debe seguir vivo mientras dure el fade: se aparca en retired_.
+    const Sample* op = old.get();
+    // El sample viejo debe seguir vivo mientras lo lea una voz: se aparca en retired_.
     for (auto& r : retired_) {
         if (!r) {
             r = std::move(old);
@@ -438,6 +499,7 @@ void Sampler::applyCommand(Command& c) {
         }
         case CmdType::SetBend: slotBend_[c.slot] = c.f; break;
         case CmdType::SetMachine: gMach_ = c.mach; break;
+        case CmdType::SetStretch: applySetStretch(c); break;
     }
 }
 

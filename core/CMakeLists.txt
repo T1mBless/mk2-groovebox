@@ -26,6 +26,7 @@ add_library(mk2 STATIC
   src/engine/sampler.cpp
   src/engine/bake.cpp
   src/engine/sample_edit.cpp
+  src/engine/stretch.cpp
   src/engine/sequence.cpp
   src/engine/engine.cpp
   src/engine/fx.cpp
@@ -49,6 +50,7 @@ add_library(mk2 STATIC
   include/mk2/engine/sampler.hpp
   include/mk2/engine/bake.hpp
   include/mk2/engine/sample_edit.hpp
+  include/mk2/engine/stretch.hpp
   include/mk2/engine/sequence.hpp
   include/mk2/engine/engine.hpp
   include/mk2/engine/fx.hpp

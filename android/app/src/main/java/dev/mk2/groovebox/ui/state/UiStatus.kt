@@ -142,6 +142,12 @@ data class SampleEditInfo(
     val trimAvail: Boolean = false,
     val link: Boolean = true,
     val neighbors: List<SampleNeighbor> = emptyList(),
+    // STRETCH del pad: [stretch] "off" | "tape" | "beats" | "smooth"; [stretchState] "off" | "empty" | "tape" | "ready" |
+    // "rendering" | "range" | "toolong" | "mem"; [stretchRatio] = duracion destino / natural
+    val stretch: String = "off",
+    val stretchBars: Float = 1f,
+    val stretchState: String = "off",
+    val stretchRatio: Double = 0.0,
 ) {
     val isLive: Boolean get() = chop == "live"
     val isManual: Boolean get() = chop == "manual"
@@ -192,6 +198,10 @@ private fun parseSampleEdit(o: JSONObject?): SampleEditInfo? {
         snap = o.optBoolean("snap", true),
         thru = o.optBoolean("thru", true),
         choke = o.optBoolean("choke", true),
+        stretch = o.optString("stretch", "off").ifEmpty { "off" },
+        stretchBars = o.optDouble("stretchBars", 1.0).let { if (it.isNaN()) 1f else it.toFloat() },
+        stretchState = o.optString("stretchState", "off"),
+        stretchRatio = o.optDouble("stretchRatio", 0.0).let { if (it.isNaN()) 0.0 else it },
         slicePad = o.optJSONArray("slicePad").let { a -> if (a == null) emptyList() else List(a.length()) { a.optInt(it, -1) } },
         liveCount = o.optInt("liveCount"),
         livePlaying = o.optBoolean("livePlaying"),

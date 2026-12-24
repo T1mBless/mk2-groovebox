@@ -83,6 +83,8 @@ interface Mk2Backend {
     fun sampleSetSnap(on: Boolean)
     fun sampleSetThru(on: Boolean)
     fun sampleSetChoke(on: Boolean)
+    fun padSetStretch(slot: Int, mode: String)
+    fun padSetStretchBars(slot: Int, bars: Float)
     fun sampleSetLink(on: Boolean)
     fun sampleAuditionSlice(index: Int)
     /** Picos 0..1 de [fromFrame, toFrame) en [buckets] bloques. */
@@ -226,6 +228,8 @@ object NativeBackend : Mk2Backend {
     override fun sampleSetSnap(on: Boolean) { NativeBridge.sampleSetSnap(on) }
     override fun sampleSetThru(on: Boolean) { NativeBridge.sampleSetThru(on) }
     override fun sampleSetChoke(on: Boolean) { NativeBridge.sampleSetChoke(on) }
+    override fun padSetStretch(slot: Int, mode: String) { NativeBridge.padSetStretch(slot, mode) }
+    override fun padSetStretchBars(slot: Int, bars: Float) { NativeBridge.padSetStretchBars(slot, bars) }
     override fun sampleSetLink(on: Boolean) { NativeBridge.sampleSetLink(on) }
     override fun sampleAuditionSlice(index: Int) { NativeBridge.sampleAuditionSlice(index) }
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =
@@ -349,6 +353,8 @@ object FakeBackend : Mk2Backend {
     override fun sampleSetSnap(on: Boolean) {}
     override fun sampleSetThru(on: Boolean) {}
     override fun sampleSetChoke(on: Boolean) {}
+    override fun padSetStretch(slot: Int, mode: String) {}
+    override fun padSetStretchBars(slot: Int, bars: Float) {}
     override fun sampleSetLink(on: Boolean) {}
     override fun sampleAuditionSlice(index: Int) {}
     override fun slotPeaksRange(slot: Int, fromFrame: Int, toFrame: Int, buckets: Int): FloatArray =

@@ -105,6 +105,8 @@ std::string repr(const std::string& v) { return "\"" + v + "\""; }
 
 namespace {
 
+#define CHECK_NEAR_ST(a, b) CHECK(std::fabs(static_cast<double>(a) - static_cast<double>(b)) < 1e-6)
+
 // Transporte falso: registra lo enviado e inyecta bytes de entrada.
 class FakeTransport : public MidiTransport {
 public:
@@ -878,9 +880,11 @@ TEST(mode_names_roundtrip_and_page_fields) {
                           "choke", "atk", "dec", "sus", "rel", "start", "end", "velsens",
                           "ftype", "cutoff", "reso", "fenv", "fdecay", "mach",
                           // M1.3 BAKE: campos nuevos al final
-                          "bwhat", "btune", "bmach", "bfilt", "btrim", "benv", "bnorm", "bake", "quality", "unbake"};
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(32));
-    for (size_t i = 0; i < pg.fields.size() && i < 32; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
+                          "bwhat", "btune", "bmach", "bfilt", "btrim", "benv", "bnorm", "bake", "quality", "unbake",
+                          // STRETCH: tambien al final
+                          "stretch", "slen"};
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(34));
+    for (size_t i = 0; i < pg.fields.size() && i < 34; ++i) CHECK_EQ(pg.fields[i].id, std::string(pids[i]));
     CHECK(!pg.fields[1].editable);  // sample
     CHECK(!pg.fields[2].editable);  // len
     CHECK(pg.fields[3].editable);
@@ -11546,6 +11550,455 @@ TEST(rec_button_does_not_light_the_overdub_led_but_overdub_does) {
         CHECK(r.gb.status().transport == Transport::Recording);
         CHECK_EQ(r.lastLed(static_cast<int>(Button::OVERDUB)), 2);
     }
+}
+
+// ---------------------------------------------------------------------------
+// STRETCH por pad
+// ---------------------------------------------------------------------------
+namespace {
+std::shared_ptr<Sample> stTone(size_t frames, int sr = kRate, double hz = 440.0) {
+    auto s = std::make_shared<Sample>();
+    s->name = "tone";
+    s->sampleRate = sr;
+    s->channels = 1;
+    s->data.resize(frames);
+    for (size_t i = 0; i < frames; ++i)
+        s->data[i] = static_cast<float>(0.4 * std::sin(2.0 * 3.14159265358979323846 * hz * static_cast<double>(i) / sr + 0.7));
+    return s;
+}
+// Frames que suena un golpe: hasta la ultima muestra audible.
+size_t stSounds(Rig& r, int slot, int maxFrames) {
+    r.gb.hostPadUp(slot);
+    r.render(20);
+    r.gb.hostPadDown(slot, 127);
+    const auto l = r.capture(maxFrames / kBlock + 2);
+    r.gb.hostPadUp(slot);
+    size_t last = 0;
+    for (size_t i = 0; i < l.size(); ++i)
+        if (std::fabs(l[i]) > 1e-4f) last = i + 1;
+    return last;
+}
+std::string stState(Rig& r, int slot) {
+    r.gb.selectSlot(slot);
+    return r.gb.status().sampleEdit.stretchState;
+}
+bool stReady(Rig& r, int slot) {
+    return waitFor(r, [&] { return stState(r, slot) == "ready"; }, 20000);
+}
+}  // namespace
+
+TEST(stretch_activation_picks_the_closest_length_and_fields_show_it) {
+    Rig r;
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.loadSampleToSlot(0, stTone(kRate), "tone"));  // 1 s: medio compas a 120 BPM
+    r.gb.setMode(Mode::Program);
+    r.gb.selectSlot(0);
+    CHECK_EQ(fieldValue(r, "stretch"), std::string("OFF"));
+    CHECK_EQ(fieldValue(r, "slen"), std::string("-"));
+    r.gb.adjustField(fieldIdx(r, "stretch"), 1, false);
+    CHECK_EQ(fieldValue(r, "stretch"), std::string("TAPE"));
+    CHECK_EQ(fieldValue(r, "slen"), std::string("1/2BAR x1.00"));
+    r.gb.adjustField(fieldIdx(r, "slen"), 1, false);
+    CHECK_EQ(fieldValue(r, "slen"), std::string("1BAR x2.00"));
+    r.gb.adjustField(fieldIdx(r, "stretch"), 1, false);  // BEATS conserva el largo
+    CHECK_EQ(fieldValue(r, "slen"), std::string("1BAR ..."));
+    CHECK(stReady(r, 0));
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "slen"), std::string("1BAR x2.00"));
+    CHECK(r.gb.padSetStretchBars(0, 16.0f));  // 32x: fuera de rango
+    r.render(40);
+    CHECK(waitFor(r, [&] { return r.gb.status().message.find("OUT OF RANGE") != std::string::npos || stState(r, 0) == "range"; }));
+    CHECK_EQ(stState(r, 0), std::string("range"));
+    r.gb.setMode(Mode::Program);
+    CHECK_EQ(fieldValue(r, "slen"), std::string("16BAR RANGE"));
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - kRate) <= 2);  // suena el original
+    CHECK(!r.gb.padSetStretch(0, "zzz"));
+}
+
+TEST(stretch_tempo_burst_renders_once_and_the_new_length_is_exact) {
+    Rig r;
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.loadSampleToSlot(0, stTone(kRate), "tone"));
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.padSetStretch(0, "smooth"));
+    CHECK(r.gb.padSetStretchBars(0, 1.0f));  // 2 s
+    CHECK(stReady(r, 0));
+    CHECK_EQ(r.gb.stretchRenderCount(), 1u);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+    for (int i = 1; i <= 30; ++i) {  // girar el tempo: 121..150
+        r.gb.setBpm(120.0 + i);
+        r.render(2);
+        r.gb.pumpUi();
+    }
+    // mientras tanto sigue sonando el render anterior (2 s), no el original
+    CHECK(stReady(r, 0));
+    CHECK_EQ(r.gb.stretchRenderCount(), 2u);
+    const long long want = std::llround(4.0 * 60.0 / 150.0 * kRate);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - want) <= 1);
+    // TAPE sigue al tempo sin render
+    CHECK(r.gb.padSetStretch(0, "tape"));
+    r.gb.setBpm(100.0);
+    r.render(80);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 4 * kRate)) - std::llround(2.4 * kRate)) <= 1);
+    CHECK_EQ(r.gb.stretchRenderCount(), 2u);
+}
+
+TEST(stretch_region_change_invalidates_and_renders_again) {
+    Rig r;
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.loadSampleToSlot(0, stTone(kRate), "tone"));
+    CHECK(r.gb.padSetStretch(0, "beats"));
+    CHECK(r.gb.padSetStretchBars(0, 1.0f));
+    CHECK(stReady(r, 0));
+    r.gb.selectSlot(0);
+    r.gb.sampleSetEnd(kRate / 2);
+    CHECK_EQ(stState(r, 0), std::string("rendering"));
+    // hasta que llega el render nuevo suena la region original
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, kRate / 2 + 2000)) - kRate / 2) <= 1);
+    CHECK(stReady(r, 0));
+    CHECK_EQ(r.gb.stretchRenderCount(), 2u);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+    CHECK(r.gb.padSetStretch(0, "off"));
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - kRate / 2) <= 1);
+}
+
+TEST(stretch_change_while_rendering_ends_with_the_last_request) {
+    Rig r;
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.loadSampleToSlot(0, stTone(20 * kRate), "long"));
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.padSetStretch(0, "smooth"));
+    CHECK(r.gb.padSetStretchBars(0, 16.0f));  // 32 s de render
+    CHECK(waitFor(r, [&] { return r.gb.isBusy(); }, 20000));
+    r.gb.selectSlot(0);
+    r.gb.sampleSetEnd(kRate);  // 1 s: el render en curso queda obsoleto
+    CHECK(r.gb.padSetStretchBars(0, 1.0f));
+    CHECK(stReady(r, 0));
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+}
+
+TEST(stretch_copy_chops_sharing_a_sample_and_new_project) {
+    Rig r;
+    r.gb.setBpm(120.0);
+    const auto s = stTone(2 * kRate);
+    CHECK(r.gb.loadSampleToSlot(0, s, "tone"));
+    r.gb.selectSlot(0);
+    r.gb.setMode(Mode::SampleEdit);
+    CHECK(r.gb.sampleChop("equal", 2, 0.5f, 1));
+    CHECK(r.gb.padSetStretch(0, "beats"));  // el apply deja los pads nuevos sin stretch
+    CHECK(r.gb.sampleApply(16, "pads"));
+    settle(r);
+    CHECK(r.gb.slotSample(16) == r.gb.slotSample(17));
+    CHECK_EQ(stState(r, 16), std::string("off"));
+    CHECK_EQ(stState(r, 17), std::string("off"));
+    CHECK(r.gb.padSetStretch(16, "beats"));
+    CHECK(r.gb.padSetStretchBars(16, 1.0f));  // 2 s
+    CHECK(r.gb.padSetStretch(17, "smooth"));
+    CHECK(r.gb.padSetStretchBars(17, 0.25f));  // 0,5 s
+    CHECK(stReady(r, 16));
+    CHECK(stReady(r, 17));
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 16, 3 * kRate)) - 2 * kRate) <= 1);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 17, 3 * kRate)) - kRate / 2) <= 1);
+    // TRIM: los campos estan al final de la pagina SAMPLE
+    r.gb.selectSlot(16);
+    r.gb.setMode(Mode::SampleEdit);
+    const auto pg = r.gb.page();
+    CHECK(pg.fields.size() > 2);
+    CHECK_EQ(pg.fields[pg.fields.size() - 2].id, std::string("stretch"));
+    CHECK_EQ(pg.fields.back().id, std::string("slen"));
+    CHECK_EQ(pg.fields.back().value, std::string("1BAR x2.00"));
+    // COPY copia el stretch y comparte el render
+    const auto renders = r.gb.stretchRenderCount();
+    r.gb.setMode(Mode::Main);
+    CHECK(r.attach());
+    r.render(4);
+    r.gb.setBank(1);
+    r.down(Button::COPY);
+    r.padHit(0, 100);
+    r.padHit(4, 100);
+    r.up(Button::COPY);
+    r.gb.pumpUi();
+    CHECK(stReady(r, 20));
+    CHECK_EQ(r.gb.stretchRenderCount(), renders);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 20, 3 * kRate)) - 2 * kRate) <= 1);
+    r.gb.newProject();
+    settle(r);
+    CHECK(r.gb.loadSampleToSlot(16, stTone(kRate), "tone"));
+    CHECK_EQ(stState(r, 16), std::string("off"));
+}
+
+TEST(stretch_bake_prints_what_you_hear_and_unbake_restores_it) {
+    for (const char* mode : {"tape", "beats"}) {
+        Rig r;
+        r.gb.setBpm(120.0);
+        CHECK(r.gb.loadSampleToSlot(0, stTone(kRate), "tone"));
+        CHECK(r.gb.padSetStretch(0, mode));
+        CHECK(r.gb.padSetStretchBars(0, 1.0f));
+        if (std::string(mode) == "beats") CHECK(stReady(r, 0));
+        r.gb.setMode(Mode::Program);
+        r.gb.selectSlot(0);
+        bakeWithEnter(r, "bake");
+        CHECK(std::llabs(static_cast<long long>(r.gb.slotInfo(0).frames) - 2 * kRate) <= 1);
+        CHECK_EQ(fieldValue(r, "stretch"), std::string("OFF"));
+        CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+        r.gb.setMode(Mode::Program);
+        r.gb.focusField(fieldIdx(r, "unbake"));
+        r.gb.pressEnter();
+        CHECK_EQ(r.gb.slotInfo(0).frames, static_cast<std::int64_t>(kRate));
+        CHECK_EQ(fieldValue(r, "stretch"), std::string(std::string(mode) == "tape" ? "TAPE" : "BEATS"));
+        if (std::string(mode) == "beats") CHECK(stReady(r, 0));
+        CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+    }
+}
+
+TEST(stretch_project_roundtrip_old_projects_load_off_and_export_includes_it) {
+    Lib l("stretch_prj");
+    Rig r;
+    r.gb.setBpm(120.0);
+    r.gb.setMediaLibrary(l.lib);
+    CHECK(r.gb.loadSampleToSlot(0, stTone(kRate), "tone"));
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.padSetStretch(0, "beats"));
+    CHECK(r.gb.padSetStretchBars(0, 1.0f));
+    CHECK(stReady(r, 0));
+    CHECK_EQ(r.gb.saveProject("st"), std::string("st"));
+    settle(r);
+    CHECK(!r.gb.status().project.dirty);
+    const fs::path pj = fs::path(l.projDir) / "st" / "project.json";
+    std::string text;
+    {
+        std::ifstream f(pj, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    CHECK(text.find("\"stretch\": \"beats\"") != std::string::npos);
+    CHECK(text.find("\"version\": 8") != std::string::npos);
+
+    // export: un golpe en el tick 0 suena 2 s aunque la region sea de 1 s (el export hace su propio motor)
+    const SeqEvent ev[] = {mkEv(0, 0, 127)};
+    r.gb.seqSetLength(2);
+    r.render(2);
+    CHECK(r.gb.engine().loadSequence(ev, 1));
+    r.render(2);
+    r.gb.exportWav("seq", 1);
+    settle(r);
+    std::vector<float> file;
+    std::uint32_t frames = 0;
+    CHECK(readWavLeft(r.gb.status().seq.exportPath, file, frames));
+    size_t first = file.size(), last = 0;
+    for (size_t i = 0; i < file.size(); ++i)
+        if (std::fabs(file[i]) > 1e-4f) {
+            first = std::min(first, i);
+            last = i + 1;
+        }
+    CHECK(std::llabs(static_cast<long long>(last - first) - 2 * kRate) <= 2);
+
+    CHECK(r.gb.padSetStretch(0, "off"));
+    CHECK(r.gb.status().project.dirty);
+    CHECK(r.gb.loadProject("st"));
+    settle(r);
+    CHECK(stReady(r, 0));
+    CHECK_EQ(r.gb.status().sampleEdit.stretch, std::string("beats"));
+    CHECK_NEAR_ST(r.gb.status().sampleEdit.stretchBars, 1.0f);
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - 2 * kRate) <= 1);
+
+    // proyecto viejo (sin los campos): carga en OFF
+    const size_t a = text.find("\"stretch\":");
+    const size_t b = text.find("\"send\"", a);
+    CHECK(a != std::string::npos && b != std::string::npos);
+    if (a != std::string::npos && b != std::string::npos) text.erase(a, b - a);
+    {
+        std::ofstream f(pj, std::ios::binary | std::ios::trunc);
+        f << text;
+    }
+    CHECK(r.gb.loadProject("st"));
+    settle(r);
+    r.render(4);
+    CHECK_EQ(stState(r, 0), std::string("off"));
+    CHECK(std::llabs(static_cast<long long>(stSounds(r, 0, 3 * kRate)) - kRate) <= 1);
+}
+
+// ---------------------------------------------------------------------------
+// TRIM: los pads del banco tocan su corte por el Sampler, sin grabar
+// ---------------------------------------------------------------------------
+namespace {
+// Cortes en los pads 0..3 (ver trimRig), pagina SAMPLE con el pad 1 en TRIM y el controlador puesto.
+void trimPadRig(Rig& r) {
+    CHECK(r.attach());
+    trimRig(r);
+    r.gb.selectSlot(1);
+    CHECK_EQ(r.gb.status().sampleEdit.chop, std::string("trim"));
+}
+void padPushT(Rig& r, int pad, int vel = 127) { r.t.inject({0x99, kPadNotes[static_cast<size_t>(pad)], static_cast<std::uint8_t>(vel)}); }
+void padLiftT(Rig& r, int pad) { r.t.inject({0x89, kPadNotes[static_cast<size_t>(pad)], 0}); }
+size_t lastAudible(const std::vector<float>& l) {
+    size_t last = 0;
+    for (size_t i = 0; i < l.size(); ++i)
+        if (std::fabs(l[i]) > 1e-4f) last = i + 1;
+    return last;
+}
+// Silencia todo y deja que acaben las voces anteriores.
+void quiet(Rig& r) {
+    r.gb.sampleAudition(-2);
+    r.render(400);
+}
+void noteOnMode(Rig& r, int slot) {
+    const Mode was = r.gb.page().mode;
+    r.gb.selectSlot(slot);
+    r.gb.setMode(Mode::Program);
+    r.gb.adjustField(fieldIdx(r, "mode"), 1, false);
+    CHECK_EQ(fieldValue(r, "mode"), std::string("NOTEON"));
+    r.gb.setMode(was);
+}
+}  // namespace
+
+TEST(trim_pad_hit_plays_through_the_sampler_with_its_stretch) {
+    Rig r;
+    trimPadRig(r);
+    r.gb.setBpm(120.0);
+    CHECK(r.gb.padSetStretch(1, "tape"));
+    CHECK(r.gb.padSetStretchBars(1, 0.25f));  // un tiempo: medio segundo
+    quiet(r);
+    padPushT(r, 1);
+    const auto l = r.capture(2 * kRate / kBlock);
+    padLiftT(r, 1);
+    CHECK(std::llabs(static_cast<long long>(lastAudible(l)) - kRate / 2) <= 2);
+}
+
+TEST(trim_pad_hit_on_another_cut_selects_it_and_keeps_focus_and_zoom) {
+    Rig r;
+    trimPadRig(r);
+    r.gb.adjustField(fieldIdx(r, "zoom"), 2, false);
+    const int zoom = r.gb.status().sampleEdit.zoom;
+    r.gb.focusField(fieldIdx(r, "end"));
+    r.padHit(2, 100);
+    auto se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slot, 2);
+    CHECK(se.trim);
+    CHECK_EQ(se.start, 40000);
+    CHECK_EQ(se.end, 60000);
+    CHECK_EQ(se.zoom, zoom);
+    CHECK_EQ(focusId(r), std::string("end"));
+    r.padHit(0, 100);
+    se = r.gb.status().sampleEdit;
+    CHECK_EQ(se.slot, 0);
+    CHECK_EQ(se.end, 20000);
+    CHECK_EQ(focusId(r), std::string("end"));
+}
+
+TEST(trim_pad_hit_on_a_whole_or_empty_or_muted_pad) {
+    Rig r;
+    trimPadRig(r);
+    CHECK(r.gb.loadSampleToSlot(5, stTone(kRate), "tone"));
+    r.gb.selectSlot(1);
+    quiet(r);
+    padPushT(r, 5);  // no es un corte: suena y no cambia nada
+    CHECK(lastAudible(r.capture(20)) > 0);
+    padLiftT(r, 5);
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 1);
+    CHECK(r.gb.status().sampleEdit.trim);
+    quiet(r);
+    r.padHit(9, 100);  // vacio: nada
+    CHECK_EQ(lastAudible(r.capture(20)), static_cast<size_t>(0));
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 1);
+    r.gb.toggleSlotMute(5);
+    quiet(r);
+    r.padHit(5, 100);
+    CHECK_EQ(lastAudible(r.capture(20)), static_cast<size_t>(0));
+}
+
+TEST(trim_pad_hits_are_not_recorded) {
+    Rig r;
+    trimPadRig(r);
+    r.gb.setMode(Mode::Main);  // en SAMPLE, PLAY es la preescucha: se graba desde MAIN y se entra despues
+    r.press(Button::RECORD);
+    r.press(Button::PLAY);
+    r.render(600);
+    r.gb.setMode(Mode::SampleEdit);
+    r.gb.selectSlot(1);
+    CHECK(r.gb.status().transport == Transport::Recording);
+    for (int i = 0; i < 4; ++i) {
+        r.padHit(i, 127);
+        r.render(10);
+    }
+    r.gb.sampleAudition(2);
+    r.render(10);
+    CHECK_EQ(r.gb.engine().snapshotStatus().eventCount, 0u);
+}
+
+TEST(trim_note_on_pad_releases_on_pad_up_and_on_leaving_page_or_bank) {
+    Rig r;
+    trimPadRig(r);
+    noteOnMode(r, 1);
+    r.gb.selectSlot(1);
+    const auto held = [&] {
+        quiet(r);
+        padPushT(r, 1);
+        r.render(8);
+        CHECK(lastAudible(r.capture(4)) > 0);
+    };
+    const auto silentSoon = [&] {
+        r.render(12);  // release de 30 ms
+        CHECK_EQ(lastAudible(r.capture(8)), static_cast<size_t>(0));
+    };
+    held();
+    padLiftT(r, 1);
+    silentSoon();
+    held();
+    r.gb.setMode(Mode::Main);
+    silentSoon();
+    padLiftT(r, 1);
+    r.gb.setMode(Mode::SampleEdit);
+    r.gb.selectSlot(1);
+    held();
+    r.gb.setBank(1);
+    silentSoon();
+    padLiftT(r, 1);
+    r.gb.setBank(0);
+    held();
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));  // salir de TRIM
+    silentSoon();
+    padLiftT(r, 1);
+    CHECK(r.gb.sampleChop("trim", 4, 50, 1));
+    // tablet: sin suelta propia; al salir de la pagina se suelta
+    quiet(r);
+    r.gb.sampleAudition(1);
+    r.render(8);
+    CHECK(lastAudible(r.capture(4)) > 0);
+    r.gb.setMode(Mode::Main);
+    silentSoon();
+}
+
+TEST(trim_tablet_touches_and_pad_leds) {
+    Rig r;
+    trimPadRig(r);
+    quiet(r);
+    r.gb.sampleAudition(2);  // minirejilla: el pad del banco
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 2);
+    CHECK(lastAudible(r.capture(20)) > 0);
+    quiet(r);
+    r.gb.sampleLiveHit(3);
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 3);
+    CHECK(lastAudible(r.capture(20)) > 0);
+    quiet(r);
+    r.gb.sampleAuditionSlice(0);  // region de la onda: el pad seleccionado
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 3);
+    CHECK(lastAudible(r.capture(20)) > 0);
+    const PadColors c = paintPads(r);
+    CHECK_EQ(c[3][0], 127);
+    for (int p = 0; p < 3; ++p) CHECK(c[static_cast<size_t>(p)][0] + c[static_cast<size_t>(p)][1] + c[static_cast<size_t>(p)][2] > 0);
+    for (int p = 4; p < 16; ++p) CHECK_EQ(c[static_cast<size_t>(p)][0] + c[static_cast<size_t>(p)][1] + c[static_cast<size_t>(p)][2], 0);
+}
+
+TEST(outside_trim_the_sample_page_pads_still_only_preview) {
+    Rig r;
+    trimPadRig(r);
+    CHECK(r.gb.sampleChop("equal", 4, 50, 1));
+    r.gb.toggleSlotMute(1);  // el mute no afecta a la preescucha
+    quiet(r);
+    r.padHit(1, 100);
+    CHECK(lastAudible(r.capture(20)) > 0);
+    CHECK_EQ(r.gb.status().sampleEdit.slot, 1);
+    CHECK_EQ(r.gb.status().sampleEdit.sel, 1);
 }
 
 // ---------------------------------------------------------------------------

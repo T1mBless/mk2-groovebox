@@ -538,6 +538,74 @@ struct ThrowSaved {
 };
 constexpr std::int64_t kSpringMs = 150, kThrowMs = 100;
 
+// --- STRETCH (ver stretch.hpp) ---
+constexpr std::int64_t kStretchDebounceMs = 250;              // se renderiza tras este tiempo sin cambios
+constexpr std::size_t kStretchMemBytes = 256u * 1024u * 1024u;  // tope de la memoria de TODOS los renders distintos
+
+// Lo que identifica un render: sample de origen, region, modo y duracion. Vacia (sin src) = no hace falta render.
+struct StretchKey {
+    std::shared_ptr<const Sample> src;
+    std::uint32_t start = 0, end = 0;
+    StretchMode mode = StretchMode::Off;
+    double len = 0.0;  // duracion destino en frames de src
+    bool operator==(const StretchKey& o) const {
+        return src == o.src && start == o.start && end == o.end && mode == o.mode && len == o.len;
+    }
+    bool operator!=(const StretchKey& o) const { return !(*this == o); }
+};
+enum class StretchState { Off, Empty, Tape, Ready, Pending, Range, TooLong, Mem };
+const char* stretchStateId(StretchState s) {
+    static const char* const n[8] = {"off", "empty", "tape", "ready", "rendering", "range", "toolong", "mem"};
+    return n[static_cast<int>(s)];
+}
+const char* stretchModeId(StretchMode m) {
+    static const char* const n[4] = {"off", "tape", "beats", "smooth"};
+    return n[static_cast<int>(m) & 3];
+}
+std::string stretchBarsText(float bars) {  // "1/4", "1/2", "2"
+    if (bars < 0.3f) return "1/4";
+    if (bars < 0.9f) return "1/2";
+    return std::to_string(static_cast<int>(std::lround(bars)));
+}
+struct StretchInfo {
+    StretchState state = StretchState::Off;
+    double ratio = 0.0;
+    StretchKey key;  // solo BEATS / SMOOTH dentro de los limites
+};
+// Que le pasa a un pad con STRETCH a este tempo (sin mirar lo instalado).
+StretchInfo stretchInfoOf(const PadParams& p, const std::shared_ptr<const Sample>& smp, double bpm) {
+    StretchInfo r;
+    if (p.stretchMode == StretchMode::Off) return r;
+    std::uint32_t a = 0, b = 0;
+    if (!smp || !stretchRegion(p.sampleStart, p.sampleEnd, smp->frames(), a, b)) {
+        r.state = StretchState::Empty;
+        return r;
+    }
+    r.ratio = stretchRatio(b - a, smp->sampleRate, p.stretchBars, bpm);
+    const StretchFit fit = stretchCheck(p.stretchMode, b - a, smp->sampleRate, p.stretchBars, bpm);
+    if (fit != StretchFit::Ok) {
+        r.state = fit == StretchFit::Range ? StretchState::Range : StretchState::TooLong;
+    } else if (p.stretchMode == StretchMode::Tape) {
+        r.state = StretchState::Tape;
+    } else {
+        r.state = StretchState::Pending;
+        r.key.src = smp;
+        r.key.start = a;
+        r.key.end = b;
+        r.key.mode = p.stretchMode;
+        r.key.len = r.ratio * static_cast<double>(b - a);
+    }
+    return r;
+}
+struct StretchPad {
+    StretchKey want, inst;                        // lo que hace falta / lo instalado en el Sampler
+    std::shared_ptr<const StretchRender> render;  // lo instalado (el Sampler tiene su propia referencia)
+    std::int64_t since = 0;                       // cuando cambio `want` (debounce)
+    StretchState warned = StretchState::Off;      // ultimo aviso dado en el LCD
+    float warnedBars = 0.0f;
+    bool mem = false;                             // no cabe en kStretchMemBytes
+};
+
 struct ConfirmState {
     int kind = 0;  // 0 ninguna, 1 guardar proyecto, 2 cargar proyecto, 3 BAKE, 4 calidad rapida (arg = calidad), 5 apply, 6 crop,
                    // 7..10 secuencias, 11 proyecto nuevo
@@ -586,7 +654,7 @@ struct RecUndo {
     Rgb hue;
 };
 
-enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop, Export, New };
+enum class JobKind { List, LoadSlot, Save, LoadProject, Autosave, AutoName, Bake, SeChop, SeApply, SeCrop, Export, New, Stretch };
 struct Job {
     JobKind kind = JobKind::List;
     std::string id, name;
@@ -682,6 +750,8 @@ struct Ctl {
     int palette = 0;
     bool modeHeld = false, modeUsed = false, copyHeld = false, tuneHeld = false, eraseHeld = false;
     int copyA = -1;
+    std::array<int, 16> trimHeld{};      // TRIM: slot + 1 que mantiene cada pad fisico (0 = ninguno)
+    std::array<bool, kSlots> trimTapped{};  // TRIM: slots tocados desde la tablet (no tienen suelta)
     int lastTuneMsg = 1000;
     std::array<bool, kSlots> muted{};  // mute del usuario (lo que se guarda y se muestra)
     // Mezclador y FX (M6-B). El solo no se guarda; effMute = ultimo mute EFECTIVO enviado al Engine.
@@ -807,6 +877,7 @@ struct PageSnap {
     std::array<bool, kSlots> muted{}, noteOn{}, solo{};
     bool anySolo = false;
     PadParams selParams;
+    double selStretchSecs = 0.0;  // duracion (a tune 0) del pad seleccionado si el STRETCH se aplica
     lcdc::Model sm;       // datos de SEQ / STEP / NEXT SEQ / SONG (LCD y LEDs)
     bool blink = false;
     bool about = false;                 // creditos abiertos
@@ -827,6 +898,7 @@ struct PageSnap {
         bool trim = false;             // chop == TRIM
         int slot = 0;
         std::vector<std::pair<int, std::int64_t>> nb;  // TRIM: otros pads con el mismo Sample (slot, frame de inicio)
+        std::uint16_t cutPads = 0;     // TRIM: pads del banco visible que son cortes (LEDs)
         std::shared_ptr<const Sample> smp;
         std::int64_t vs = 0, vl = 1, start = 0, end = 0, cursor = 0;
         std::vector<std::uint32_t> slices;
@@ -869,6 +941,10 @@ struct Groovebox::Impl {
 
     ~Impl() {
         rec.shutdown();  // el grabador llama a recCommit: primero el
+        {   // desde aqui nadie puede volver a arrancar el trabajador (stretchTick corre tambien en el hilo de UI)
+            std::lock_guard<std::mutex> lk(ctlMu);
+            closing = true;
+        }
         stopWorker();      // primero el trabajador: ya no hay mas E/S
         finalAutosave();   // guarda lo pendiente (sin esperar al audio mas de 100 ms)
         silence();
@@ -1289,6 +1365,7 @@ struct Groovebox::Impl {
         if (m == ctl.mode) return;
         if (ctl.mode == Mode::Browse) brLeaveLocked();
         if (ctl.mode == Mode::SampleEdit) {
+            trimReleaseLocked();
             se.liveOn = false;
             engine.previewStop();  // la audicion de slices acaba al salir de la pagina
         }
@@ -1404,6 +1481,164 @@ struct Groovebox::Impl {
         PadParams& p = padParams[static_cast<size_t>(slot)];
         f(p);
         engine.sampler().setPadParams(slot, p);
+        if (p.stretchMode != StretchMode::Off) startWorker();  // el render y sus reintentos van en el trabajador
+        stretchRefreshLocked(slot, clock());  // quita ya el render que deja de valer y avisa si no se puede aplicar
+    }
+
+    // ---- STRETCH (ctlMu salvo stretchTick / jobStretch) ----
+    // Al activar, el largo arranca en el valor mas cercano a la duracion natural de la region al tempo actual.
+    void setStretchModeLocked(int slot, StretchMode m) {
+        const auto smp = sampleAt(slot);
+        editPad(slot, [&](PadParams& q) {
+            std::uint32_t a = 0, b = 0;
+            if (q.stretchMode == StretchMode::Off && m != StretchMode::Off && smp &&
+                stretchRegion(q.sampleStart, q.sampleEnd, smp->frames(), a, b))
+                q.stretchBars = stretchDefaultBars(b - a, smp->sampleRate, currentBpm(clock()));
+            q.stretchMode = m;
+        });
+    }
+    StretchInfo stretchInfoLocked(int slot) const {
+        const auto k = static_cast<size_t>(slot);
+        StretchInfo r = stretchInfoOf(padParams[k], sampleAt(slot), currentBpm(clock()));
+        if (r.state == StretchState::Pending) {
+            if (stretch[k].inst == r.key) r.state = StretchState::Ready;
+            else if (stretch[k].mem) r.state = StretchState::Mem;
+        }
+        return r;
+    }
+    // Pone al dia lo que hace falta en el slot; quita el render que ya no se usa y avisa de lo que no se puede aplicar.
+    StretchInfo stretchRefreshLocked(int slot, std::int64_t now) {
+        const auto k = static_cast<size_t>(slot);
+        StretchPad& sp = stretch[k];
+        const PadParams& p = padParams[k];
+        if (p.stretchMode == StretchMode::Off && !sp.render && !sp.want.src && sp.warned == StretchState::Off) return {};
+        StretchInfo in = stretchInfoOf(p, sampleAt(slot), currentBpm(now));
+        if (in.key != sp.want) {
+            sp.want = in.key;
+            sp.since = now;
+            sp.mem = false;
+            stretchGen[k].fetch_add(1);
+        }
+        if (!sp.want.src && sp.render && engine.sampler().setStretch(slot, nullptr)) {
+            sp.render.reset();
+            sp.inst = StretchKey();
+        }
+        const bool bad = in.state == StretchState::Range || in.state == StretchState::TooLong;
+        if (bad && (sp.warned != in.state || sp.warnedBars != p.stretchBars)) {
+            char b[64];
+            if (in.state == StretchState::Range) std::snprintf(b, sizeof b, "STRETCH %s: OUT OF RANGE x%.2f", slotLabel(slot).c_str(), in.ratio);
+            else std::snprintf(b, sizeof b, "STRETCH %s: MAX %.0fS", slotLabel(slot).c_str(), kStretchMaxSeconds);
+            say(b);
+        }
+        sp.warned = bad ? in.state : StretchState::Off;
+        sp.warnedBars = p.stretchBars;
+        return in;
+    }
+    // Memoria de los renders distintos instalados, sin contar el de `skip`.
+    std::size_t stretchBytesLocked(int skip) const {
+        std::vector<const StretchRender*> seen;
+        std::size_t n = 0;
+        for (int i = 0; i < kSlots; ++i) {
+            const StretchRender* r = stretch[static_cast<size_t>(i)].render.get();
+            if (i == skip || !r || std::find(seen.begin(), seen.end(), r) != seen.end()) continue;
+            seen.push_back(r);
+            n += r->audio.data.size() * sizeof(float);
+        }
+        return n;
+    }
+    static std::size_t stretchKeyBytes(const StretchKey& k) {
+        return static_cast<std::size_t>(k.len + 1.0) * static_cast<std::size_t>(k.src->channels) * sizeof(float);
+    }
+    // El slot necesita render ya (want distinto de lo instalado, estable y con sitio).
+    bool stretchDueLocked(int slot, std::int64_t now) {
+        StretchPad& sp = stretch[static_cast<size_t>(slot)];
+        if (!sp.want.src || sp.want == sp.inst || now - sp.since < kStretchDebounceMs * kMs) return false;
+        for (const StretchPad& o : stretch)
+            if (o.render && o.inst == sp.want) {  // identico a otro pad: se comparte, no ocupa mas
+                sp.mem = false;
+                return true;
+            }
+        const bool fits = stretchBytesLocked(slot) + stretchKeyBytes(sp.want) <= kStretchMemBytes;
+        if (!fits && !sp.mem) say("STRETCH " + slotLabel(slot) + ": MEM FULL");
+        sp.mem = !fits;
+        return fits;
+    }
+    // Tick de control (sin ctlMu): detecta cambios de tempo, region, sample, modo o largo y encola el render.
+    void stretchTick() {
+        std::lock_guard<std::mutex> lk(ctlMu);
+        const std::int64_t now = clock();
+        bool due = false;
+        for (int i = 0; i < kSlots; ++i) {
+            stretchRefreshLocked(i, now);
+            if (!stretchQueued && stretchDueLocked(i, now)) due = true;
+        }
+        if (due) {
+            stretchQueued = true;
+            startWorker();
+            Job j;
+            j.kind = JobKind::Stretch;
+            post(std::move(j));
+        }
+    }
+    void jobStretch() {
+        for (;;) {
+            StretchKey key;
+            std::shared_ptr<const StretchRender> r;
+            std::uint32_t gen = 0;
+            int slot = -1;
+            {
+                std::lock_guard<std::mutex> lk(ctlMu);
+                const std::int64_t now = clock();
+                for (int i = 0; i < kSlots && slot < 0 && workerRun.load(); ++i) {
+                    stretchRefreshLocked(i, now);
+                    if (stretchDueLocked(i, now)) slot = i;
+                }
+                if (slot < 0) {
+                    stretchQueued = false;
+                    return;
+                }
+                key = stretch[static_cast<size_t>(slot)].want;
+                gen = stretchGen[static_cast<size_t>(slot)].load();
+                for (const StretchPad& o : stretch)
+                    if (o.render && o.inst == key) r = o.render;
+            }
+            if (!r) {
+                const auto cancel = [this, slot, gen] { return stretchGen[static_cast<size_t>(slot)].load() != gen || !workerRun.load(); };
+                try {
+                    r = stretchRender(key.src, key.start, key.end, key.mode, key.len, cancel);
+                } catch (const std::bad_alloc&) {
+                    std::lock_guard<std::mutex> lk(ctlMu);
+                    stretch[static_cast<size_t>(slot)].since = clock() + 5 * kSec;  // se reintenta mas tarde
+                    say("STRETCH: MEM FULL");
+                    continue;
+                }
+                if (!r) {  // cancelado (hay una peticion mas nueva) o no se pudo: no insistir en bucle
+                    std::lock_guard<std::mutex> lk(ctlMu);
+                    if (stretchGen[static_cast<size_t>(slot)].load() == gen) stretch[static_cast<size_t>(slot)].since = clock() + 5 * kSec;
+                    continue;
+                }
+                stretchRenders.fetch_add(1);
+            }
+            std::lock_guard<std::mutex> lk(ctlMu);
+            const std::int64_t now = clock();
+            bool full = false;
+            for (int i = 0; i < kSlots; ++i) {  // obsoleto = ningun pad quiere ya esta clave: se descarta
+                stretchRefreshLocked(i, now);
+                StretchPad& sp = stretch[static_cast<size_t>(i)];
+                if (sp.want != key || sp.inst == key) continue;
+                if (!engine.sampler().setStretch(i, r)) {
+                    full = true;
+                    break;
+                }
+                sp.render = r;
+                sp.inst = key;
+            }
+            engine.sampler().collectGarbage();
+            if (full) {  // cola llena: el siguiente tick lo vuelve a intentar
+                stretchQueued = false;
+                return;
+            }
+        }
     }
 
     // ---- Mezclador, SOLO y FX (M6.1-B; ctlMu) ----
@@ -2765,6 +3000,7 @@ struct Groovebox::Impl {
     void setBankLocked(int nb) {
         nb = std::min(std::max(nb, 0), kBanks - 1);
         if (ctl.mode == Mode::StepSeq) ctl.stepSlot = nb * 16 + stepSlotLocked() % 16;
+        if (nb != bank.load()) trimReleaseLocked();
         bank = nb;
     }
 
@@ -3377,6 +3613,25 @@ struct Groovebox::Impl {
             }
             sm.setMachine(gm);
             sm.setMasterGainDb(static_cast<float>(volDb));
+            // STRETCH al tempo del export: se reusa el render instalado o se hace aqui (los identicos, una vez)
+            std::vector<std::pair<StretchKey, std::shared_ptr<const StretchRender>>> done2;
+            for (int i = 0; i < kSlots; ++i) {
+                const auto k = static_cast<size_t>(i);
+                const StretchKey key = stretchInfoOf(pads[k], smps[k], st.tempo).key;
+                if (!key.src) continue;
+                std::shared_ptr<const StretchRender> r;
+                for (const auto& d : done2)
+                    if (d.first == key) r = d.second;
+                if (!r) {
+                    std::lock_guard<std::mutex> lk(ctlMu);
+                    for (const StretchPad& o : stretch)
+                        if (o.render && o.inst == key) r = o.render;
+                }
+                if (!r) r = stretchRender(key.src, key.start, key.end, key.mode, key.len);
+                if (!r) continue;
+                done2.emplace_back(key, r);
+                sm.setStretch(i, r);
+            }
         }
         for (int i = 0; i < kSlots; ++i)
             if (mut[static_cast<size_t>(i)]) eng->setSlotMute(i, true);
@@ -3696,6 +3951,50 @@ struct Groovebox::Impl {
             f.push_back(std::move(x));
         }
         bakeFields(f, s);
+        stretchFields(f, s);
+    }
+
+    // ---- STRETCH (al FINAL de PROGRAM y de SAMPLE/TRIM para no mover indices) ----
+    void stretchFields(std::vector<Field>& f, int s) {
+        const PadParams& p = padParams[static_cast<size_t>(s)];
+        const bool on = p.stretchMode != StretchMode::Off;
+        {
+            static const char* const n[4] = {"OFF", "TAPE", "BEATS", "SMOOTH"};
+            Field x = mk("stretch", "Stretch", n[static_cast<int>(p.stretchMode) & 3]);
+            x.adjust = [this, s](int d, Gran g) {
+                const int cur = static_cast<int>(padParams[static_cast<size_t>(s)].stretchMode);
+                setStretchModeLocked(s, static_cast<StretchMode>(std::min(3, std::max(0, cur + enumStep(d, g)))));
+            };
+            x.setDefault = [this, s] { setStretchModeLocked(s, StretchMode::Off); };
+            x.norm = [this, s](double v) { setStretchModeLocked(s, static_cast<StretchMode>(std::min(3, std::max(0, static_cast<int>(v * 4))))); };
+            f.push_back(std::move(x));
+        }
+        {
+            std::string v = "-";
+            if (on) {
+                const StretchInfo in = stretchInfoLocked(s);
+                v = stretchBarsText(p.stretchBars) + "BAR";
+                if (in.state == StretchState::Pending) v += " ...";
+                else if (in.state == StretchState::Ready || in.state == StretchState::Tape) v += fmt(" x%.2f", in.ratio);
+                else if (in.state == StretchState::Range) v += " RANGE";
+                else if (in.state == StretchState::TooLong) v += " >90S";
+                else if (in.state == StretchState::Mem) v += " MEM";
+            }
+            Field x = mk("slen", "SLen", v, on);
+            auto setIdx = [this, s](int i) {
+                editPad(s, [&](PadParams& q) { q.stretchBars = kStretchLens[std::min(std::max(i, 0), kStretchLenCount - 1)]; });
+            };
+            x.adjust = [this, s, setIdx](int d, Gran g) {
+                setIdx(stretchLenIndex(padParams[static_cast<size_t>(s)].stretchBars) + enumStep(d, g));
+            };
+            x.setDefault = [this, s] {  // el mas cercano a la duracion natural
+                const StretchMode m = padParams[static_cast<size_t>(s)].stretchMode;
+                setStretchModeLocked(s, StretchMode::Off);
+                setStretchModeLocked(s, m);
+            };
+            x.norm = [setIdx](double v2) { setIdx(static_cast<int>(v2 * kStretchLenCount)); };
+            f.push_back(std::move(x));
+        }
     }
 
     // ---- BAKE (campos al FINAL de PROGRAM para no mover indices) ----
@@ -4450,6 +4749,7 @@ struct Groovebox::Impl {
         const bool wasLive = se.chop == SeChop::Live;
         se.chop = c;
         if (wasLive && changed) seLiveStopLocked();
+        if (changed && c != SeChop::Trim) trimReleaseLocked();
         if (changed) se.liveHist.clear();
         // Entrar en LIVE empieza sin marcadores; salir de LIVE a MANUAL conserva los cortes (sin pads)
         seRecomputeLocked(changed && c == SeChop::Live);
@@ -4496,6 +4796,48 @@ struct Groovebox::Impl {
         engine.previewPlayRegion(se.smp, static_cast<std::uint32_t>(a), b >= fr ? 0u : static_cast<std::uint32_t>(b));
     }
     void seAuditionPadLocked(int pad, bool sliceOnly = false) { seAuditionLocked(pad, sliceOnly); }
+
+    // ---- TRIM: los pads del banco tocan de verdad (Sampler: PadParams, stretch, choke, mono) y no se graban ----
+    bool seTrimLocked() {
+        seSyncLocked();
+        return se.chop == SeChop::Trim;
+    }
+    // Mismo criterio de "corte" que seNeighborsLocked: sub-rango no vacio del sample.
+    bool slotIsCutLocked(int slot, const Sample& smp) const {
+        const std::int64_t fr = static_cast<std::int64_t>(smp.frames());
+        const PadParams& q = padParams[static_cast<size_t>(slot)];
+        const std::int64_t a = q.sampleStart;
+        const std::int64_t b = q.sampleEnd > 0 ? std::min<std::int64_t>(q.sampleEnd, fr) : fr;
+        return a < b && (a > 0 || b < fr);
+    }
+    // Golpe en un slot: vacio = nada; si es un corte pasa a ser el seleccionado; en mute no suena. true = disparado.
+    bool seTrimHitLocked(int slot, int vel) {
+        const auto smp = sampleAt(slot);
+        if (!smp || smp->frames() == 0) return false;
+        if (slotIsCutLocked(slot, *smp)) {
+            ctl.selectedSlot = slot;
+            seSyncLocked();
+        }
+        if (ctl.effMute[static_cast<size_t>(slot)]) return false;
+        engine.sampler().noteOn(slot, static_cast<std::uint8_t>(vel));
+        noteHit(slot, vel);
+        return true;
+    }
+    void seTrimTapLocked(int slot) {
+        if (seTrimHitLocked(slot, fullLevel.load() ? 127 : 100)) ctl.trimTapped[static_cast<size_t>(slot)] = true;
+    }
+    // Suelta lo que TRIM dejo sonando en NOTE ON (al cambiar de pagina, banco o troceo).
+    void trimReleaseLocked() {
+        for (int& h : ctl.trimHeld) {
+            if (h > 0) engine.sampler().noteOff(h - 1);
+            h = 0;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            bool& t = ctl.trimTapped[static_cast<size_t>(s)];
+            if (t) engine.sampler().noteOff(s);
+            t = false;
+        }
+    }
 
     // ---- Apply / crop / undo ----
     bool seUndoAvailableLocked() {
@@ -4718,6 +5060,7 @@ struct Groovebox::Impl {
                 return;
             }
             PadParams tpl = padParams[static_cast<size_t>(j.slot)];
+            tpl.stretchMode = StretchMode::Off;  // los trozos nuevos suenan sin STRETCH (UNDO devuelve el anterior)
             if (j.choke) {
                 // Los trozos se cortan entre si (y cada uno a si mismo): grupo de choke compartido + MONO. Se usa el
                 // grupo del pad de origen si ya tiene uno; si no, el primero (1..8) que no use ningun otro pad.
@@ -5009,6 +5352,7 @@ struct Groovebox::Impl {
             };
             f.push_back(std::move(x));
         }
+        if (trim) stretchFields(f, ctl.selectedSlot);
     }
 
     void fillSampleEditLocked(SampleEditStatus& o) {
@@ -5037,6 +5381,14 @@ struct Groovebox::Impl {
         o.snap = se.snap;
         o.thru = se.thru;
         o.choke = se.choke;
+        {
+            const PadParams& p = padParams[static_cast<size_t>(se.slot)];
+            const StretchInfo in = stretchInfoLocked(se.slot);
+            o.stretch = stretchModeId(p.stretchMode);
+            o.stretchBars = p.stretchBars;
+            o.stretchState = stretchStateId(in.state);
+            o.stretchRatio = in.ratio;
+        }
         o.playhead = seLivePlayheadLocked();  // PLAY de la pagina SAMPLE: vale en cualquier troceo
         o.livePlaying = o.playhead >= 0;
         o.liveUndo = !se.liveHist.empty();
@@ -5848,6 +6200,11 @@ struct Groovebox::Impl {
             return false;
         }
         if (ctl.mode == Mode::SampleEdit) {  // SAMPLE: los pads tocan los slices (preescucha); no suenan ni se graban
+            if (seTrimLocked()) {  // TRIM: cada pad toca su propio corte por el Sampler (sin grabar)
+                const int vel = fullLevel.load() ? 127 : std::min(std::max(e.value, 1), 127);
+                if (seTrimHitLocked(slotHere, vel)) ctl.trimHeld[static_cast<size_t>(p)] = slotHere + 1;
+                return false;
+            }
             seAuditionPadLocked(p, shift.load());  // SHIFT + pad: audiciona solo su slice (comprobacion rapida)
             return false;
         }
@@ -5896,6 +6253,11 @@ struct Groovebox::Impl {
             case EventKind::Pad:
                 if (e.pad < 0 || e.pad > 15) return false;
                 if (e.pressed) return padPress(e, it);
+                if (int& th = ctl.trimHeld[static_cast<size_t>(e.pad)]; th > 0) {  // golpe de TRIM: se suelta en el Sampler
+                    engine.sampler().noteOff(th - 1);
+                    th = 0;
+                    return false;
+                }
                 {
                     const int slot = padSlot[static_cast<size_t>(e.pad)].exchange(-1);
                     if (slot < 0) {
@@ -6343,6 +6705,7 @@ struct Groovebox::Impl {
                 const int slot = a.exchange(-1);
                 if (slot >= 0) engine.padUp(slot, clock());
             }
+            trimReleaseLocked();
             engine.setErase(false);
             releaseBend();
             ctl.stripTouch = false;
@@ -6565,6 +6928,12 @@ struct Groovebox::Impl {
         }
         for (size_t i = 0; i < ps.noteOn.size(); ++i) ps.noteOn[i] = padParams[i].mode == PadParams::NoteOn;
         ps.selParams = padParams[static_cast<size_t>(ctl.selectedSlot)];
+        {
+            const StretchState st = stretchInfoLocked(ctl.selectedSlot).state;
+            ps.selStretchSecs = st == StretchState::Tape || st == StretchState::Ready
+                                    ? stretchTargetSeconds(ps.selParams.stretchBars, currentBpm(clock()))
+                                    : 0.0;
+        }
         if (ctl.confirm.kind != 0) {
             if (clock() > ctl.confirm.until) ctl.confirm = ConfirmState();
             else ps.confirm = ctl.confirm.text;
@@ -6587,8 +6956,15 @@ struct Groovebox::Impl {
             ps.se.trim = se.chop == SeChop::Trim;
             ps.se.slot = se.slot;
             ps.se.nb.clear();
-            if (ps.se.trim)
+            ps.se.cutPads = 0;
+            if (ps.se.trim) {
                 for (const SeNb& n : seNeighborsLocked()) ps.se.nb.emplace_back(n.slot, n.a);
+                const int base = bank.load() * kPadsPerBank;
+                for (int p = 0; p < kPadsPerBank; ++p) {
+                    const auto smp = sampleAt(base + p);
+                    if (smp && slotIsCutLocked(base + p, *smp)) ps.se.cutPads |= static_cast<std::uint16_t>(1u << p);
+                }
+            }
             ps.se.slicePad = ps.se.live ? se.slicePad : std::vector<int>();
             ps.se.hue = se.slot >= 0 ? hueAt(se.slot) : Rgb{};
         }
@@ -6648,6 +7024,10 @@ struct Groovebox::Impl {
                 bright = idx == ps.se.sel;
             }
             return bright ? liveHue : scaled(liveHue, 0.35f);
+        }
+        if (ps.view.mode == Mode::SampleEdit && ps.se.trim) {  // TRIM: los pads que son cortes; el seleccionado mas brillante
+            if (bk * kPadsPerBank + p == ps.se.slot) return mkRgb(127, 127, 127);
+            return (ps.se.cutPads >> p & 1u) ? scaled(hueColor(p, 16), 0.4f) : Rgb{};
         }
         if (ps.view.mode == Mode::SampleEdit) {  // pad k = slice k: encendido si existe, el seleccionado mas brillante
             if (p >= static_cast<int>(ps.se.slices.size())) return Rgb{};
@@ -7062,7 +7442,8 @@ struct Groovebox::Impl {
                 const double frames = static_cast<double>(smp->frames());
                 const double en = ps.selParams.sampleEnd > 0 ? std::min<double>(ps.selParams.sampleEnd, frames) : frames;
                 const double len = std::max(1.0, en - static_cast<double>(ps.selParams.sampleStart));
-                const double dur = len / smp->sampleRate / std::pow(2.0, ps.selParams.tuneSemis / 12.0);
+                const double natural = ps.selStretchSecs > 0.0 ? ps.selStretchSecs : len / smp->sampleRate;
+                const double dur = natural / std::pow(2.0, ps.selParams.tuneSemis / 12.0);
                 const double el = static_cast<double>(now - rt.selHitAt) * 1e-9;
                 if (el < dur) m.cursorPx = static_cast<int>(el / dur * 156.0);
             }
@@ -7202,6 +7583,7 @@ struct Groovebox::Impl {
     void controlTick() {
         const std::int64_t now = clock();
         cpuHighTick(now);
+        stretchTick();
         if (stressOn.load()) {
             std::lock_guard<std::mutex> lk(ctlMu);
             stressTickLocked(now);
@@ -7425,7 +7807,7 @@ struct Groovebox::Impl {
     // =========================================================================
     // ---- Trabajador: toda la E/S y la decodificacion ocurren aqui ----
     void startWorker() {
-        if (workerRun.exchange(true)) return;
+        if (closing.load() || workerRun.exchange(true)) return;
         worker = std::thread([this] { workerLoop(); });
     }
     void stopWorker() {
@@ -7491,6 +7873,7 @@ struct Groovebox::Impl {
             if (now - lastFxGc >= 250 * kMs) {  // efectos que el audio ya solto (nunca se liberan en el hilo de audio)
                 lastFxGc = now;
                 engine.collectGarbage();
+                engine.sampler().collectGarbage();  // renders de STRETCH sustituidos
             }
             const bool running = isRunning();
             if (wasRunning && !running && (lastAutoSaved == kNever || now - lastAutoSaved >= kAutosaveNs)) {
@@ -7518,6 +7901,7 @@ struct Groovebox::Impl {
             case JobKind::SeCrop: jobSeCrop(j); break;
             case JobKind::Export: jobExport(j); break;
             case JobKind::New: doNewProject(); break;
+            case JobKind::Stretch: jobStretch(); break;
             case JobKind::Autosave: {
                 bool need;
                 {
@@ -7973,6 +8357,11 @@ struct Groovebox::Impl {
             o.mach = true;
             o.env = false;
         }
+        {
+            std::lock_guard<std::mutex> lk(ctlMu);
+            o.bpm = currentBpm(clock());
+        }
+        if (bakeStretches(pad, src->frames(), src->sampleRate, o.bpm)) o.trim = true;  // se hornea la region estirada
         std::string err;
         bool cut = false;
         std::shared_ptr<Sample> out = bakeRender(src, pad, gm, rate.load(), o, err, &cut);
@@ -8124,6 +8513,8 @@ struct Groovebox::Impl {
             f.d(p.velSens);
             f.u(p.sampleStart);
             f.u(p.sampleEnd);
+            f.u(static_cast<std::uint64_t>(p.stretchMode));
+            f.d(p.stretchBars);
             f.u(static_cast<std::uint64_t>(p.filterType));
             f.d(p.cutoffHz);
             f.d(p.reso);
@@ -8355,6 +8746,7 @@ struct Groovebox::Impl {
                 setSrc(i, by[k]->source);
                 padParams[k] = by[k]->params;
                 sm.setPadParams(i, padParams[k]);
+                if (padParams[k].stretchMode != StretchMode::Off) startWorker();
             } else {
                 if (sampleAt(i)) {
                     sm.setSample(i, nullptr);
@@ -8741,6 +9133,11 @@ struct Groovebox::Impl {
     std::mutex ctlMu;  // Ctl + padParams + llamadas de control al Engine desde MIDI/anfitrión
     Ctl ctl;
     std::array<PadParams, kSlots> padParams;  // fuente de verdad de los parametros de cada pad (ctlMu)
+    std::array<StretchPad, kSlots> stretch;   // renders de STRETCH (ctlMu)
+    bool stretchQueued = false;               // ctlMu: hay un JobKind::Stretch en cola o en curso
+    std::array<std::atomic<std::uint32_t>, kSlots> stretchGen{};  // cambia con cada `want` nuevo (cancela renders viejos)
+    std::atomic<std::uint32_t> stretchRenders{0};                 // renders completados (pruebas)
+    std::atomic<bool> closing{false};                             // destruyendo: no arrancar el trabajador
     std::atomic<std::int64_t> tuneShowUntil{0};  // el strip muestra la afinacion hasta este instante
     std::atomic<std::int64_t> posShowUntil{0};   // ... o la posicion (FILTER/PITCH/VOL/FOCO) hasta este instante
     std::atomic<int> posLed{0};                  // LED 0..8 de esa posicion
@@ -8804,6 +9201,10 @@ void Groovebox::prepareAudio(int sampleRate, int maxBlockFrames, double outputLa
 }
 void Groovebox::sampleAuditionSlice(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (index == 0 && p_->seTrimLocked()) {  // TRIM: tocar la region = golpear el pad seleccionado
+        p_->seTrimTapLocked(p_->ctl.selectedSlot);
+        return;
+    }
     p_->seAuditionLocked(index, true);
 }
 void Groovebox::sampleSetThru(bool on) {
@@ -9423,6 +9824,25 @@ bool Groovebox::restoreAutosave() {
     return i.lastLoadOk.load();
 }
 
+// ---- STRETCH ----
+bool Groovebox::padSetStretch(int slot, const std::string& mode) {
+    if (slot < 0 || slot >= kSlots) return false;
+    for (int m = 0; m < 4; ++m)
+        if (mode == stretchModeId(static_cast<StretchMode>(m))) {
+            std::lock_guard<std::mutex> lk(p_->ctlMu);
+            p_->setStretchModeLocked(slot, static_cast<StretchMode>(m));
+            return true;
+        }
+    return false;
+}
+bool Groovebox::padSetStretchBars(int slot, float bars) {
+    if (slot < 0 || slot >= kSlots) return false;
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->editPad(slot, [&](PadParams& q) { q.stretchBars = stretchSnapBars(bars); });
+    return true;
+}
+std::uint32_t Groovebox::stretchRenderCount() const { return p_->stretchRenders.load(); }
+
 // ---- Edicion de samples ----
 std::shared_ptr<const Sample> Groovebox::slotSample(int slot) const { return p_->sampleAt(slot); }
 bool Groovebox::slotPeaksRange(int slot, std::int64_t fromFrame, std::int64_t toFrame, int buckets, std::vector<float>& out) const {
@@ -9506,6 +9926,10 @@ void Groovebox::sampleCrop() {
 }
 void Groovebox::sampleAudition(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
+    if (index >= 0 && index < kPadsPerBank && p_->seTrimLocked()) {  // TRIM: el indice es un pad del banco
+        p_->seTrimTapLocked(p_->bank.load() * kPadsPerBank + index);
+        return;
+    }
     p_->seAuditionLocked(index);
 }
 void Groovebox::sampleLiveToggle() {
@@ -9517,6 +9941,10 @@ void Groovebox::sampleLiveHit(int pad) {
     p_->seSyncLocked();
     if (pad < 0) {  // CHOP de la tablet: MANUAL = corte en el cabezal, LIVE = siguiente pad libre
         if (!p_->seLiveHitLocked(-1)) p_->say("PLAY FIRST");
+        return;
+    }
+    if (p_->seTrimLocked()) {
+        p_->seTrimTapLocked(p_->bank.load() * kPadsPerBank + std::min(pad, kPadsPerBank - 1));
         return;
     }
     p_->seAuditionLocked(std::min(pad, kPadsPerBank - 1));

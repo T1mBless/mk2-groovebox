@@ -196,6 +196,12 @@ struct SampleEditStatus {
     // y los campos de troceo / apply no existen. trimAvail = se puede volver a TRIM desde otro chop. link = mover un
     // borde mueve el borde adyacente del vecino. neighbors = otros pads (slot absoluto) con el mismo Sample y su inicio.
     bool trim = false, trimAvail = false, link = true;
+    // STRETCH del pad: modo "off" | "tape" | "beats" | "smooth", largo en compases y estado "off" | "empty" | "tape" |
+    // "ready" | "rendering" | "range" (razon fuera de 0,25..4) | "toolong" | "mem". ratio = duracion destino / natural.
+    std::string stretch = "off";
+    float stretchBars = 1.0f;
+    std::string stretchState = "off";
+    double stretchRatio = 0.0;
     struct Neighbor {
         int slot = 0;
         std::int64_t frame = 0;
@@ -685,6 +691,15 @@ public:
     //                  sampleChop("trim", ...) entra en TRIM (solo si el pad es un corte; si no se ignora).
     void sampleSetLink(bool on);
     void sampleAuditionSlice(int index);
+
+    // --- STRETCH por pad (slot absoluto) ---
+    //   padSetStretch: "off" | "tape" | "beats" | "smooth" (false si no existe). Al activarlo, el largo arranca en el mas
+    //                  cercano a la duracion natural de la region al tempo actual.
+    //   padSetStretchBars: 0.25, 0.5, 1, 2, 3, 4, 6, 8 o 16 compases (se ajusta al mas cercano).
+    //   stretchRenderCount: renders BEATS / SMOOTH completados (pruebas).
+    bool padSetStretch(int slot, const std::string& mode);
+    bool padSetStretchBars(int slot, float bars);
+    std::uint32_t stretchRenderCount() const;
 
     // --- Biblioteca, browser y proyectos (pagina BROWSE) ---
     // Todo es asincrono: las llamadas encolan trabajo para el hilo trabajador y vuelven. El resultado se lee en

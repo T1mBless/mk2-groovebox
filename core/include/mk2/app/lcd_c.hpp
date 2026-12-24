@@ -555,7 +555,17 @@ inline void drawSample(Ctx& c, const Model& m) {
             x += seg(c, x, 62, "APPLY", focused(m, "apply"));
         }
         x += seg(c, x, 62, "CROP", focused(m, "crop"));
-        seg(c, x, 62, "UNDO", focused(m, "undo"));
+        x += seg(c, x, 62, "UNDO", focused(m, "undo"));
+        if (val(m, "chop") == "TRIM" && find(m, "stretch")) {  // STRETCH del pad: modo y largo (con razon o estado)
+            const std::string md = val(m, "stretch");
+            x += seg(c, x, 62, md == "OFF" ? std::string("STR OFF") : md, focused(m, "stretch"));
+            if (md != "OFF") {
+                std::string len = val(m, "slen");  // "2BAR x1.08" -> "2B x1.08" para que quepa en la fila
+                const size_t k = len.find("BAR");
+                if (k != std::string::npos) len.erase(k + 1, 2);
+                seg(c, x, 62, mk2playui::fitText(len, 1, std::max(8, 158 - x)), focused(m, "slen"));
+            }
+        }
     }
 }
 

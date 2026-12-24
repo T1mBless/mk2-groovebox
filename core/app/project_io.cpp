@@ -211,6 +211,9 @@ void writeParams(json::Writer& w, const PadParams& p) {
     w.kvF("attackMs", p.attackMs).kvF("decayMs", p.decayMs).kvF("sustain", p.sustain).kvF("releaseMs", p.releaseMs);
     w.kvF("velSens", p.velSens).kvInt("sampleStart", p.sampleStart).kvInt("sampleEnd", p.sampleEnd);
     w.kvInt("filterType", static_cast<int>(p.filterType)).kvF("cutoffHz", p.cutoffHz).kvF("reso", p.reso);
+    // Campos opcionales (no suben la version: ausentes = OFF)
+    static const char* const kStretch[4] = {"off", "tape", "beats", "smooth"};
+    w.kv("stretch", kStretch[static_cast<int>(p.stretchMode) & 3]).kvF("stretchBars", p.stretchBars);
     w.kvF("filterEnvAmt", p.filterEnvAmt).kvF("filterEnvDecayMs", p.filterEnvDecayMs);
     w.key("send").beginArray();
     for (float v : p.send) w.numF(v);
@@ -252,6 +255,16 @@ PadParams readParams(Reader& r, const Value& o) {
     p.filterType = static_cast<FilterType>(static_cast<int>(std::lround(r.num(o, "filterType", 0, 0, 3))));
     p.cutoffHz = static_cast<float>(r.num(o, "cutoffHz", p.cutoffHz, 20, 20000));
     p.reso = static_cast<float>(r.num(o, "reso", p.reso, 0, 1));
+    if (const Value* sm = o.get("stretch")) {
+        if (!sm->isString() || (sm->s != "off" && sm->s != "tape" && sm->s != "beats" && sm->s != "smooth"))
+            r.fail("params.stretch no valido");
+        else
+            p.stretchMode = sm->s == "tape" ? StretchMode::Tape
+                            : sm->s == "beats" ? StretchMode::Beats
+                            : sm->s == "smooth" ? StretchMode::Smooth
+                                                : StretchMode::Off;
+    }
+    p.stretchBars = stretchSnapBars(static_cast<float>(r.num(o, "stretchBars", p.stretchBars, 0.25, 16)));
     p.filterEnvAmt = static_cast<float>(r.num(o, "filterEnvAmt", p.filterEnvAmt, -4, 4));
     p.filterEnvDecayMs = static_cast<float>(r.num(o, "filterEnvDecayMs", p.filterEnvDecayMs, 1, 60000));
     p.send[0] = static_cast<float>(r.num(o, "sendA", 0.0, 0, 1));  // v4: A y B (ausente, v3 = 0)

@@ -65,6 +65,7 @@ Engine::~Engine() {
 
 void Engine::recomputeTps() {
     tps_ = tempo_ * static_cast<double>(kPpq) / (60.0 * static_cast<double>(rate_));
+    sampler_.setTempoBpm(tempo_);  // STRETCH TAPE de los golpes nuevos
 }
 
 void Engine::prepare(int sampleRate, int maxBlockFrames) {

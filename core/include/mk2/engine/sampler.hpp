@@ -17,8 +17,11 @@
 //       * si nadie lo usa, lo envía directamente a la cola de basura.
 //     La cola de basura (audio -> control) la vacía collectGarbage() en el hilo que lo llama,
 //     así que el destructor del Sample (liberar memoria) nunca corre en el hilo de audio.
-//   - Cada setSample genera exactamente UN elemento de basura (nulo si el slot estaba vacío).
-//     setSample cuenta los pendientes y no admite más de la capacidad de la cola de basura, así
+//   - STRETCH: cada slot puede tener ademas un render estirado (setStretch), guardado como shared_ptr<const Sample>
+//     "alias" del StretchRender (que a su vez mantiene vivo el sample de origen). Sigue las mismas reglas de propiedad;
+//     al sustituirlo las voces que lo leen terminan solas (esperan en retired_).
+//   - Cada setSample y cada setStretch generan exactamente UN elemento de basura (nulo si no habia nada).
+//     Ambos cuentan los pendientes y no admite más de la capacidad de la cola de basura, así
 //     que la cola de basura nunca puede llenarse.
 #pragma once
 
@@ -33,6 +36,7 @@
 #include "mk2/engine/machine.hpp"
 #include "mk2/engine/sample.hpp"
 #include "mk2/engine/spsc_queue.hpp"
+#include "mk2/engine/stretch.hpp"
 #include "mk2/engine/svf.hpp"
 
 namespace mk2 {
@@ -61,6 +65,12 @@ struct PadParams {
     float velSens = 1.0f;     // gain = lerp(1, (vel/127)^1.6, velSens)
     uint32_t sampleStart = 0; // en frames; 0 = desde el inicio
     uint32_t sampleEnd = 0;   // en frames; 0 = hasta el final
+
+    // STRETCH (ver stretch.hpp): la region dura `stretchBars` compases al tempo del proyecto. BEATS / SMOOTH usan el
+    // render instalado con setStretch si es de este sample y esta region (si no, suena el original). El tune, el tune por
+    // golpe y el bend van encima y cambian tambien la duracion.
+    StretchMode stretchMode = StretchMode::Off;
+    float stretchBars = 1.0f;
 
     // Filtro por voz (SVF TPT de 12 dB). Con filterType Off no cuesta nada. Las voces que ya suenan
     // leen cutoffHz/reso/filterEnv* de estos parametros (suavizados), no solo las nuevas.
@@ -134,6 +144,10 @@ public:
     // Devuelve false si el slot es inválido o la cola está llena (se descarta el comando).
     bool setSample(int slot, std::shared_ptr<const Sample> sample);
     bool setPadParams(int slot, const PadParams& params);
+    // Instala (o quita, con nullptr) el render estirado del slot. false = slot invalido o cola llena.
+    bool setStretch(int slot, std::shared_ptr<const StretchRender> render);
+    // Tempo para STRETCH TAPE de los golpes nuevos (el Engine lo mantiene al dia). Cualquier hilo.
+    void setTempoBpm(double bpm) { tempoBpm_.store(bpm, std::memory_order_relaxed); }
     bool noteOn(int slot, uint8_t velocity, const HitMods& mods = HitMods());  // velocity 0 = noteOff
     bool noteOff(int slot);
     bool allNotesOff();
@@ -218,7 +232,7 @@ public:
     uint64_t clippedBlocks() const { return clippedBlocks_.load(std::memory_order_relaxed); }
 
 private:
-    enum class CmdType : uint8_t { NoteOn, NoteOff, AllOff, SetSample, SetParams, SetBend, SetMachine };
+    enum class CmdType : uint8_t { NoteOn, NoteOff, AllOff, SetSample, SetParams, SetBend, SetMachine, SetStretch };
     struct Command {
         CmdType type = CmdType::NoteOn;
         uint8_t vel = 0;
@@ -227,7 +241,10 @@ private:
         HitMods mods;
         PadParams params;
         MachineParams mach;
-        std::shared_ptr<const Sample> sample;
+        std::shared_ptr<const Sample> sample;  // SetSample: el sample; SetStretch: el render
+        const Sample* stSrc = nullptr;         // SetStretch: clave que hace valido el render
+        uint32_t stStart = 0, stEnd = 0;
+        double stLen = 0.0;
     };
     enum class Stage : uint8_t { Attack, Decay, Sustain, Release };
     struct Voice {
@@ -285,6 +302,10 @@ private:
     struct Slot {
         std::shared_ptr<const Sample> sample;
         PadParams params;
+        std::shared_ptr<const Sample> stretch;  // render estirado (alias de StretchRender)
+        const Sample* stSrc = nullptr;
+        uint32_t stStart = 0, stEnd = 0;
+        double stLen = 0.0;
     };
 
     static constexpr size_t kCmdCap = 1024;
@@ -294,6 +315,9 @@ private:
     static constexpr int kCtlPeriod = 16;  // muestras entre recalculos de bend y coeficientes del filtro
 
     bool pushCommand(Command&& c);
+    bool pushOwning(Command&& c);  // comando con sample: cuenta la basura que generara
+    void applySetStretch(Command& c);
+    void retireSample(std::shared_ptr<const Sample>&& old, bool used);
     void applyCommand(Command& c);
     void applySetSample(int slot, std::shared_ptr<const Sample>&& np);
     void startVoice(int slot, uint8_t vel, const HitMods& mods);
@@ -368,6 +392,7 @@ private:
     int sampleRate_ = 48000;
     int fadeSamples_ = 144;  // 3 ms
     std::atomic<float> masterTarget_{1.0f};
+    std::atomic<double> tempoBpm_{120.0};
 
     std::array<std::atomic<float>, kSlots> slotMeter_{};
     std::atomic<int> activeVoices_{0};

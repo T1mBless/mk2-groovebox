@@ -616,6 +616,18 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleSetChoke(JNIEnv
     if (g.gb) g.gb->sampleSetChoke(on != JNI_FALSE);
 }
 
+// STRETCH del pad (slot absoluto). mode: "off" | "tape" | "beats" | "smooth"; bars 0.25..16 (ver Groovebox::padSetStretch).
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padSetStretch(JNIEnv* env, jobject, jint slot, jstring mode) {
+    const std::string m = toStd(env, mode);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb && !g.gb->padSetStretch(slot, m)) logW("padSetStretch: slot o modo no valido \"" + m + "\"");
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_padSetStretchBars(JNIEnv*, jobject, jint slot, jfloat bars) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->padSetStretchBars(slot, bars);
+}
+
 // Como sampleAudition pero SOLO la region (sin play-through); en LIVE index = pad 0..15.
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_sampleAuditionSlice(JNIEnv*, jobject, jint index) {
     std::lock_guard<std::mutex> lk(g.mu);
@@ -1352,6 +1364,10 @@ JNIEXPORT jstring JNICALL Java_dev_mk2_groovebox_NativeBridge_statusJson(JNIEnv*
             j += std::string(",\"snap\":") + jsonBool(e.snap);
             j += std::string(",\"thru\":") + jsonBool(e.thru);
             j += std::string(",\"choke\":") + jsonBool(e.choke);
+            j += ",\"stretch\":" + jsonStr(e.stretch);
+            j += ",\"stretchBars\":" + jsonNum(e.stretchBars);
+            j += ",\"stretchState\":" + jsonStr(e.stretchState);
+            j += ",\"stretchRatio\":" + jsonNum(e.stretchRatio);
             j += ",\"slicePad\":[";
             for (size_t i = 0; i < e.slicePad.size(); ++i) j += (i ? "," : "") + std::to_string(e.slicePad[i]);
             j += "],\"liveCount\":" + std::to_string(e.liveCount);
