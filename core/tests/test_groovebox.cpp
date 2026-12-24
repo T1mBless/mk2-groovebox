@@ -6324,10 +6324,10 @@ TEST(seq_page_fields_copy_clear_confirmations_and_view) {
     CHECK(r.attach());
     modePad(r, 5);  // MODE + pad 6 = SEQ
     CHECK(r.gb.page().mode == Mode::SeqEdit);
-    const char* ids[] = {"seq", "len", "bar", "grid", "copy", "clear", "export", "exloops"};
+    const char* ids[] = {"seq", "len", "bar", "grid", "copy", "clear", "export", "exloops", "double"};
     const auto pg = r.gb.page();
-    CHECK_EQ(pg.fields.size(), static_cast<size_t>(8));
-    for (size_t i = 0; i < pg.fields.size() && i < 8; ++i) CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
+    CHECK_EQ(pg.fields.size(), static_cast<size_t>(9));
+    for (size_t i = 0; i < pg.fields.size() && i < 9; ++i) CHECK_EQ(pg.fields[i].id, std::string(ids[i]));
     CHECK_EQ(fieldValue(r, "len"), std::string("2"));
     r.gb.adjustField(fieldIdx(r, "len"), 3, false);  // 2 -> 4 -> 8 -> 16
     r.render(2);
@@ -6389,6 +6389,208 @@ TEST(seq_page_fields_copy_clear_confirmations_and_view) {
     r.advanceMs(1200);
     r.gb.pumpUi();
     CHECK(!r.t.sysex.empty());
+}
+
+
+// ---- Bifurcar (SHIFT+COPY) y doblar (x2) ----
+TEST(fork_stopped_copies_events_length_and_name_and_leaves_the_original_intact) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.seqSetLength(4);
+    r.gb.seqSetName(0, "bass");
+    r.render(2);
+    r.gb.eventAdd(1, 0, 100, 0);
+    r.gb.eventAdd(2, 960, 90, 100);
+    r.render(2);
+    r.down(Button::SHIFT);
+    r.press(Button::COPY);
+    r.up(Button::SHIFT);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("FORK 01>02"));
+    r.render(2);
+    auto st = r.gb.status().seq;
+    CHECK_EQ(st.current, 1);
+    CHECK_EQ(st.lengths[1], 4);
+    CHECK_EQ(st.names[1], std::string("bass"));
+    CHECK_EQ(readRangeOf(r, 1).size(), static_cast<size_t>(2));
+    r.gb.eventAdd(3, 1920, 80, 0);  // editar la copia no toca la original
+    r.render(2);
+    CHECK_EQ(readRangeOf(r, 1).size(), static_cast<size_t>(3));
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(2));
+    // SHIFT+COPY no deja el modo copiar: el pad suena
+    const int before = countNoteOn(r);
+    r.padHit(0, 100);
+    r.render(2);
+    CHECK_EQ(countNoteOn(r), before + 1);
+    // y COPY mantenido + pad A + pad B sigue copiando pads
+    r.down(Button::COPY);
+    r.padHit(0, 100);
+    r.padHit(15, 100);
+    r.up(Button::COPY);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("COPY A01>A16"));
+    CHECK_EQ(r.gb.status().seq.current, 1);
+}
+
+TEST(fork_playing_queues_the_copy_and_switches_at_the_loop_end) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    r.gb.hostSetLengthBars(1);
+    r.render(2);
+    r.gb.eventAdd(0, 0, 100, 0);
+    r.render(2);
+    r.gb.play();
+    r.render(4);
+    r.gb.seqFork();
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.current, 0);
+    CHECK_EQ(r.gb.status().seq.next, 1);
+    CHECK_EQ(r.gb.engine().snapshotStatus().seqEventCount[1], 1u);
+    r.render(600);
+    CHECK_EQ(r.gb.status().seq.current, 1);
+    CHECK(r.gb.engine().snapshotStatus().transport == Transport::Playing);
+}
+
+TEST(fork_while_recording_keeps_the_hits_and_stays_armed) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.gb.hostSetLengthBars(1);
+    r.render(2);
+    r.gb.play();
+    r.render(4);
+    r.press(Button::OVERDUB);
+    r.render(4);
+    r.padHit(2, 100);
+    r.render(4);
+    r.gb.seqFork();
+    r.render(4);
+    CHECK_EQ(r.gb.engine().snapshotStatus().seqEventCount[0], 1u);
+    CHECK_EQ(r.gb.engine().snapshotStatus().seqEventCount[1], 1u);
+    CHECK(r.gb.engine().snapshotStatus().transport == Transport::Recording);
+    r.render(600);
+    const auto st = r.gb.engine().snapshotStatus();
+    CHECK_EQ(st.curSeq, 1);
+    CHECK(st.transport == Transport::Recording && st.recordArmed);
+    r.padHit(3, 100);  // sigue grabando, ahora en la copia
+    r.render(4);
+    CHECK_EQ(r.gb.engine().snapshotStatus().seqEventCount[1], 2u);
+    CHECK_EQ(r.gb.engine().snapshotStatus().seqEventCount[0], 1u);
+}
+
+TEST(two_forks_in_a_row_use_different_sequences_even_before_the_engine_publishes) {
+    for (int playing = 0; playing < 2; ++playing) {
+        Rig r;
+        r.gb.loadTestKit(0);
+        r.render(2);
+        r.gb.eventAdd(0, 0, 100, 0);
+        r.render(2);
+        if (playing) {
+            r.gb.play();
+            r.render(4);
+        }
+        r.gb.seqFork();
+        r.gb.seqFork();  // sin render entre ambos
+        r.render(4);
+        const auto es = r.gb.engine().snapshotStatus();
+        CHECK_EQ(es.seqEventCount[1], 1u);
+        CHECK_EQ(es.seqEventCount[2], 1u);
+        CHECK_EQ(es.seqEventCount[3], 0u);
+        if (playing) CHECK(es.curSeq == 0 && es.nextSeq == 2);
+        else CHECK_EQ(es.curSeq, 2);
+    }
+}
+
+TEST(fork_without_a_free_sequence_warns_and_changes_nothing) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    r.render(2);
+    r.gb.eventAdd(0, 0, 100, 0);
+    for (int i = 1; i < 16; ++i) r.gb.seqSetName(i, "used");
+    r.render(2);
+    r.gb.seqFork();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("NO FREE SEQ"));
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.current, 0);
+    CHECK_EQ(r.gb.engine().snapshotStatus().forkDone, 0u);
+}
+
+TEST(double_field_doubles_the_sequence_and_one_undo_restores_length_and_events) {
+    Rig r;
+    r.gb.loadTestKit(0);
+    CHECK(r.attach());
+    modePad(r, 5);  // SEQ
+    r.gb.hostSetLengthBars(1);
+    r.render(2);
+    r.gb.eventAdd(1, 0, 100, 0);
+    r.gb.eventAdd(2, 960, 90, 0);
+    r.render(2);
+    r.gb.focusField(fieldIdx(r, "double"));
+    r.gb.pressEnter();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("X2 01? JOG=OK"));
+    r.press(Button::JOG_PRESS);
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("X2 2 BARS"));
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 2);
+    CHECK_EQ(r.gb.status().seq.loopTicks, 2u * 3840u);
+    auto ev = readRangeOf(r, 0);
+    CHECK_EQ(ev.size(), static_cast<size_t>(4));
+    if (ev.size() == 4) CHECK(ev[2].tick == 3840 && ev[2].slot == 1 && ev[3].tick == 4800 && ev[3].slot == 2 && ev[3].vel == 90);
+    r.press(Button::UNDO);
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 1);
+    CHECK_EQ(fieldValue(r, "len"), std::string("1"));
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(2));
+    r.gb.hostRedo();
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 2);
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(4));
+    // dos seguidos sin render y tope de 32 compases
+    r.gb.seqDouble();
+    r.gb.seqDouble();
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 8);
+    r.gb.seqDouble();
+    r.gb.seqDouble();
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 32);
+    r.gb.seqDouble();
+    r.gb.pumpUi();
+    CHECK_EQ(r.gb.status().message, std::string("X2: MAX 32 BARS"));
+    r.render(2);
+    CHECK_EQ(r.gb.status().seq.lengths[0], 32);
+    CHECK_EQ(readRangeOf(r, 0).size(), static_cast<size_t>(64));
+}
+
+TEST(load_file_to_free_slot_never_overwrites_and_warns_when_full) {
+    Lib l("share_free");
+    Rig r;
+    r.gb.setMediaLibrary(l.lib);
+    r.render(4);
+    const std::string id = l.lib->addFile(l.lib->addRoot("Shared"), "shared.wav", wavBytes(500, 44100, 1));
+    r.gb.selectSlot(3);
+    CHECK_EQ(r.gb.freePadSlot(), 3);  // el seleccionado esta vacio
+    CHECK_EQ(r.gb.loadFileToFreeSlot(id, "shared.wav"), 3);
+    r.gb.waitIdle(5000);
+    CHECK_EQ(r.gb.slotName(3), std::string("shared"));
+    CHECK(r.gb.page().mode == Mode::SampleEdit);
+    CHECK_EQ(r.gb.freePadSlot(), 0);  // ocupado: el primero vacio del banco
+    auto smp = std::make_shared<Sample>();
+    smp->data.assign(100, 0.1f);
+    smp->channels = 1;
+    smp->sampleRate = 48000;
+    for (int i = 0; i < 16; ++i)
+        if (i != 3) CHECK(r.gb.loadSampleToSlot(i, smp, "x"));
+    CHECK_EQ(r.gb.freePadSlot(), 16);  // banco lleno: el siguiente
+    for (int i = 16; i < 128; ++i) CHECK(r.gb.loadSampleToSlot(i, smp, "x"));
+    CHECK_EQ(r.gb.freePadSlot(), -1);
+    CHECK_EQ(r.gb.loadFileToFreeSlot(id, "shared.wav"), -1);
+    CHECK_EQ(r.gb.slotName(3), std::string("shared"));
 }
 
 TEST(seq_edit_follows_the_playing_bar_until_changed_by_hand) {

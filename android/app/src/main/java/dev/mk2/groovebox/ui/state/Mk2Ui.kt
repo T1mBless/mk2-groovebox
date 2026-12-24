@@ -399,11 +399,45 @@ class Mk2Ui(
         if (videoStatus.busy) return
         val slot = effectiveSlot
         val started = dev.mk2.groovebox.library.VideoImporter.start(
-            uri, slot,
-            { id, name, s -> cmd { loadFileToSlot(id, name, s, true) }; true },
+            uri,
+            { id, name -> cmd { loadFileToSlot(id, name, slot, true) }; null },
             { videoStatus = it },
         )
         if (!started) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: IMPORTACION NO DISPONIBLE", error = true)
+    }
+
+    // ---- compartido desde otra app --------------------------------------------------------------
+
+    /** Hay un aviso de importacion compartida en pantalla (lo pinta ShareBanner con [videoStatus]). */
+    var shareBanner by mutableStateOf(false)
+        private set
+
+    fun dismissShareBanner() { shareBanner = false }
+
+    fun rejectShared(reason: String) {
+        if (!videoStatus.busy) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: $reason", error = true)
+        shareBanner = true
+    }
+
+    /** Extrae o copia lo compartido y lo carga en un pad vacio (nunca sobrescribe), abriendo SAMPLE. */
+    fun importShared(media: dev.mk2.groovebox.library.SharedMedia) {
+        shareBanner = true
+        val started = dev.mk2.groovebox.library.VideoImporter.start(
+            media.uri, { id, name -> loadShared(id, name) }, { videoStatus = it },
+            shared = true, isWav = media.isWav,
+        )
+        if (!started) videoStatus = dev.mk2.groovebox.library.VideoImportStatus(message = "ERROR: IMPORTACION NO DISPONIBLE", error = true)
+    }
+
+    // En el hilo del importador. En un arranque en frio el motor aun esta restaurando la sesion: hay que esperarlo para
+    // que la restauracion no pise el pad (el servicio publica el controlador cuando ha terminado de cargar).
+    private fun loadShared(id: String, name: String): String? {
+        val limit = SystemClock.uptimeMillis() + 45_000
+        while (dev.mk2.groovebox.AppState.controller == null) {
+            if (SystemClock.uptimeMillis() > limit) return "MOTOR NO DISPONIBLE"
+            Thread.sleep(100)
+        }
+        return if (backend.loadFileToFreeSlot(id, name) < 0) "NO HAY PADS VACIOS" else null
     }
 
     private var swingLocal = 50.0

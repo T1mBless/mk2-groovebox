@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -37,6 +38,7 @@ import dev.mk2.groovebox.ui.components.LcdConfirmBand
 import dev.mk2.groovebox.ui.components.LcdProgress
 import dev.mk2.groovebox.ui.components.LcdText
 import dev.mk2.groovebox.ui.components.SeqTitleBar
+import dev.mk2.groovebox.ui.components.LcdChoice
 import dev.mk2.groovebox.ui.components.rememberBlinkFlag
 import dev.mk2.groovebox.ui.components.rememberSeq
 import dev.mk2.groovebox.ui.state.FakeData
@@ -65,7 +67,13 @@ fun NextSeqScreen(ui: Mk2Ui, modifier: Modifier = Modifier) {
                     LcdText("SECUENCIADOR NO DISPONIBLE", size = 36.sp)
                 } else {
                     val next = if (seq.queued) String.format(Locale.US, "%02d", seq.next + 1) else "--"
-                    LcdText(String.format(Locale.US, "ACTUAL %02d · NEXT %s", seq.current + 1, next), size = 48.sp)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        LcdText(
+                            String.format(Locale.US, "ACTUAL %02d · NEXT %s", seq.current + 1, next),
+                            Modifier.weight(1f), size = 48.sp,
+                        )
+                        LcdChoice("BIFURCAR", false, { ui.cmd { seqFork() } }, Modifier.width(180.dp), size = 28.sp)
+                    }
                     // Posición en el loop (se lee al dibujar: no recompone).
                     LcdProgress(
                         { if (seq.loopTicks > 0) ui.seqTick.intValue / seq.loopTicks.toFloat() else 0f },

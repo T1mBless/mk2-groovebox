@@ -536,6 +536,21 @@ void Engine::clearSequence(int index) {
     push(c);
 }
 
+void Engine::forkSequence(int src, int dst) {
+    if (src < 0 || src >= kSequenceCount || dst < 0 || dst >= kSequenceCount || src == dst) return;
+    Cmd c;
+    c.type = CmdType::ForkSeq;
+    c.i = src;
+    c.i2 = dst;
+    push(c);
+}
+
+void Engine::doubleSequence() {
+    Cmd c;
+    c.type = CmdType::DoubleSeq;
+    push(c);
+}
+
 void Engine::setSongMode(bool on) {
     Cmd c;
     c.type = CmdType::SongMode;
@@ -756,6 +771,10 @@ EngineStatus Engine::snapshotStatus() const {
     s.droppedEvents = sDropped_.load(rx);
     s.droppedCommands = droppedCmds_.load(rx);
     s.seqRevision = sSeqRev_.load(rx);
+    // Antes que longitudes y cuentas: quien ve el contador nuevo ve tambien los datos que lo acompanan.
+    for (size_t i = 0; i < s.seqLenRev.size(); ++i) s.seqLenRev[i] = sSeqLenRev_[i].load(std::memory_order_acquire);
+    s.forkDone = sForkDone_.load(std::memory_order_acquire);
+    s.loopEventCount = sLoopCount_.load(rx);
     s.curSeq = sCur_.load(rx);
     s.nextSeq = sNext_.load(rx);
     for (size_t i = 0; i < s.seqEventCount.size(); ++i) {
@@ -1127,8 +1146,13 @@ void Engine::undoNow() {
     if (undo_.count == 0) return;
     ++seqRev_;
     redo_.pushSlot().copyFrom(seq());
+    const int bars = undo_.topBars();
     seq().copyFrom(undo_.top());
     undo_.pop();
+    if (bars > 0) {
+        redo_.topBars() = seqBars_[cur_];
+        setActiveBarsFromUndo(bars);
+    }
     editSnapValid_ = false;
     undoPass_ = 0;
     eraseSnap_ = false;
@@ -1140,13 +1164,37 @@ void Engine::redoNow() {
     if (redo_.count == 0) return;
     ++seqRev_;
     undo_.pushSlot().copyFrom(seq());
+    const int bars = redo_.topBars();
     seq().copyFrom(redo_.top());
     redo_.pop();
+    if (bars > 0) {
+        undo_.topBars() = seqBars_[cur_];
+        setActiveBarsFromUndo(bars);
+    }
     editSnapValid_ = false;
     undoPass_ = 0;
     eraseSnap_ = false;
     resyncCursor();
     clearRec();
+}
+
+// Undo / redo de una secuencia doblada. Si el cabezal queda fuera del loop corto se pliega al mismo punto de la primera
+// mitad (mismo contenido): no se sueltan las notas que suenan.
+void Engine::setActiveBarsFromUndo(int bars) {
+    seqBars_[cur_] = bars;
+    bars_ = bars;
+    ++seqLenRev_[cur_];
+    const double L = static_cast<double>(loopTicks());
+    if (tickPos_ >= L) {
+        tickPos_ = std::fmod(tickPos_, L);
+        if (state_ == Transport::Playing || state_ == Transport::Recording) {
+            ++pass_;
+            repArmed_ = false;
+            resyncClick();
+            resyncBar();
+        }
+    }
+    for (int i = 0; i < kSlots; ++i) swMark_[i] = false;
 }
 
 void Engine::resyncCursor() {
@@ -1341,6 +1389,78 @@ void Engine::copySeqNow(int src, int dst) {
         bars_ = seqBars_[dst];
         relocateAfterLength();
     }
+}
+
+void Engine::selectSeqNow(int i) {
+    if (i < 0 || i >= kSequenceCount) return;
+    if (state_ == Transport::Stopped || state_ == Transport::CountIn) {
+        switchSeq(i);  // parado: ya (tambien cancela un NEXT)
+    } else {
+        next_ = i == cur_ ? -1 : i;  // en marcha: NEXT al final del loop
+    }
+}
+
+uint32_t Engine::heldDurTicks(int slot) const {
+    if (slot < 0 || slot >= kSlots || !recValid_[slot] || sampler_.padMode(slot) != PadParams::NoteOn) return 0;
+    const double L = static_cast<double>(loopTicks());
+    const double ticks = (static_cast<double>(samplesDone_ + curPos_) - downT_[slot]) * tps_;
+    return static_cast<uint32_t>(std::max(1.0, std::min(L - 1.0, std::round(ticks))));
+}
+
+void Engine::forkSeqNow(int src, int dst) {
+    ++forkDone_;
+    if (src < 0 || src >= kSequenceCount || dst < 0 || dst >= kSequenceCount || src == dst) return;
+    Sequence& d = seqs_[dst];
+    if (!d.empty()) return;  // nunca sobrescribe
+    d.copyFrom(seqs_[src]);
+    seqBars_[dst] = seqBars_[src];
+    if (src == cur_ && state_ == Transport::Recording) {
+        for (int slot = 0; slot < kSlots; ++slot) {
+            const uint32_t dur = heldDurTicks(slot);
+            if (dur == 0) continue;
+            for (uint32_t i = d.lowerBound(recTick_[slot]); i < d.size() && d[i].tick == recTick_[slot]; ++i) {
+                if (d[i].slot == slot && d[i].pass == recPass_[slot] && d[i].durTicks == 0) {
+                    d.at(i).durTicks = dur;
+                    break;
+                }
+            }
+        }
+    }
+    ++seqRev_;
+    if (dst == cur_) {  // carrera: el NEXT hacia `dst` (vacia) ya se cumplio
+        bars_ = seqBars_[dst];
+        relocateAfterLength();
+    }
+    selectSeqNow(dst);
+}
+
+// Los indices de la primera mitad no cambian (las copias van al final), asi que el cursor sigue valiendo y nada se
+// redispara. Las copias llevan pass = 0 para sonar tambien en la pasada en curso.
+void Engine::doubleSeqNow() {
+    const int bars = seqBars_[cur_];
+    Sequence& s = seq();
+    const uint32_t L = loopTicks();
+    const uint32_t n = s.lowerBound(L);
+    ++seqLenRev_[cur_];  // tambien si se rechaza: el anfitrion vuelve a leer la longitud real
+    if (bars * 2 > kMaxLengthBars || n * 2 > kMaxSeqEvents) return;
+    snapshotUndo();
+    undo_.topBars() = bars;
+    undoPass_ = 0;
+    eraseSnap_ = false;
+    s.eraseRange(L, 0xFFFFFFFFu);  // restos ocultos tras el final del loop (no sonaban)
+    for (uint32_t i = 0; i < n; ++i) {
+        SeqEvent e = s[i];
+        if (e.durTicks == 0 && state_ == Transport::Recording && e.slot < kSlots && recValid_[e.slot] &&
+            e.tick == recTick_[e.slot] && e.pass == recPass_[e.slot])
+            e.durTicks = heldDurTicks(e.slot);
+        e.tick += L;
+        e.pass = 0;
+        s.insert(e);
+    }
+    nextIdx_ = std::min(nextIdx_, n);
+    seqBars_[cur_] = bars * 2;
+    bars_ = bars * 2;
+    for (int i = 0; i < kSlots; ++i) swMark_[i] = false;  // el fin del loop ya no es el mismo
 }
 
 void Engine::clearSeqNow(int i) {
@@ -1876,15 +1996,9 @@ void Engine::exec(const BlockCmd& bc) {
             break;
         case CmdType::Length: seqLenNow(-1, c.i); break;
         case CmdType::SeqLen: seqLenNow(c.i, c.i2); break;
-        case CmdType::SelSeq:
-            if (c.i >= 0 && c.i < kSequenceCount) {
-                if (state_ == Transport::Stopped || state_ == Transport::CountIn) {
-                    switchSeq(c.i);  // parado: ya (tambien cancela un NEXT)
-                } else {
-                    next_ = c.i == cur_ ? -1 : c.i;  // en marcha: NEXT al final del loop
-                }
-            }
-            break;
+        case CmdType::SelSeq: selectSeqNow(c.i); break;
+        case CmdType::ForkSeq: forkSeqNow(c.i, c.i2); break;
+        case CmdType::DoubleSeq: doubleSeqNow(); break;
         case CmdType::CopySeq: copySeqNow(c.i, c.i2); break;
         case CmdType::ClearSeq: clearSeqNow(c.i); break;
         case CmdType::SongMode:
@@ -2409,7 +2523,10 @@ void Engine::publishStatus() {
     for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i) {
         sSeqCount_[i].store(seqs_[i].size(), rx);
         sSeqBars_[i].store(static_cast<uint32_t>(seqBars_[i]), rx);
+        sSeqLenRev_[i].store(seqLenRev_[i], std::memory_order_release);
     }
+    sLoopCount_.store(seq().lowerBound(loopTicks()), rx);
+    sForkDone_.store(forkDone_, std::memory_order_release);
     sSongFlags_.store((songMode_ ? 1u : 0u) | (songLoop_ ? 2u : 0u), rx);
     sSongPos_.store(songPos_, rx);
     sSongRep_.store(songRep_, rx);

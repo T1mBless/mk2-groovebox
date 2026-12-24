@@ -221,6 +221,8 @@ private fun SeqToolbar(
             LcdChoice(">", false, { onGrid((gridIdx + 1) % 8) }, Modifier.width(44.dp), size = 28.sp)
             Spacer(Modifier.width(4.dp))
             if (usedView) LcdChoice("+ PISTA", false, { onDialog(SeqDialog.ADD_LANE) }, Modifier.weight(1f), size = 22.sp)
+            LcdChoice("BIFURCAR", false, { ui.cmd { seqFork() } }, Modifier.weight(1f), size = 22.sp)
+            LcdChoice("DOBLAR", false, { ui.cmd { seqDouble() } }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("COPIAR A…", false, { onDialog(SeqDialog.COPY) }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("LIMPIAR", false, { onDialog(SeqDialog.CLEAR) }, Modifier.weight(1f), size = 22.sp)
             LcdChoice("EXPORTAR", false, { onDialog(SeqDialog.EXPORT) }, Modifier.weight(1f), size = 22.sp)

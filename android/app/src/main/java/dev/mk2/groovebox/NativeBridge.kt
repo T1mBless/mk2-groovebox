@@ -216,6 +216,12 @@ object NativeBridge {
     external fun seqSelect(index: Int)
     external fun seqCopy(src: Int, dst: Int)
     external fun seqClear(index: Int)
+    /** Bifurca la secuencia activa en la siguiente libre y pasa a ella (parado = ya; en marcha = NEXT). */
+    external fun seqFork()
+    /** Dobla (x2) el largo y el contenido de la secuencia activa; un solo undo lo deshace. */
+    external fun seqDouble()
+    /** Carga el archivo [id] en el pad vacio (seleccionado, banco actual, demas) y abre SAMPLE. Pad previsto o -1. */
+    external fun loadFileToFreeSlot(id: String, name: String): Int
     /** Compases de la secuencia activa (1, 2, 4, 8, 16 o 32); solo con el transporte parado. */
     external fun seqSetLength(bars: Int)
     /** Extra: nombre de la secuencia [index] (vacio = "SEQnn"). */

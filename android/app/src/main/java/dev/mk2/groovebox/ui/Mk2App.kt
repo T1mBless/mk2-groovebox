@@ -1,5 +1,7 @@
 package dev.mk2.groovebox.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import dev.mk2.groovebox.library.ShareInbox
 import dev.mk2.groovebox.ui.components.AboutDialog
 import dev.mk2.groovebox.ui.components.HardKey
 import dev.mk2.groovebox.ui.components.ScreenSaverLayer
@@ -89,6 +92,22 @@ fun Mk2App(ui: Mk2Ui) {
         }
     }
     DisposableEffect(ui) { onDispose { ui.close() } }
+
+    // Lo recibido por el menu Compartir; si hay otra importacion en curso espera a que acabe.
+    LaunchedEffect(ui, ShareInbox.pending, ui.videoStatus.busy) {
+        val media = ShareInbox.pending
+        if (media != null && !ui.videoStatus.busy) {
+            ShareInbox.pending = null
+            ui.importShared(media)
+        }
+    }
+    LaunchedEffect(ui, ShareInbox.rejected) {
+        val reason = ShareInbox.rejected
+        if (reason.isNotEmpty()) {
+            ShareInbox.rejected = ""
+            ui.rejectShared(reason)
+        }
+    }
 
     // Reposo (M7.1): cada segundo mira si hubo entrada en el MK2 (inputSeq cambia) y si ya pasaron 5 min sin actividad.
     LaunchedEffect(ui) {
@@ -153,9 +172,33 @@ fun Mk2App(ui: Mk2Ui) {
         }
         if (!diag) MenuLayer(ui)
         AboutDialog(ui)
+        ShareBanner(ui, Modifier.align(Alignment.TopCenter).padding(top = 56.dp))
         ScreenSaverLayer()  // siempre encima de todo
         }
     }
+}
+
+/** Progreso y resultado de lo recibido por Compartir; se quita al tocarlo o unos segundos despues de acabar. */
+@Composable
+private fun ShareBanner(ui: Mk2Ui, modifier: Modifier = Modifier) {
+    val status = ui.videoStatus
+    if (!ui.shareBanner || status.message.isEmpty()) return
+    LaunchedEffect(status) {
+        if (!status.busy) {
+            kotlinx.coroutines.delay(5000)
+            ui.dismissShareBanner()
+        }
+    }
+    Text(
+        status.message,
+        modifier
+            .background(Color(0xF0101215))
+            .clickable { ui.dismissShareBanner() }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        color = if (status.error) Mk2Colors.LedAmber else Mk2Colors.TextBright,
+        maxLines = 2, overflow = TextOverflow.Ellipsis,
+        style = chassisStyle(13.sp, spacing = 1.2.sp),
+    )
 }
 
 @Composable

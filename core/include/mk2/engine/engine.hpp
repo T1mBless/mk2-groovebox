@@ -135,6 +135,11 @@ struct EngineStatus {
     int songPos = 0, songRep = 0;                   // paso que suena y repeticion (0-based)
     int songSteps = 0;
     std::array<SongStep, kMaxSongSteps> song{};
+    // Bifurcar / doblar
+    uint32_t loopEventCount = 0;  // eventos de la activa dentro del loop (tick < loopTicks)
+    uint32_t forkDone = 0;        // cuantos forkSequence ha ejecutado ya el hilo de audio
+    // Sube cuando el propio Engine cambia (o rechaza cambiar) la longitud de esa secuencia: doblar y su undo/redo.
+    std::array<uint32_t, kSequenceCount> seqLenRev{};
 };
 
 class Engine {
@@ -187,6 +192,13 @@ public:
     void selectSequence(int index);              // parado: ya; en marcha: NEXT al final del loop (misma secuencia = cancela)
     void copySequence(int src, int dst);         // eventos y longitud (undo solo si dst es la activa)
     void clearSequence(int index);               // la activa con undo; las demas sin undo
+    // Bifurcar: copia `src` en `dst` (solo si `dst` no tiene eventos: nunca sobrescribe) y la selecciona como
+    // selectSequence (parado: ya; en marcha: NEXT), todo en el mismo instante. Grabando, las notas mantenidas quedan en la
+    // copia con la duracion que llevan. No toca el armado. Cada llamada sube EngineStatus::forkDone al ejecutarse.
+    void forkSequence(int src, int dst);
+    // Doblar la activa: longitud x2 y la segunda mitad repite la primera, sin mover el cabezal ni cortar voces. Un solo
+    // undo devuelve longitud y eventos. Si no cabe (32 compases o 8192 eventos) no cambia nada.
+    void doubleSequence();
     void setSongMode(bool on);
     void setSongLoop(bool on);
     void songInsert(int pos, int seq, int reps); // pos 0..n (se recorta); ignorado con 64 pasos
@@ -404,7 +416,7 @@ private:
         Quantize, Swing, Repeat, Metro, Erase, Clear, Undo, Redo, LatComp, AllOff, Mute, Locate, EraseSlot, Res,
         SelSeq, CopySeq, ClearSeq, SeqLen, SongMode, SongLoop, SongIns, SongRem, SongSet,
         EvAdd, EvRem, EvVel, EvMove, StepToggle, StepAccent, FxInstall, FxUpdate, FxSwap, AuxRet, PgmVol,
-        BfxStart, BfxStop, BfxWet, BfxCtl, BfxLen, BfxMulti
+        BfxStart, BfxStop, BfxWet, BfxCtl, BfxLen, BfxMulti, ForkSeq, DoubleSeq
     };
     struct Cmd {
         CmdType type = CmdType::Stop;
@@ -479,6 +491,11 @@ private:
     void applyPreIn();
     void relocateAfterLength();
     void copySeqNow(int src, int dst);
+    void selectSeqNow(int i);
+    void forkSeqNow(int src, int dst);
+    void doubleSeqNow();
+    uint32_t heldDurTicks(int slot) const;  // NoteOn grabado y aun pulsado: duracion hasta ahora (0 = no aplica)
+    void setActiveBarsFromUndo(int bars);
     void clearSeqNow(int i);
     void seqLenNow(int index, int bars);
     void songInsNow(int pos, int seq, int reps);
@@ -573,22 +590,27 @@ private:
     struct SeqRing {
         std::unique_ptr<Sequence[]> buf;
         int start = 0, count = 0;
+        int bars[kUndoLevels] = {};  // longitud a restaurar con ese snapshot (0 = no tocar la longitud)
         Sequence& pushSlot() {
             if (count == kUndoLevels) {
                 start = (start + 1) % kUndoLevels;
                 --count;
             }
             Sequence& s = buf[static_cast<size_t>((start + count) % kUndoLevels)];
+            bars[(start + count) % kUndoLevels] = 0;
             ++count;
             return s;
         }
         Sequence& top() { return buf[static_cast<size_t>((start + count - 1) % kUndoLevels)]; }
+        int& topBars() { return bars[(start + count - 1) % kUndoLevels]; }
         void pop() { --count; }
         void clear() { start = count = 0; }
     };
     std::unique_ptr<Sequence[]> seqs_;  // las 16 secuencias; la activa es seqs_[cur_]
     int cur_ = 0, next_ = -1;
     int seqBars_[kSequenceCount] = {};
+    uint32_t forkDone_ = 0;
+    uint32_t seqLenRev_[kSequenceCount] = {};
     SongStep song_[kMaxSongSteps];
     int songN_ = 0, songPos_ = 0, songRep_ = 0;
     bool songMode_ = false, songLoop_ = false, songRestart_ = false;
@@ -745,6 +767,8 @@ private:
     std::atomic<int> sCur_{0}, sNext_{-1};
     std::array<std::atomic<uint32_t>, kSequenceCount> sSeqCount_;
     std::array<std::atomic<uint32_t>, kSequenceCount> sSeqBars_;
+    std::array<std::atomic<uint32_t>, kSequenceCount> sSeqLenRev_{};
+    std::atomic<uint32_t> sForkDone_{0}, sLoopCount_{0};
     std::atomic<uint32_t> sSongFlags_{0};  // bit 0 mode, bit 1 loop
     std::atomic<int> sSongPos_{0}, sSongRep_{0}, sSongN_{0};
     std::array<std::atomic<uint32_t>, kMaxSongSteps> sSong_;  // seq | reps << 8

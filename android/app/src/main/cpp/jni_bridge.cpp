@@ -785,6 +785,14 @@ JNIEXPORT jboolean JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileToSlot(JN
     return (g.gb && g.gb->loadFileToSlot(i, n, slot, openSample != JNI_FALSE)) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jint JNICALL Java_dev_mk2_groovebox_NativeBridge_loadFileToFreeSlot(JNIEnv* env, jobject, jstring id,
+                                                                              jstring name) {
+    const std::string i = toStd(env, id);
+    const std::string n = toStd(env, name);
+    std::lock_guard<std::mutex> lk(g.mu);
+    return g.gb ? g.gb->loadFileToFreeSlot(i, n) : -1;
+}
+
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_browseSetFilter(JNIEnv* env, jobject, jstring text) {
     const std::string t = toStd(env, text);
     std::lock_guard<std::mutex> lk(g.mu);
@@ -860,6 +868,16 @@ JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqCopy(JNIEnv*, jobj
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqClear(JNIEnv*, jobject, jint index) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.gb) g.gb->seqClear(index);
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqFork(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqFork();
+}
+
+JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqDouble(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.gb) g.gb->seqDouble();
 }
 
 JNIEXPORT void JNICALL Java_dev_mk2_groovebox_NativeBridge_seqSetLength(JNIEnv*, jobject, jint bars) {

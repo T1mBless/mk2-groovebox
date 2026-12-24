@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import dev.mk2.groovebox.audio.AudioInputManager
 import dev.mk2.groovebox.library.LibraryManager
+import dev.mk2.groovebox.library.ShareInbox
 import dev.mk2.groovebox.ui.Mk2App
 import dev.mk2.groovebox.ui.state.Mk2Ui
 import dev.mk2.groovebox.ui.state.NativeBackend
@@ -55,6 +56,8 @@ class MainActivity : ComponentActivity() {
         hideSystemBars()
 
         GrooveboxService.start(this)
+        // Solo en el arranque de verdad: al recrear la Activity el intent ya se atendio.
+        if (savedInstanceState == null) takeShare(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -112,5 +115,11 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         GrooveboxService.start(this)
+        takeShare(intent)
+    }
+
+    /** Menu Compartir: deja el audio o video en el buzon y sustituye el intent para no atenderlo dos veces. */
+    private fun takeShare(incoming: android.content.Intent?) {
+        if (ShareInbox.accept(this, incoming)) setIntent(android.content.Intent(this, MainActivity::class.java))
     }
 }

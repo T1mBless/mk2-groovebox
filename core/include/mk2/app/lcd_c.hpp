@@ -666,7 +666,8 @@ inline void drawSeq(Ctx& c, const Model& m) {
         x += seg(c, x, 64, "CP" + val(m, "copy"), focused(m, "copy"));
         x += seg(c, x, 64, "CLR", focused(m, "clear"));
         x += seg(c, x, 64, "EXP", focused(m, "export"));
-        seg(c, x, 64, "X" + val(m, "exloops"), focused(m, "exloops"));
+        x += seg(c, x, 64, "X" + val(m, "exloops"), focused(m, "exloops"));
+        seg(c, x, 64, "x2", focused(m, "double"));
     }
 }
 

@@ -90,6 +90,13 @@ los lee el núcleo directamente (16/24/32 bits, float, mono/estéreo/multicanal,
 `AudioDecoder.decodeToWavFile` (escribe el WAV a disco con buffer, sin llenar el heap; máx. 10 min, corta sin error) en
 `Samples (app)/video/<nombre ASCII>.wav` y llaman a `NativeBridge.loadFileToSlot(id, nombre, pad, true)`: el núcleo lo carga en
 el pad seleccionado (límite 10 min por esta vía) y pasa a SAMPLE. El estado ("EXTRAYENDO AUDIO...", "LISTO: ...", errores) sale en `Mk2Ui.videoStatus`.
+
+**Compartir a la app (`ShareInbox`):** `ACTION_SEND` de `audio/*` y `video/*` (una pieza; no se registra `text/plain`, los enlaces no se
+descargan). `MainActivity` lo recoge en `onCreate` (solo sin estado guardado y sin venir de recientes) y en `onNewIntent`, y sustituye el
+intent para no atenderlo dos veces. El intent no es de fiar: solo `content://` de otra app; el hilo importador comprueba tipo y tamaño
+(máx. 2 GB; WAV 200 MB, se copia tal cual con la cabecera RIFF/WAVE verificada; el resto se decodifica, máx. 10 min). El archivo va a
+`Samples (app)/compartido/`, espera a que el motor haya restaurado la sesión y llama a `loadFileToFreeSlot` (nunca pisa un pad). El
+progreso se ve en un aviso arriba de la pantalla. No se añaden permisos.
 Máximo 5 minutos (`MAS DE 5 MIN`). `.aif/.aiff` aparecen en la lista pero Android no los decodifica en la mayoría de equipos:
 dará `FORMATO NO SOPORTADO`; conviértelos a WAV. Un archivo que cambia de frecuencia o canales a mitad de la decodificación también
 se rechaza. La lectura de archivos completos tiene un tope de 400 MB.
@@ -266,14 +273,14 @@ Decisiones:
   guardan en `Mk2Ui.seqEvents` (`SeqEventsEffect`). Piezas comunes en `ui/components/SeqWidgets.kt` (chips de secuencia, modal dentro del LCD,
   diálogos COPIAR A… / LIMPIAR / EXPORTAR con progreso y ruta).
   - **SEQ EDIT** (`SequenceScreen.kt`, modo `seq`): rejilla de pads x pasos en dos Canvas (celdas + cabezal), regla con el paso actual, barra superior con
-    Seq 01..16 (actual inversa, siguiente parpadeando, `*` = con contenido), LEN -/+ (`seqSetLength`), GRID < > (local, 1/4..1/32T), + PISTA, COPIAR A…,
-    LIMPIAR, EXPORTAR y selector de compás 1..N + LOOP (zoom). Filas = pads con eventos + el seleccionado + los añadidos; nombre (tocar = seleccionar) y M
+    Seq 01..16 (actual inversa, siguiente parpadeando, `*` = con contenido), LEN -/+ (`seqSetLength`), GRID < > (local, 1/4..1/32T), + PISTA, BIFURCAR
+    (`seqFork`), DOBLAR (`seqDouble`), COPIAR A…, LIMPIAR, EXPORTAR y selector de compás 1..N + LOOP (zoom). Filas = pads con eventos + el seleccionado + los añadidos; nombre (tocar = seleccionar) y M
     (`toggleSlotMute`). Golpe en el color de la familia, velocity = altura. Gestos: tocar vacía = `eventAdd` (vel 100, dur 1 paso); tocar llena =
     `eventRemove`; arrastre vertical en llena = `eventSetVel` en vivo (cada 80 ms y al soltar); pulsación larga + arrastre horizontal = `eventMove` al soltar;
     arrastre horizontal en vacías = pinta (un `eventAdd` por celda, un solo gesto); arrastre vertical en vacías desplaza las pistas. Lo tocado se ve al instante
     (`pending`) hasta que llegan los eventos nuevos.
   - **NEXT SEQ** (`NextSeqScreen.kt`, modo `nextseq`): LCD "ACTUAL 02 · NEXT 05" + barra de posición; 16 botones 4x4 (disposición de pads del MK2) con número,
-    nombre y estado (ACTUAL verde, EN COLA ámbar parpadeando, con contenido, VACÍA); tocar = `seqSelect`.
+    nombre y estado (ACTUAL verde, EN COLA ámbar parpadeando, con contenido, VACÍA); tocar = `seqSelect`. Botón BIFURCAR (`seqFork`).
   - **SONG** (`SongScreen.kt`, modo `song`): lista de pasos con el que suena en vídeo inverso (`songPos`, "REP r/n"), SONG ON/OFF y LOOP ON/OFF
     (`songSetMode/Loop`), SEQ y REPS -/+ (`songSet`), AÑADIR / INSERTAR / BORRAR PASO (`songInsert/songRemove`), duración estimada (sum(compases x 4 x reps) a
     BPM actual) y EXPORTAR SONG (`exportWav("song", 1)`).

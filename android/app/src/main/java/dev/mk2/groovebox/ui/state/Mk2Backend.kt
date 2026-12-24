@@ -102,6 +102,10 @@ interface Mk2Backend {
     fun seqSelect(index: Int)
     fun seqCopy(src: Int, dst: Int)
     fun seqClear(index: Int)
+    fun seqFork()
+    fun seqDouble()
+    /** Pad vacio donde se cargo (ver [NativeBridge.loadFileToFreeSlot]) o -1. */
+    fun loadFileToFreeSlot(id: String, name: String): Int
     fun seqSetLength(bars: Int)
     /** Bloques de 7 enteros de la secuencia activa: tick, slot, vel, durTicks, tune, cutoff y length. */
     fun seqEvents(fromTick: Int, toTick: Int): IntArray
@@ -241,6 +245,9 @@ object NativeBackend : Mk2Backend {
     override fun seqSelect(index: Int) { NativeBridge.seqSelect(index) }
     override fun seqCopy(src: Int, dst: Int) { NativeBridge.seqCopy(src, dst) }
     override fun seqClear(index: Int) { NativeBridge.seqClear(index) }
+    override fun seqFork() { NativeBridge.seqFork() }
+    override fun seqDouble() { NativeBridge.seqDouble() }
+    override fun loadFileToFreeSlot(id: String, name: String): Int = NativeBridge.loadFileToFreeSlot(id, name)
     override fun seqSetLength(bars: Int) { NativeBridge.seqSetLength(bars) }
     override fun seqEvents(fromTick: Int, toTick: Int): IntArray = NativeBridge.seqEvents(fromTick, toTick)
     override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) { NativeBridge.eventAdd(slot, tick, vel, durTicks) }
@@ -366,6 +373,9 @@ object FakeBackend : Mk2Backend {
     override fun seqSelect(index: Int) {}
     override fun seqCopy(src: Int, dst: Int) {}
     override fun seqClear(index: Int) {}
+    override fun seqFork() {}
+    override fun seqDouble() {}
+    override fun loadFileToFreeSlot(id: String, name: String): Int = 0
     override fun seqSetLength(bars: Int) {}
     override fun seqEvents(fromTick: Int, toTick: Int): IntArray = FakeData.seqEvents
     override fun eventAdd(slot: Int, tick: Int, vel: Int, durTicks: Int) {}

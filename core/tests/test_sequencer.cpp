@@ -2187,6 +2187,125 @@ TEST(sequences_song_and_edits_do_not_allocate_in_process) {
     CHECK_EQ(g_freeCount.load(), 0L);
 }
 
+
+// ---- Doblar (x2) y bifurcar ----
+TEST(double_sequence_while_playing_repeats_the_second_half_sample_exact_without_retriggering) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.run(8);
+    loadInto(r, 0, 1, {ev(0, 0), ev(960, 1), ev(2880, 2)});
+    const int64_t P = r.frame;
+    r.eng.play();
+    r.runTo(P + 50000);  // tick 2000: ya sonaron 0 y 960
+    r.eng.doubleSequence();
+    r.runTo(P + 192000 + 25000);
+    CHECK(r.frames(Engine::HookKind::NoteOn, 0) == v64({P, P + 96000, P + 192000}));
+    CHECK(r.frames(Engine::HookKind::NoteOn, 1) == v64({P + 24000, P + 120000, P + 216000}));
+    CHECK(r.frames(Engine::HookKind::NoteOn, 2) == v64({P + 72000, P + 168000}));
+    const auto st = r.eng.snapshotStatus();
+    CHECK_EQ(st.seqBars[0], 2);
+    CHECK_EQ(st.loopTicks, 2u * 3840u);
+    CHECK_EQ(st.eventCount, 6u);
+    CHECK_EQ(st.undoDepth, 2);  // la carga y el x2
+}
+
+TEST(double_sequence_while_recording_plays_the_new_hit_in_the_second_half_and_keeps_recording) {
+    Rig r;
+    r.eng.setTempo(120.0);
+    r.run(8);
+    loadInto(r, 0, 1, {});
+    r.eng.setRecordArmed(true);
+    r.eng.setMetronome(false, false);
+    const int64_t P = r.frame;
+    r.eng.play();
+    r.runTo(P + 48000);  // tick 1920
+    r.eng.padDown(3, 100, r.at(r.frame));
+    r.run(64);
+    r.eng.padUp(3, r.at(r.frame));
+    r.run(64);
+    r.eng.doubleSequence();
+    r.runTo(P + 180000);
+    const auto on = r.frames(Engine::HookKind::NoteOn, 3);
+    CHECK_EQ(on.size(), static_cast<size_t>(2));  // en vivo y su copia; la original no se redispara en esta pasada
+    if (on.size() == 2) CHECK_EQ(on[1], P + 144000);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 2u);
+    CHECK(r.eng.snapshotStatus().transport == Transport::Recording);
+}
+
+TEST(double_sequence_undo_redo_restores_length_and_events_and_refuses_over_the_caps) {
+    Rig r;
+    loadInto(r, 0, 16, {ev(0, 0), ev(960, 1)});
+    r.eng.doubleSequence();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[0], 32);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    const int depth = r.eng.snapshotStatus().undoDepth;
+    const uint32_t rev = r.eng.snapshotStatus().seqLenRev[0];
+    r.eng.doubleSequence();  // 64 compases no caben: nada cambia
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[0], 32);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, depth);
+    CHECK(r.eng.snapshotStatus().seqLenRev[0] != rev);
+    r.eng.undo();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[0], 16);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 2u);
+    r.eng.redo();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[0], 32);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4u);
+    r.eng.undo();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[0], 16);
+    // tope de eventos: 4097 x 2 > 8192
+    std::vector<SeqEvent> many;
+    for (uint32_t i = 0; i < 4097; ++i) many.push_back(ev(i % 3840, static_cast<int>(i % 16)));
+    loadInto(r, 1, 1, many);
+    CHECK_EQ(r.eng.snapshotStatus().loopEventCount, 4097u);
+    const int d1 = r.eng.snapshotStatus().undoDepth;
+    r.eng.doubleSequence();
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().seqBars[1], 1);
+    CHECK_EQ(r.eng.snapshotStatus().eventCount, 4097u);
+    CHECK_EQ(r.eng.snapshotStatus().undoDepth, d1);
+}
+
+TEST(double_and_fork_sequences_do_not_allocate_in_the_audio_thread) {
+    Rig r;
+    r.recordHits = false;
+    r.eng.setTempo(120.0);
+    loadInto(r, 0, 1, {ev(0, 0), ev(960, 1)});
+    r.eng.play();
+    r.run(512);
+    g_allocCount = 0;
+    g_freeCount = 0;
+    g_countAllocs = true;
+    r.eng.doubleSequence();
+    r.run(512);
+    r.eng.undo();
+    r.run(512);
+    r.eng.redo();
+    r.run(512);
+    r.eng.forkSequence(0, 1);
+    for (int b = 0; b < 500; ++b) r.run(512);
+    g_countAllocs = false;
+    CHECK_EQ(g_allocCount.load(), 0L);
+    CHECK_EQ(g_freeCount.load(), 0L);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 1);
+    CHECK_EQ(r.eng.snapshotStatus().forkDone, 1u);
+}
+
+TEST(fork_never_overwrites_a_sequence_with_events) {
+    Rig r;
+    loadInto(r, 1, 1, {ev(0, 5)});
+    loadInto(r, 0, 2, {ev(0, 0), ev(960, 1)});
+    r.eng.forkSequence(0, 1);
+    r.run(8);
+    CHECK_EQ(r.eng.snapshotStatus().curSeq, 0);
+    CHECK_EQ(r.eng.snapshotStatus().seqEventCount[1], 1u);
+}
+
 // ---------------------------------------------------------------------------
 int main() {
     for (const auto& t : registry()) {

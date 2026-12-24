@@ -664,6 +664,7 @@ struct Job {
     bool play = false, projects = false;
     bool openSample = false;  // LoadSlot: al cargar bien, pasa a la pagina SAMPLE con ese pad
     int maxSeconds = kMaxLoadSeconds;  // LoadSlot: limite de duracion
+    bool freeSlot = false;             // LoadSlot: el destino se decide al cargar y nunca pisa un pad ocupado
     std::uint32_t gen = 0;
     // Edicion de samples (SeApply / SeCrop): el sample, los frames de inicio de los slices y el fin de la region
     std::shared_ptr<const Sample> smp;
@@ -778,6 +779,9 @@ struct Ctl {
     std::array<std::string, kSequenceCount> seqNames;  // nombres ("SEQ01"...)
     std::array<int, kSequenceCount> seqBars{};         // espejo de las longitudes (el Engine las aplica por la cola)
     int seqWant = -1;                                  // ultima secuencia pedida que el Engine aun no ha publicado
+    std::uint32_t forkIssued = 0;                      // bifurcaciones pedidas al Engine
+    std::array<std::uint32_t, kSequenceCount> forkTicket{};  // destino reservado hasta que forkDone alcance su numero
+    std::array<std::uint32_t, kSequenceCount> seqLenRevSeen{};
     int viewPage = 0;                                  // pagina de 16 pasos visible (SEQ y STEP)
     bool viewFollow = true;                            // SEQ EDIT sigue al compas que suena; un cambio a mano lo apaga hasta el siguiente PLAY
     Grid viewGrid = Grid::Q16;
@@ -2894,8 +2898,18 @@ struct Groovebox::Impl {
         ctl.recent[0] = slot;
     }
 
+    // Longitudes que el Engine ha cambiado por su cuenta (doblar y su undo/redo): se copian al espejo.
+    void seqSyncBarsLocked(const EngineStatus& st) {
+        for (size_t i = 0; i < static_cast<size_t>(kSequenceCount); ++i)
+            if (st.seqLenRev[i] != ctl.seqLenRevSeen[i]) {
+                ctl.seqLenRevSeen[i] = st.seqLenRev[i];
+                ctl.seqBars[i] = st.seqBars[i];
+            }
+    }
+
     // Secuencia pedida pero aun no publicada por el Engine: se descarta cuando ya la ha alcanzado o puesto en cola.
     void seqReconcileLocked(const EngineStatus& st) {
+        seqSyncBarsLocked(st);
         if (ctl.seqWant < 0) return;
         if ((st.curSeq == ctl.seqWant && st.nextSeq < 0) || st.nextSeq == ctl.seqWant) ctl.seqWant = -1;
     }
@@ -2953,6 +2967,52 @@ struct Groovebox::Impl {
         ctl.seqBars[static_cast<size_t>(dst)] = ctl.seqBars[static_cast<size_t>(src)];
         ctl.seqNames[static_cast<size_t>(dst)] = ctl.seqNames[static_cast<size_t>(src)];
         say("COPIED " + seqNum(src) + ">" + seqNum(dst));
+    }
+    static std::string defaultSeqName(int i) { return "SEQ" + seqNum(i); }
+    // Libre = sin eventos, sin nombre propio y no reservada por una bifurcacion que el Engine aun no ha ejecutado.
+    bool seqFreeLocked(const EngineStatus& st, int i) const {
+        const auto k = static_cast<size_t>(i);
+        if (st.seqEventCount[k] > 0 || ctl.seqNames[k] != defaultSeqName(i)) return false;
+        return static_cast<std::int32_t>(ctl.forkTicket[k] - st.forkDone) <= 0;
+    }
+    // BIFURCAR: la activa se copia en la siguiente libre y se pasa a ella (parado: ya; sonando: NEXT).
+    void seqForkLocked() {
+        const EngineStatus st = engine.snapshotStatus();
+        const int src = seqBelievedLocked(st);
+        int dst = -1;
+        for (int k = 1; k < kSequenceCount && dst < 0; ++k) {
+            const int i = (src + k) % kSequenceCount;
+            if (seqFreeLocked(st, i)) dst = i;
+        }
+        if (dst < 0) {
+            say("NO FREE SEQ");
+            return;
+        }
+        const auto s = static_cast<size_t>(src), d = static_cast<size_t>(dst);
+        ctl.forkTicket[d] = ++ctl.forkIssued;
+        ctl.seqBars[d] = ctl.seqBars[s];
+        ctl.seqNames[d] = ctl.seqNames[s] == defaultSeqName(src) ? defaultSeqName(dst) : ctl.seqNames[s];
+        engine.forkSequence(src, dst);
+        ctl.seqWant = dst;
+        say("FORK " + seqNum(src) + ">" + seqNum(dst));
+    }
+    // DOBLAR (x2) la activa. El Engine vuelve a comprobar los topes: nada se hace a medias.
+    void seqDoubleLocked() {
+        const EngineStatus st = engine.snapshotStatus();
+        const int idx = seqBelievedLocked(st);
+        const int bars = ctl.seqBars[static_cast<size_t>(idx)];
+        if (bars * 2 > kMaxLengthBars) {
+            say("X2: MAX " + std::to_string(kMaxLengthBars) + " BARS");
+            return;
+        }
+        const std::uint32_t n = st.curSeq == idx ? st.loopEventCount : st.seqEventCount[static_cast<size_t>(idx)];
+        if (n * 2 > kMaxSeqEvents) {
+            say("X2: SEQ FULL");
+            return;
+        }
+        ctl.seqBars[static_cast<size_t>(idx)] = bars * 2;
+        engine.doubleSequence();
+        say("X2 " + std::to_string(bars * 2) + " BARS");
     }
     void seqClearLocked(int idx) {
         if (idx < 0 || idx >= kSequenceCount) return;
@@ -3151,7 +3211,7 @@ struct Groovebox::Impl {
         say(on ? "SONG LOOP ON" : "SONG LOOP OFF");
     }
 
-    // ---- Confirmaciones de estas paginas: 7 copiar secuencia, 8 borrar secuencia, 9 exportar secuencia, 10 exportar song ----
+    // ---- Confirmaciones de estas paginas: 7 copiar secuencia, 8 borrar secuencia, 9 exportar secuencia, 10 exportar song, 12 doblar ----
     void askConfirmLocked(int kind, int slot, int arg, const std::string& text) {
         if (ctl.confirm.kind == kind && ctl.confirm.slot == slot && ctl.confirm.arg == arg && clock() <= ctl.confirm.until) {
             runConfirmLocked();  // tablet: el segundo ENTER en el mismo campo confirma
@@ -3270,6 +3330,14 @@ struct Groovebox::Impl {
             x.adjust = [this](int d, Gran g) { ctl.exLoops = std::min(std::max(ctl.exLoops + d * pick(g, 1, 1, 4), 1), 16); };
             x.setDefault = [this] { ctl.exLoops = 1; };
             x.norm = [this](double v) { ctl.exLoops = 1 + std::min(15, static_cast<int>(v * 16)); };
+            f.push_back(std::move(x));
+        }
+        {
+            Field x = mk("double", "x2", "JOG=x2");
+            x.enter = [this] {
+                const int s = seqBelievedLocked(engine.snapshotStatus());
+                askConfirmLocked(12, s, 0, "X2 " + seqNum(s) + "? JOG=OK");
+            };
             f.push_back(std::move(x));
         }
     }
@@ -6369,6 +6437,10 @@ struct Groovebox::Impl {
             return false;
         }
         if (b == Button::COPY) {
+            if (e.pressed && sh) {  // SHIFT + COPY: bifurcar la secuencia (COPY solo + pads sigue copiando pads)
+                seqForkLocked();
+                return false;
+            }
             ctl.copyHeld = e.pressed;
             ctl.copyA = -1;
             return false;
@@ -8005,6 +8077,18 @@ struct Groovebox::Impl {
     }
 
     // ---- Carga en un pad ----
+    // Primer pad vacio: el seleccionado; si no, los del banco actual y luego los de los demas. -1 = no queda ninguno.
+    int freePadSlotLocked() const {
+        const int sel = ctl.selectedSlot;
+        if (sel >= 0 && sel < kSlots && !sampleAt(sel)) return sel;
+        const int first = bank.load() * kPadsPerBank;
+        for (int k = 0; k < kSlots; ++k) {
+            const int i = (first + k) % kSlots;
+            if (!sampleAt(i)) return i;
+        }
+        return -1;
+    }
+
     void jobLoadSlot(const Job& j) {
         std::shared_ptr<MediaLibrary> l;
         {
@@ -8023,20 +8107,26 @@ struct Groovebox::Impl {
         }
         {
             std::lock_guard<std::mutex> lk(ctlMu);
-            if (!engine.sampler().setSample(j.slot, smp)) {
+            const int slot = j.freeSlot ? freePadSlotLocked() : j.slot;
+            if (slot < 0) {
+                failLocked("NO EMPTY PAD");
+                return;
+            }
+            if (!engine.sampler().setSample(slot, smp)) {
                 failLocked("COLA LLENA");
                 return;
             }
-            PadParams& p = padParams[static_cast<size_t>(j.slot)];  // los PadParams se conservan, salvo start/end
+            PadParams& p = padParams[static_cast<size_t>(slot)];  // los PadParams se conservan, salvo start/end
             p.sampleStart = 0;
             p.sampleEnd = 0;
-            engine.sampler().setPadParams(j.slot, p);
-            storeSample(j.slot, smp, stemOf(j.name), hueColor(j.slot % kPadsPerBank, 16));
-            setSrc(j.slot, j.id);
-            ctl.selectedSlot = j.slot;
+            engine.sampler().setPadParams(slot, p);
+            storeSample(slot, smp, stemOf(j.name), hueColor(slot % kPadsPerBank, 16));
+            setSrc(slot, j.id);
+            if (j.freeSlot && slot / kPadsPerBank != bank.load()) setBankLocked(slot / kPadsPerBank);
+            ctl.selectedSlot = slot;
             br.error.clear();
-            say("LOADED " + slotLabel(j.slot));
-            if (j.play) engine.sampler().noteOn(j.slot, static_cast<std::uint8_t>(j.vel));  // sin grabar
+            say("LOADED " + slotLabel(slot));
+            if (j.play) engine.sampler().noteOn(slot, static_cast<std::uint8_t>(j.vel));  // sin grabar
             if (j.openSample) setModeLocked(Mode::SampleEdit);
         }
         engine.sampler().collectGarbage();
@@ -8266,6 +8356,10 @@ struct Groovebox::Impl {
             seqClearLocked(c.slot);
             return;
         }
+        if (c.kind == 12) {
+            seqDoubleLocked();
+            return;
+        }
         if (c.kind == 9 || c.kind == 10) {
             exportLocked(c.kind == 9 ? "seq" : "song", c.arg);
             return;
@@ -8467,6 +8561,7 @@ struct Groovebox::Impl {
     std::uint64_t computeSigLocked() {
         Fnv f;
         const EngineStatus est = engine.snapshotStatus();
+        seqSyncBarsLocked(est);
         f.d(ctl.bpm);
         f.d(ctl.swing);
         f.u(ctl.quantOn ? 1 + static_cast<std::uint64_t>(ctl.qGrid) : 0);
@@ -9563,6 +9658,14 @@ void Groovebox::seqCopy(int src, int dst) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->seqCopyLocked(src, dst);
 }
+void Groovebox::seqFork() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seqForkLocked();
+}
+void Groovebox::seqDouble() {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    p_->seqDoubleLocked();
+}
 void Groovebox::seqClear(int index) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
     p_->seqClearLocked(index);
@@ -9725,6 +9828,30 @@ bool Groovebox::loadFileToSlot(const std::string& id, const std::string& name, i
     j.maxSeconds = kMaxLoadByIdSeconds;
     i.post(std::move(j));
     return true;
+}
+int Groovebox::freePadSlot() const {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    return p_->freePadSlotLocked();
+}
+int Groovebox::loadFileToFreeSlot(const std::string& id, const std::string& name) {
+    std::lock_guard<std::mutex> lk(p_->ctlMu);
+    Impl& i = *p_;
+    if (!i.lib || id.empty()) return -1;
+    const int slot = i.freePadSlotLocked();
+    if (slot < 0) {
+        i.say("NO EMPTY PAD");
+        return -1;
+    }
+    Job j;
+    j.kind = JobKind::LoadSlot;
+    j.id = id;
+    j.name = name;
+    j.slot = slot;
+    j.freeSlot = true;
+    j.openSample = true;
+    j.maxSeconds = kMaxLoadByIdSeconds;
+    i.post(std::move(j));
+    return slot;
 }
 void Groovebox::browseSetFilter(const std::string& text) {
     std::lock_guard<std::mutex> lk(p_->ctlMu);
