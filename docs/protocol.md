@@ -5,6 +5,9 @@ Cada mensaje lleva una de estas marcas:
 - **CONFIRMED**: probado en el equipo del usuario.
 - **UNCONFIRMED**: viene de ingeniería inversa de terceros y aún no se ha probado.
 
+Nota: la app se usa ya en el hardware con botones y pads ([mk2-workflow.md](mk2-workflow.md) da M1 por validado), pero las
+filas de abajo no se han revisado botón a botón con `monitor`; por eso conservan su marca.
+
 Herramienta de prueba: `tools/mk2probe.py`.
 
 | Elemento | Mensaje | Estado | Notas |

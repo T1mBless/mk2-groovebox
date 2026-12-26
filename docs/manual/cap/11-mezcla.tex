@@ -1,0 +1,92 @@
+\chapter{Mezcla, efectos y touch strip}
+
+\begin{logras}
+Equilibrar el banco, ecualizar, poner efectos y tocar en directo con ellos.
+\end{logras}
+
+\section{MIXER}
+
+\tecla{MODE} + \pad{9}. Muestra los 16 pads del banco. Tocar un pad elige su canal.
+
+\captura{lcd_mixer}{MIXER: volumen y panorama de los 16 canales.}
+
+Campos: canal, \campo{Vol} ($-60$ a $+6$ dB), \campo{Pan}, envíos a los AUX A a D, EQ, \campo{Mute}, \campo{Solo}, y
+los ajustes del strip \campo{Spring} y \campo{Throw}. El solo no se guarda en el proyecto.
+
+\subsection{EQ paramétrico de 4 bandas}
+
+\captura{lcd_mixer_eq}{La curva aparece al poner el foco en un campo del ecualizador.}
+
+\begin{enumerate}
+  \item Elige la banda en \campo{EqBand}, o usa \tecla{SHIFT} + \tecla{$<$} \tecla{$>$} estando en un campo del EQ.
+  \item Elige el tipo: \lcd{LOW CUT}, \lcd{LOW SHELF}, \lcd{BELL}, \lcd{HIGH SHELF}, \lcd{HIGH CUT} o \lcd{NOTCH}.
+  \item Ajusta frecuencia, ganancia ($\pm$18 dB) y Q. \campo{BandOn} activa la banda y \campo{EqOn} el ecualizador.
+\end{enumerate}
+
+\section{Efectos (FX) y AUX}
+
+\tecla{MODE} + \pad{14}.
+
+\captura{lcd_fx}{FX: la reverb del AUX A, que viene puesta por defecto.}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{22mm}p{22mm}X@{}}
+\toprule
+\textnormal{\fEtiqueta Loc} & \textnormal{\fEtiqueta Huecos} & \textnormal{\fEtiqueta Dónde actúa}\\
+\midrule
+PAD & 2 & El pad seleccionado.\\
+PGM & 2 & Un banco entero.\\
+AUX & 3 & Los cuatro buses de envío A a D, compartidos.\\
+MST & 4 & La salida final.\\
+\bottomrule
+\end{tabularx}
+
+En total caben 24 efectos a la vez (\lcd{FX FULL}). Tipos: \lcd{EQ}, \lcd{GEQ10}, \lcd{GEQ31}, \lcd{COMP},
+\lcd{LIMIT}, \lcd{FILTER}, \lcd{DRIVE}, \lcd{CHORUS}, \lcd{DELAY}, \lcd{REVERB} y \lcd{VINYL}.
+
+\begin{enumerate}
+  \item Elige \campo{Loc}, el destino (\campo{Idx}), el hueco (\campo{Slot}) y el \campo{Type}.
+  \item Ajusta los cuatro parámetros. Si el efecto tiene varias páginas, \tecla{SHIFT} + \tecla{$<$} \tecla{$>$}.
+  \item \campo{Mix} mezcla seco y efecto. \campo{Ret} o \campo{Vol} es el nivel de retorno o de salida.
+\end{enumerate}
+
+Para usar un efecto de AUX, sube el envío del pad en MIXER. De fábrica, el AUX A tiene reverb y el B delay.
+
+Los ecualizadores gráficos se ven y se editan cómodamente en la pantalla FX de la tablet.
+
+\section{BEAT FX: efectos de interpretación}
+
+\tecla{MODE} + \pad{15}. Cada pad es un efecto que actúa mientras lo mantienes, ajustado al tempo.
+
+\captura{lcd_beatfx}{BEAT FX, página 1: el pad 4 (repetición de 1/16) activo.}
+
+\tecla{BANK A} es la página 1 y \tecla{BANK B} la página 2 (C y D están vacías).
+
+\begin{itemize}
+  \item \textbf{Página 1:} repeticiones de 1/4 a 1/32 y 16T, reverse, tape stop, half, scratch, gates, chop, filtro DJ,
+        eco de salida y lo-fi.
+  \item \textbf{Página 2:} looper, pitch stutter arriba y abajo, talkbox, flanger, phaser, autopan, riser, downlift,
+        backspin, gate en el strip, octava arriba, ring mod, freeze y beat roll.
+\end{itemize}
+
+El \pad{1} apaga. \campo{Quant} decide cuándo entra, \campo{Latch} lo deja puesto sin mantener, \campo{Wet} regula la
+cantidad y \campo{Len} el largo del looper. El strip controla el efecto activo. En la tablet, \tecla{MULTI} permite
+combinar varios.
+
+\section{Touch strip}
+
+El botón del strip recorre sus modos, en este orden.
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{22mm}X@{}}
+\toprule
+AUTO & Actúa según la página (volumen en MIXER, mezcla en FX, cursor en SAMPLE; en el resto, afinación).\\
+TUNE & Afinación del pad.\\
+VOL & Volumen general ($-40$ a $+6$ dB).\\
+FILTER & Corte del filtro del pad; si estaba apagado, lo pone en pasabajos.\\
+PITCH & Dobla el tono ($\pm$2 semitonos; con \tecla{SHIFT}, $\pm$0.5) y vuelve al soltar.\\
+FX & Controla el parámetro que hayas asignado.\\
+THROW & Envía de golpe el pad a un AUX (B por defecto; con \tecla{SHIFT}, todo el banco) y vuelve al soltar.\\
+\bottomrule
+\end{tabularx}
+
+Para asignar el modo FX: en MIXER o FX pon el foco en un parámetro, mantén \tecla{SHIFT} y toca el strip. Con
+\campo{Spring} activado, el valor vuelve al anterior al levantar el dedo.

@@ -1,0 +1,84 @@
+\chapter{El panel del controlador}
+
+\begin{logras}
+Ubicar cada grupo de controles y entender cómo se editan los valores.
+\end{logras}
+
+El esquema agrupa los controles por función. \textbf{No está a escala ni reproduce la posición física exacta} de cada
+botón: guíate por las etiquetas impresas en tu controlador.
+
+\begin{center}
+\begin{tikzpicture}[x=1mm,y=1mm,
+  g/.style={draw=grisoscuro,line width=1pt,fill=white,rounded corners=2pt},
+  t/.style={font=\fEtiqueta\scriptsize,align=center},
+  n/.style={circle,fill=rojo,text=white,font=\fEtiqueta\small,inner sep=1.6pt}]
+  \fill[grisfondo,rounded corners=4pt] (0,0) rectangle (160,112);
+  \draw[grisoscuro,line width=1.5pt,rounded corners=4pt] (0,0) rectangle (160,112);
+  % LCD y jog
+  \draw[g,fill=lcdfondo] (8,84) rectangle (58,106); \node[t] at (33,95) {PANTALLA LCD\\160 x 80};
+  \draw[g] (33,66) circle (11); \node[t] at (33,66) {JOG};
+  \draw[g] (48,58) rectangle (60,78); \node[t] at (54,68) {$<$ $>$\\$+$ $-$};
+  % Modos
+  \draw[g] (64,84) rectangle (112,106); \node[t] at (88,95) {MODE, MAIN, BROWSE\\PROGRAM, PAD MUTE, ZOOM\\SAMPLE START / END};
+  % Ritmo
+  \draw[g] (64,58) rectangle (112,80); \node[t] at (88,69) {NOTE REPEAT, QUANTIZE\\TAP TEMPO, 16 LEVELS\\FULL LEVEL};
+  % Edicion
+  \draw[g] (116,84) rectangle (152,106); \node[t] at (134,95) {SHIFT, COPY\\ERASE, UNDO\\TUNE};
+  % Strip
+  \draw[g] (141,28) rectangle (152,80); \node[t,rotate=90] at (146.5,54) {TOUCH STRIP};
+  % Bancos
+  \draw[g] (64,44) rectangle (134,54); \node[t] at (99,49) {BANK A/E \quad B/F \quad C/G \quad D/H};
+  % Pads
+  \foreach \r in {0,...,3} \foreach \c in {0,...,3} {
+    \pgfmathtruncatemacro{\p}{\r*4+\c+1}
+    \draw[g,fill=grisfondo!50!white] (66+\c*17.5,3+\r*10) rectangle (81+\c*17.5,11.5+\r*10);
+    \node[t] at (73.5+\c*17.5,7.25+\r*10) {\p};
+  }
+  % Transporte
+  \draw[g] (8,6) rectangle (60,36); \node[t] at (34,21) {REC, OVERDUB, STOP\\PLAY, PLAY START\\LOCATE, BAR $<<$ $>>$};
+  % Llamadas
+  \node[n] at (8,106) {1}; \node[n] at (22,76) {2}; \node[n] at (60,78) {3}; \node[n] at (64,106) {4};
+  \node[n] at (116,106) {5}; \node[n] at (64,80) {6}; \node[n] at (64,54) {7}; \node[n] at (64,42) {8};
+  \node[n] at (141,80) {9}; \node[n] at (8,36) {10};
+\end{tikzpicture}
+\end{center}
+
+\begin{longtable}{@{}>{\fEtiqueta\color{rojo}}p{8mm}>{\fEtiqueta}p{34mm}p{105mm}@{}}
+\toprule
+1 & PANTALLA & Muestra la página del modo actual y los avisos. El nombre del modo está arriba a la izquierda.\\
+2 & JOG & Gira para cambiar el campo con foco; púlsalo para confirmar o ejecutar.\\
+3 & NAVEGACIÓN & \tecla{$<$} \tecla{$>$} mueven el foco entre campos; \tecla{$+$} \tecla{$-$} suben o bajan un paso.\\
+4 & MODOS & \tecla{MODE} + pad elige modo. Algunas teclas van directas a su página.\\
+5 & EDICIÓN & Combinaciones con pads: copiar, borrar, afinar; deshacer y rehacer.\\
+6 & RITMO & Repetición, cuantización, tempo y 16 niveles.\\
+7 & BANCOS & Banco A a D; con \tecla{SHIFT}, E a H.\\
+8 & PADS & 16 pads con color. El 1 es el de abajo a la izquierda.\\
+9 & TOUCH STRIP & Control continuo; su botón cambia lo que controla.\\
+10 & TRANSPORTE & Reproducir, grabar, parar y moverse por la secuencia.\\
+\bottomrule
+\end{longtable}
+
+\section{Campos, foco y jog}
+
+Cada página es un conjunto de \textbf{campos}. Uno tiene el \textbf{foco} y se ve invertido.
+
+\begin{enumerate}
+  \item Mueve el foco con \tecla{$<$} o \tecla{$>$}.
+  \item Cambia el valor con el \tecla{JOG} o con \tecla{$+$} y \tecla{$-$}.
+  \item Con \tecla{SHIFT} el paso es fino. Con el jog pulsado mientras giras, el paso es grueso. Al girar deprisa, los
+        números avanzan más rápido.
+  \item Pulsa el \tecla{JOG} para ejecutar un campo de acción (por ejemplo \lcd{JOG=APPLY}).
+  \item \tecla{SHIFT} + pulsar el \tecla{JOG} devuelve el campo a su valor por defecto.
+\end{enumerate}
+
+\subsection{Confirmaciones}
+
+Las operaciones que pisan algo preguntan en pantalla, con un texto que termina en \lcd{JOG=OK}. Pulsa el jog para
+aceptar. Girarlo, tocar un pad u otra tecla cancela (\lcd{CANCELLED}); la pregunta también caduca a los pocos segundos.
+
+\section{Las luces y el reposo}
+
+Los botones con función quedan encendidos en tenue y se iluminan del todo al pulsarlos o al estar activos. Puedes
+apagar ese brillo de reposo en la ventana \tecla{DIAG}. Los pads toman el color de su sonido.
+
+Tras 5 minutos sin tocar nada aparece un salvapantallas. El primer toque solo lo despierta.

@@ -166,6 +166,7 @@ fun AboutDialog(ui: Mk2Ui) {
                     "proyecto independiente, no afiliado a Akai Professional", Modifier.fillMaxWidth(), size = 20.sp,
                     textAlign = TextAlign.Center,
                 )
+                LcdText("Software libre, GPL v3", Modifier.fillMaxWidth(), size = 20.sp, textAlign = TextAlign.Center)
                 MenuCloseRow({ ui.closeAbout() })
             }
         }

@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MK2_BUILD_TESTS "Compilar las pruebas" ON)
 option(MK2_BUILD_DEMO "Compilar la demo (solo Windows)" ON)
+option(MK2_BUILD_LCD_SHOTS "Compilar la herramienta que genera las capturas del LCD para el manual" OFF)
 
 function(mk2_set_warnings target)
   if(MSVC)
@@ -172,4 +173,11 @@ if(MK2_BUILD_DEMO AND WIN32)
   target_link_libraries(mk2play PRIVATE mk2_winmm mk2_wasapi mk2)
   target_include_directories(mk2play PRIVATE demo)
   mk2_set_warnings(mk2play)
+endif()
+
+# Herramienta de desarrollo: capturas PNG del LCD del MK2 para docs/manual/img (ver demo/lcd_shots.cpp).
+if(MK2_BUILD_LCD_SHOTS)
+  add_executable(mk2_lcd_shots demo/lcd_shots.cpp)
+  target_link_libraries(mk2_lcd_shots PRIVATE mk2)
+  mk2_set_warnings(mk2_lcd_shots)
 endif()

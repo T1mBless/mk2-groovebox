@@ -41,11 +41,11 @@ Depuración inalámbrica (Opciones de desarrollador > Depuración inalámbrica):
 
 ```
 adb pair <ip>:<puerto_de_emparejamiento>
-adb connect 192.168.10.32:39255
-adb -s 192.168.10.32:39255 install -r app\build\outputs\apk\debug\app-debug.apk
-adb -s 192.168.10.32:39255 shell pm grant dev.mk2.groovebox android.permission.POST_NOTIFICATIONS
-adb -s 192.168.10.32:39255 shell am start -n dev.mk2.groovebox/.MainActivity
-adb -s 192.168.10.32:39255 logcat -d -s MK2 AndroidRuntime:E
+adb connect <ip>:<puerto>
+adb -s <ip>:<puerto> install -r app\build\outputs\apk\debug\app-debug.apk
+adb -s <ip>:<puerto> shell pm grant dev.mk2.groovebox android.permission.POST_NOTIFICATIONS
+adb -s <ip>:<puerto> shell am start -n dev.mk2.groovebox/.MainActivity
+adb -s <ip>:<puerto> logcat -d -s MK2 AndroidRuntime:E
 ```
 
 Con el MK2 en la tablet la depuración por Wi-Fi sigue funcionando (el USB queda para el MK2).

@@ -14,8 +14,8 @@ android {
         applicationId = "dev.mk2.groovebox"
         minSdk = 29 // AMidi
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
@@ -41,7 +41,13 @@ android {
             externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=RelWithDebInfo") } }
         }
         release {
+            // APK que se publica: no depurable, núcleo nativo en Release y sin minify (JNI y Compose).
+            // Firmado con la clave de depuración de este equipo para que actualice la instalación
+            // existente sin borrar sus proyectos.
+            isDebuggable = false
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release") } }
         }
     }
 

@@ -1,0 +1,96 @@
+\chapter{Secuencias}
+
+\begin{logras}
+Grabar, corregir, repetir, variar y alargar tus patrones.
+\end{logras}
+
+\section{Transporte y grabación}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{34mm}X@{}}
+\toprule
+PLAY & Reproduce desde donde está.\\
+PLAY START & Reproduce desde el principio.\\
+STOP & Detiene; otra vez, rebobina.\\
+REC & Arma o desarma la grabación. Armado y parado, \tecla{PLAY} hace una cuenta previa de un compás.
+      Con la secuencia en marcha, entra a grabar al momento.\\
+OVERDUB & Solo en marcha: entra o sale de la grabación sin cuenta previa.\\
+LOCATE, BAR & Ir al inicio; retroceder o avanzar un compás.\\
+\bottomrule
+\end{tabularx}
+
+\subsection{Tempo, click y longitud}
+\begin{itemize}
+  \item Toca \tecla{TAP TEMPO} al ritmo, o manténlo y gira el jog ($\pm$1; con \tecla{SHIFT}, 0.1; con el jog pulsado, 10).
+  \item \tecla{SHIFT} + \tecla{TAP TEMPO} cambia el click: apagado, solo al grabar, siempre.
+  \item La longitud se cambia en MAIN (\campo{Loop}) o en SEQ EDIT (\campo{Len}).
+\end{itemize}
+
+\section{Cuantizar}
+\tecla{QUANTIZE} activa o desactiva el ajuste a la rejilla. Manteniéndola, el touch strip elige la división: 1/4, 1/8,
+1/16 o 1/32, normales o de tresillo (T). El \campo{Swing} desplaza el contratiempo (50 a 75).
+
+\section{Note repeat}
+Mantén \tecla{NOTE REPEAT} y un pad. \tecla{SHIFT} + \tecla{NOTE REPEAT} lo deja fijo (\lcd{REPEAT HOLD}) hasta
+repetir la combinación. Con la tecla mantenida, el strip elige la división.
+
+\section{16 LEVELS}
+\tecla{16 LEVELS} reparte el pad seleccionado entre los 16 pads. \tecla{SHIFT} + \tecla{16 LEVELS} cambia qué se
+reparte: fuerza (VEL), afinación (TUNE), filtro (FILTER) o decaimiento (DECAY).
+
+\captura{lcd_16levels}{16 LEVELS en afinación: tipo, escala y tónica en la línea central de MAIN.}
+
+En TUNE puedes elegir en MAIN la escala (\campo{Scale}: cromática, mayor, menores, modos, pentatónicas, blues,
+hirajoshi o tonos enteros), la tónica (\campo{Root}) y la octava (\campo{Oct}). En la tablet, mantener pulsada la tecla
+\tecla{16 LV} abre el menú.
+
+\tecla{FULL LEVEL} hace que todos los golpes entren a la máxima fuerza.
+
+\section{STEP: programar paso a paso}
+
+\tecla{MODE} + \pad{7}.
+
+\captura{lcd_step}{STEP: un pad, un compás en 16 casillas.}
+
+\begin{enumerate}
+  \item Elige el pad en el campo \campo{Pad}, o tócalo en otra página y pulsa \tecla{PROGRAM SELECT} en STEP para
+        adoptarlo.
+  \item Toca los pads 1 a 16 para poner o quitar el golpe de cada paso. Con \tecla{SHIFT}, acentuado.
+  \item Cambia de página con \tecla{$<$} y \tecla{$>$} (con \tecla{SHIFT}, mueven el foco).
+  \item Ajusta \campo{Grid}, \campo{SVel} (fuerza) y \campo{Len}.
+\end{enumerate}
+
+\section{SEQ EDIT: ver y corregir}
+
+\tecla{MODE} + \pad{6}. La pantalla \ref{pant:seq} muestra una rejilla por pads. En la tablet puedes tocar una casilla
+para poner o quitar el golpe, arrastrar en vertical para cambiar su fuerza y mantener y arrastrar para moverlo.
+
+\captura{lcd_seq}{SEQ EDIT y sus campos.}\label{pant:seq}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{34mm}X@{}}
+\toprule
+Seq, Len & Secuencia en edición y su longitud.\\
+Bar, Grid & Compás y división que se ven.\\
+Copy & Copia la secuencia entera en otra (pide confirmación).\\
+Clear & Borra la secuencia. También \tecla{SHIFT} + \tecla{ERASE}. Se puede deshacer.\\
+Export, ExLoops & Exporta a WAV, con las vueltas que indiques.\\
+x2 & Dobla la longitud repitiendo el contenido.\\
+\bottomrule
+\end{tabularx}
+
+\section{Variar sin perder: bifurcar y doblar}
+
+\textbf{Bifurcar} copia la secuencia actual en una libre y te deja en la copia: \tecla{SHIFT} + \tecla{COPY}, o
+\tecla{BIFURCAR} en la tablet. Verás algo como \lcd{FORK 01>02}. Si no queda ninguna libre, \lcd{NO FREE SEQ}.
+
+\textbf{Doblar} (campo \campo{x2}, o \tecla{DOBLAR}) duplica la longitud: de 2 compases pasas a 4, con el contenido
+repetido, listo para cambiar el final. No pasa de 32 compases (\lcd{X2: MAX 32 BARS}) ni cabe si la secuencia está
+llena (\lcd{X2: SEQ FULL}).
+
+\section{Borrar golpes y silenciar}
+\begin{itemize}
+  \item Parado: \tecla{ERASE} + pad borra todos los golpes de ese pad en la secuencia.
+  \item En marcha: borra los que pasan mientras los mantienes.
+  \item \tecla{PAD MUTE} (o \tecla{MODE} + \pad{10}) silencia pads tocándolos. No borra nada.
+\end{itemize}
+
+\captura{lcd_padmute}{PAD MUTE: los pads invertidos con M están en silencio.}

@@ -1,0 +1,67 @@
+\chapter{Editar y cortar: el modo SAMPLE}
+
+\begin{logras}
+Recortar un sonido y repartir un bucle en varios pads.
+\end{logras}
+
+Entra con \tecla{MODE} + \pad{2}, o con \tecla{SAMPLE START} o \tecla{SAMPLE END}, que además ponen el foco en esos
+campos. Se edita el sample del pad seleccionado.
+
+\captura{lcd_sample}{Ocho cortes iguales: onda con los cortes numerados, posiciones, método y destino.}
+
+\campo{Start} y \campo{End} delimitan la región. \tecla{ZOOM} pone el foco en \campo{Zoom} (1x a 64x). Golpear un pad
+en SAMPLE deja oír el corte que le corresponde.
+
+\section{Métodos de corte (campo Chop)}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{22mm}X@{}}
+\toprule
+EQUAL & Divide la región en \campo{Count} trozos iguales (2 a 64).\\
+TRANS & Corta en los ataques detectados. \campo{Sens} regula cuántos.\\
+BPM & Corta según el tempo, indicando cuántos compases dura la región (\campo{Bars}, 1 a 16).\\
+MANUAL & Mueves el cursor con el jog; pulsar el jog pone un corte y \tecla{SHIFT} + pulsar quita el más cercano.\\
+LIVE & Marcas los cortes tocando mientras escuchas.\\
+TRIM & Ajusta el inicio y el fin de un pad que ya es un corte.\\
+\bottomrule
+\end{tabularx}
+
+\subsection{Cortar en vivo (LIVE)}
+
+\captura{lcd_sample_live}{LIVE: SN es el ajuste al ataque, M los marcadores puestos y THRU el modo de los pads.}
+
+\begin{enumerate}
+  \item Elige \lcd{LIVE} y pulsa \tecla{PLAY}: suena el sample (la secuencia no se toca).
+  \item Golpea un pad libre en cada punto donde quieras cortar. El primero toma el inicio.
+  \item Un pad que ya tiene marca salta a su trozo.
+  \item \tecla{UNDO} quita la última marca. \tecla{STOP} detiene la escucha.
+\end{enumerate}
+
+\campo{Snap} ajusta cada marca al ataque o cruce por cero más cercano. \campo{Pads} elige si, con la escucha parada,
+un pad la lanza desde su marca y continúa (\lcd{THRU}) o suena solo su trozo (\lcd{SLICE}).
+
+\section{Repartir los cortes (APPLY)}
+
+\begin{enumerate}
+  \item En \campo{Dest} elige el primer pad que recibirá un corte (por defecto, el pad 1 del banco siguiente).
+  \item En \campo{AMode} elige \lcd{PADS} (todos los pads comparten el mismo audio, cada uno con su inicio y fin) o
+        \lcd{NEW} (cada corte se copia como sample propio).
+  \item Activa \campo{Choke} si quieres que un trozo corte al anterior: los pads comparten grupo de choke y pasan a
+        \lcd{MONO}.
+  \item Lleva el foco a \lcd{APPLY}, pulsa el jog y confirma con otra pulsación.
+\end{enumerate}
+
+\section{Retocar un corte (TRIM y LINK)}
+
+\captura{lcd_trim}{TRIM sobre el tercer corte, con LINK activado y STRETCH en BEATS.}
+
+Selecciona un pad que provenga de un corte y elige \lcd{TRIM}. Al mover su \campo{Start} o \campo{End} con
+\campo{Link} en \lcd{ON}, el borde vecino del pad contiguo se mueve a la vez, sin huecos ni solapes. Con
+\lcd{OFF} solo cambia el pad elegido.
+
+\section{Recortar de verdad (CROP)}
+
+\campo{Crop} sustituye el audio del pad por la región entre \campo{Start} y \campo{End}. Pide confirmación y
+\campo{Undo} recupera el original (un nivel).
+
+En la tablet, SAMPLE muestra la onda grande: arrastra los marcadores, pellizca para ampliar, doble toque para añadir un
+corte y pulsación larga sobre un corte para quitarlo.

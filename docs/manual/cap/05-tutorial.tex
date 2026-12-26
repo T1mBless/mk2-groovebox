@@ -1,0 +1,51 @@
+\chapter{Tu primer beat en 10 minutos}
+
+\begin{logras}
+Un patrón de dos compases con bombo, caja y hi-hats, guardado.
+\end{logras}
+
+Usaremos el kit de prueba del banco A, que aparece en el primer arranque. Si ya tienes un proyecto, empieza uno nuevo:
+\tecla{SHIFT} + \tecla{MODE} + \pad{1} y, si pregunta, pulsa el jog.
+
+\captura{lcd_main}{MAIN: tempo, pad seleccionado, cuantización, swing, click, longitud, secuencia y volumen.}
+
+\section{Preparar}
+\begin{enumerate}
+  \item Pulsa \tecla{MAIN}. Golpea los pads y reconoce el bombo (\pad{1}), la caja (\pad{2}) y el hi-hat cerrado
+        (\pad{5}).
+  \item Con el foco en \campo{Tempo}, gira el jog hasta el tempo que quieras. El proyecto arranca en 90.
+  \item Comprueba que la longitud diga \lcd{LOOP 2}: dos compases.
+  \item Pulsa \tecla{QUANTIZE}. Los golpes que grabes se ajustarán a la rejilla (1/16 al empezar).
+\end{enumerate}
+
+\section{Grabar}
+\begin{enumerate}
+  \item Pulsa \tecla{REC}: la pantalla dice \lcd{REC ARMED}.
+  \item Pulsa \tecla{PLAY}. Suena un compás de cuenta previa.
+  \item Toca bombo y caja. Al terminar los dos compases, el bucle vuelve a empezar y lo grabado suena.
+  \item Sigue añadiendo golpes en las vueltas siguientes: se suman a los anteriores.
+  \item Para los hi-hats, mantén \tecla{NOTE REPEAT} y deja pulsado \pad{5}. El pad se repite a la división elegida;
+        cuanto más aprietes, más fuerte.
+\end{enumerate}
+
+\section{Corregir y escuchar}
+\begin{enumerate}
+  \item ¿Un golpe de más? \tecla{UNDO} quita la última pasada. \tecla{SHIFT} + \tecla{UNDO} la recupera.
+  \item Para quitar solo un sonido mientras suena el bucle, mantén \tecla{ERASE} y el pad: se borra lo que pase bajo
+        el cabezal.
+  \item Pulsa \tecla{REC} otra vez para seguir escuchando sin grabar.
+  \item \tecla{STOP} detiene. Un segundo \tecla{STOP} vuelve al principio.
+\end{enumerate}
+
+\section{Guardar}
+\begin{enumerate}
+  \item Pulsa \tecla{SHIFT} + \tecla{MAIN}.
+  \item Confirma con el jog.
+\end{enumerate}
+
+\captura{lcd_seq}{SEQ EDIT después de grabar: una fila por pad, una columna por paso.}
+
+\begin{consejo}
+Si la grabación te suena cuadriculada, sube \campo{Swing} en MAIN (de 50 a 75). Si prefieres grabar sin cuantizar,
+apaga \tecla{QUANTIZE} antes.
+\end{consejo}

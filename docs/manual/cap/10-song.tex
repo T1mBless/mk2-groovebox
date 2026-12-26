@@ -1,0 +1,29 @@
+\chapter{NEXT SEQ y SONG}
+
+\begin{logras}
+Encadenar secuencias en directo y armar una canción completa.
+\end{logras}
+
+\section{NEXT SEQ: cambiar sin cortar}
+
+\tecla{MODE} + \pad{12}. Cada pad es una secuencia. Con el transporte en marcha, tocar otra la pone \textbf{en cola} y
+entra cuando toca; parado, la selecciona.
+
+\captura{lcd_nextseq}{NEXT SEQ: la actual en negro y las que tienen contenido recuadradas.}
+
+\section{SONG: el orden de la canción}
+
+\tecla{MODE} + \pad{8}.
+
+\captura{lcd_song}{SONG: paso, secuencia, repeticiones y acciones.}
+
+\begin{enumerate}
+  \item Toca un pad: añade esa secuencia (pad N = secuencia N) detrás del paso elegido. Con \tecla{SHIFT}, delante.
+  \item Muévete por los pasos con el campo \campo{Step}.
+  \item Cambia las repeticiones (1 a 16) con \tecla{$+$} y \tecla{$-$}, y la secuencia del paso con \campo{SSeq}.
+  \item \tecla{ERASE} borra el paso elegido. \tecla{UNDO} deshace los cambios de la canción (16 niveles).
+  \item Pon \campo{SongMode} en \lcd{ON} y pulsa \tecla{PLAY}. \campo{SongLoop} la repite al terminar.
+  \item \campo{Export} crea un WAV de la canción.
+\end{enumerate}
+
+En la tablet, SONG muestra además una duración estimada.

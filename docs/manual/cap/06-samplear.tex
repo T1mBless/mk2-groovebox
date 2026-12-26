@@ -1,0 +1,78 @@
+\chapter{Samplear: meter tus sonidos}
+
+\begin{logras}
+Cargar un sonido en un pad desde el micrófono, una entrada USB, la propia app, un archivo, un video u otra app.
+\end{logras}
+
+\section{Grabar (REC IN)}
+
+Entra con \tecla{MODE} + \pad{3}.
+
+\captura{lcd_recin}{REC IN: medidores arriba; fuente, entrada, modo y destino abajo.}
+
+\begin{enumerate}
+  \item Elige la fuente en \campo{Src}: \lcd{INPUT} (micrófono o entrada USB) o \lcd{RESAMPLE} (lo que está sonando
+        en la app).
+  \item Con \lcd{INPUT}, concede el permiso de micrófono desde la tablet (\tecla{PERMITIR}) y elige la entrada en
+        \campo{Dev}. Ajusta \campo{Gain} mirando los medidores.
+  \item Elige el pad de destino en \campo{Dest}. Por defecto es el primer pad vacío del banco.
+  \item Pulsa \tecla{REC} para armar o empezar. Pulsa \tecla{REC} otra vez para parar y guardar. \tecla{STOP} cancela
+        sin guardar.
+  \item Pulsa el jog cuando diga que ha terminado para pasar a SAMPLE con esa toma.
+\end{enumerate}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{30mm}X@{}}
+\toprule
+Mode & \lcd{NOW} graba ya; \lcd{THRESH} espera a que la señal pase el umbral (\campo{Thresh}); \lcd{SYNC} empieza
+sincronizado con la secuencia.\\
+Len & Libre o 1/2, 1, 2, 4, 8 o 16 compases. Máximo absoluto: 5 minutos.\\
+CountIn & Cuenta previa antes de grabar.\\
+Monitor, MonVol & Escuchar la entrada. Con el micrófono de la tablet y los altavoces puede acoplarse: usa auriculares.\\
+Ch & Estéreo (\lcd{ST}) o \lcd{MONO}.\\
+Trim, Norm & Recortar el silencio y normalizar al terminar (activados por defecto).\\
+Undo & Deshace la última toma.\\
+\bottomrule
+\end{tabularx}
+
+Las tomas se llaman \lcd{REC\_001}, \lcd{REC\_002}, etc.
+
+\section{Cargar un archivo (BROWSE)}
+
+\captura{lcd_browse}{BROWSE: carpetas primero, luego archivos; abajo, el tamaño y el pad de destino.}
+
+\begin{enumerate}
+  \item Pulsa \tecla{BROWSE}.
+  \item Cambia de raíz con \tecla{$+$} y \tecla{$-$}: la carpeta de samples de la app, las carpetas que hayas
+        autorizado y \lcd{PROYECTOS}.
+  \item Para añadir una carpeta tuya, usa en la tablet \tecla{+ AÑADIR CARPETA}.
+  \item Muévete con el jog. \tecla{$>$} o pulsar el jog entra en una carpeta; \tecla{$<$} sube.
+  \item Sobre un archivo, pulsa el jog para cargarlo en el pad seleccionado, o golpea un pad para cargarlo en ese.
+  \item \tecla{SHIFT} + pulsar el jog activa o desactiva la preescucha.
+\end{enumerate}
+
+Formatos de audio: \texttt{wav}, \texttt{mp3}, \texttt{m4a}, \texttt{aac}, \texttt{ogg}, \texttt{opus} y
+\texttt{flac}. Los \texttt{aif} aparecen en la lista, pero normalmente responden \lcd{FORMATO NO SOPORTADO}.
+
+\section{Sacar el audio de un video}
+
+Desde BROWSE o SAMPLE en la tablet:
+
+\begin{enumerate}
+  \item Toca \tecla{VIDEO · GALERÍA} o \tecla{VIDEO · ARCHIVOS} y elige el video.
+  \item El audio se guarda en la carpeta \texttt{video} de los samples de la app, se carga en el pad seleccionado y se
+        abre SAMPLE.
+\end{enumerate}
+
+Se toman como máximo 10 minutos. Abriendo un video desde la lista de BROWSE, el límite es de 5 minutos.
+
+\section{Compartir desde otra app}
+
+\begin{enumerate}
+  \item En la otra app (galería, gestor de archivos, grabadora), elige un audio o un video y pulsa \emph{Compartir}.
+  \item Elige \textbf{MK2 Groovebox}.
+  \item El audio se guarda en la carpeta \texttt{compartido} y se carga en un pad \textbf{vacío}. Nunca pisa un pad
+        ocupado. Un aviso arriba te dice dónde quedó.
+\end{enumerate}
+
+Solo se aceptan audio y video (\lcd{SOLO AUDIO O VIDEO}). Un WAV puede ocupar hasta 200 MB; otros formatos se
+convierten, hasta 10 minutos de audio.

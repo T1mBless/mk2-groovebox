@@ -5,8 +5,8 @@ que hoy es solo ingeniería inversa de terceros (ver `../PLAN.md`, secciones 2 y
 
 ## Instalación
 
-El venv ya existe en `tools\.venv` (Python 3.12, mido, python-rtmidi, pillow, pytest).
-No hay que instalar nada. Desde `D:\Software Solutions\Midi\tools`:
+Necesita Python 3.12 con `mido`, `python-rtmidi`, `pillow` y `pytest` en un venv `tools\.venv` (no se incluye en el
+repositorio; ver el quick start del [README](../README.md#quick-start-herramientas-python)). Desde la carpeta `tools`:
 
 ```powershell
 .venv\Scripts\python.exe mk2probe.py --help

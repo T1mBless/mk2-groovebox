@@ -9,7 +9,7 @@ pantalla LCD de 160x80. El protocolo está descrito en `docs/protocol.md`.
 | Ruta | Contenido |
 |---|---|
 | `include/mk2/protocol.hpp` | Constantes, `Button`, `len7`/`pack7`/`unpack7`, constructores de mensajes, `decode`, `StripTracker` |
-| `include/mk2/png.hpp` | `encodePngRgb`: PNG RGB 8 bits propio (zlib "stored", sin compresión) |
+| `include/mk2/png.hpp` | `encodePngRgb`: PNG RGB 8 bits propio (zlib con deflate propio de Huffman fijo, o "stored" si no gana) |
 | `include/mk2/framebuffer.hpp` | `Framebuffer` 160x80 RGB888, primitivas, fuente 5x7 propia, `toLcdMessages()` |
 | `include/mk2/transport.hpp` | Interfaz abstracta `MidiTransport` |
 | `include/mk2/device.hpp` | `Device`: API de alto nivel sobre un `MidiTransport` |

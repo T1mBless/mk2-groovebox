@@ -5,7 +5,10 @@ desde una tablet Android, con un sampler y secuenciador propios. Es lo mismo que
 MK1 y la Renaissance: hablar con el controlador directamente, sin el software MPC.
 
 > Fecha del plan: 2026-11-29. Todo lo que sale de "Protocolo conocido" viene de ingeniería inversa de
-> terceros. **Nada está verificado en tu equipo todavía.** La fase 0 sirve justamente para eso.
+> terceros. Cuando se escribió el plan, nada estaba verificado en el hardware.
+
+> **Nota de estado (2026-12):** este documento es el plan histórico. La app Android ya existe, la fase 0 está completa y
+> se usan AAudio, AMidi, WASAPI y WinMM (no Oboe, miniaudio ni RtMidi). Para el estado actual, ver [README.md](README.md).
 
 ---
 

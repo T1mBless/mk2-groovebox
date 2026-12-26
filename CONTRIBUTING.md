@@ -14,6 +14,8 @@ Gracias por el interés. Lo más valioso ahora mismo es **probar con otro MK2** 
 
 ## Normas
 
+- El proyecto es software libre bajo [GPL-3.0](LICENSE): **las aportaciones se aceptan bajo GPL-3.0**. Al enviar la tuya
+  declaras que puedes publicarla con esa licencia.
 - **No aportes código copiado** de repositorios sin licencia (incluidos los de referencia citados en el README) ni de proyectos con licencia incompatible. Si algo se aprendió de ellos, reescríbelo con tus palabras y a partir de lo observado en el hardware.
 - **No aportes material de firmware de Akai** (volcados, análisis de Ghidra, binarios, etc.).
 - Documenta los hallazgos con su estado: CONFIRMED solo si lo probaste en hardware; si no, UNCONFIRMED.

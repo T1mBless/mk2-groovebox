@@ -1,0 +1,24 @@
+\chapter{Solución de problemas}
+
+\begin{longtable}{@{}>{\fTitulo}p{44mm}p{108mm}@{}}
+\toprule
+\textnormal{\fEtiqueta SÍNTOMA} & \textnormal{\fEtiqueta QUÉ HACER}\\
+\midrule
+\endhead
+El controlador no se detecta & Comprueba cable y adaptador, y que la tablet admita USB host. Desenchufa y vuelve a
+enchufar. Usa \emph{Detectar puerto tocando un pad} en DIAG.\\
+No hay sonido & Sube el volumen de la tablet y el \campo{Vol} de MAIN. Mira que el pad tenga sample y no esté en mute
+o tapado por el solo de otro. Comprueba el estado del audio en DIAG.\\
+Se corta o chasquea & Mira la CPU. Quita efectos, sobre todo reverbs y ecualizadores de 31 bandas. Cierra otras apps.
+El aviso \lcd{CPU HIGH} indica que vas al límite.\\
+Latencia al tocar & Usa auriculares con cable o una salida USB; el audio inalámbrico añade retraso.\\
+No graba del micrófono & Concede el permiso (\tecla{PERMITIR}). Empieza la toma con la app delante.\\
+\lcd{PLAY FIRST} & OVERDUB solo funciona con la secuencia en marcha.\\
+\lcd{NO FREE PAD} & No queda ningún pad vacío donde poner el sonido.\\
+\lcd{FORMATO NO SOPORTADO} & Convierte el archivo a WAV o MP3.\\
+\lcd{EN CONSTRUCCION} & Estás en TRACK MUTE (\pad{11} del mapa de modos), que no tiene función en esta versión.\\
+Una tecla no hace nada & SAMPLE SELECT, TRACK SELECT, TC ON/OFF y AUTOMATION R/W no tienen función en esta versión.\\
+Android no deja actualizar & La firma del APK no coincide con la instalada. Copia tus exportaciones antes de
+desinstalar: se borra todo.\\
+\bottomrule
+\end{longtable}

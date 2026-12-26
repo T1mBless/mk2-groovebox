@@ -1,0 +1,169 @@
+% MK2 Groovebox - Manual de usuario.
+% Compilar DESDE esta carpeta (docs/manual):
+%   tectonic manual.tex      (el PDF publicado es MK2-Groovebox-Manual.pdf: renombrar manual.pdf)
+% Las fuentes condensada y de pantalla son las OFL incluidas en la app; el cuerpo usa TeX Gyre Heros (TeX Live).
+\documentclass[11pt,a4paper,oneside,openany]{report}
+
+\usepackage[a4paper,top=24mm,bottom=22mm,left=22mm,right=20mm,headheight=16pt]{geometry}
+\usepackage{fontspec}
+\usepackage[spanish,es-noshorthands,es-tabla,es-nodecimaldot]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs,longtable,tabularx,array}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[most]{tcolorbox}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\setmainfont{texgyreheros}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\newcommand{\rutafuentes}{../../android/app/src/main/res/font/}
+\newfontfamily\fEtiqueta{plex_condensed_bold}[Path=\rutafuentes,Extension=.ttf]
+\newfontfamily\fMedia{plex_condensed_medium}[Path=\rutafuentes,Extension=.ttf]
+\newfontfamily\fTitulo{plex_condensed_semibold}[Path=\rutafuentes,Extension=.ttf]
+\newfontfamily\fLcd{vt323_regular}[Path=\rutafuentes,Extension=.ttf]
+
+% ---- Colores: gris calido y acentos rojo / naranja ----
+\definecolor{tinta}{HTML}{26231F}
+\definecolor{grisfondo}{HTML}{ECE8E1}
+\definecolor{grismedio}{HTML}{8A847A}
+\definecolor{grisoscuro}{HTML}{4A4640}
+\definecolor{rojo}{HTML}{B3271E}
+\definecolor{naranja}{HTML}{D9711C}
+\definecolor{lcdfondo}{HTML}{ABB895}
+\definecolor{lcdtinta}{HTML}{1E2419}
+\color{tinta}
+\definecolor{iconofondo}{HTML}{CDC5B4}
+\definecolor{iconorojo}{HTML}{E5482D}
+\definecolor{iconorojosombra}{HTML}{8E2413}
+\definecolor{iconogris}{HTML}{A79F8D}
+\definecolor{iconogrissombra}{HTML}{8F8776}
+
+\graphicspath{{img/}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlist{itemsep=2pt,topsep=3pt,leftmargin=*}
+\setlist[enumerate,1]{label={\color{rojo}\fEtiqueta\arabic*}}
+\setlist[itemize,1]{label={\color{naranja}\rule[0.2ex]{0.9ex}{0.9ex}}}
+\renewcommand{\arraystretch}{1.25}
+\emergencystretch=2em
+
+% ---- Teclas y texto de pantalla ----
+\DeclareRobustCommand{\tecla}[1]{\tcbox[on line,boxsep=0pt,left=3pt,right=3pt,top=1.6pt,bottom=1.6pt,
+  boxrule=0.6pt,arc=1.5pt,colback=grisfondo,colframe=grisoscuro]{\fEtiqueta\footnotesize\color{tinta}#1}}
+\DeclareRobustCommand{\lcd}[1]{\tcbox[on line,boxsep=0pt,left=3pt,right=3pt,top=1pt,bottom=1pt,
+  boxrule=0pt,arc=0pt,colback=lcdfondo,colframe=lcdfondo]{\fLcd\normalsize\color{lcdtinta}#1}}
+\newcommand{\pad}[1]{\tecla{PAD #1}}
+\newcommand{\campo}[1]{{\fEtiqueta\color{grisoscuro}#1}}
+
+% ---- Recuadros ----
+\newtcolorbox{consejo}{enhanced,breakable,colback=grisfondo,colframe=grisfondo,boxrule=0pt,arc=0pt,
+  borderline west={3pt}{0pt}{naranja},fontupper=\small,before upper={{\fEtiqueta\color{naranja}CONSEJO}\par}}
+\newtcolorbox{aviso}{enhanced,breakable,colback=white,colframe=rojo,boxrule=0.8pt,arc=0pt,
+  fontupper=\small,before upper={{\fEtiqueta\color{rojo}ATENCIÓN}\par}}
+\newtcolorbox{estado}{enhanced,colback=grisfondo,colframe=grisoscuro,boxrule=1pt,arc=0pt,
+  fonttitle=\fEtiqueta,title=ESTADO DE LAS FUNCIONES,coltitle=white,colbacktitle=grisoscuro}
+\newtcolorbox{logras}{enhanced,colback=white,colframe=grismedio,boxrule=0pt,toprule=1.5pt,bottomrule=0.5pt,arc=0pt,
+  fontupper=\small,before upper={{\fEtiqueta\color{rojo}QUÉ CONSIGUES}\quad}}
+
+% ---- Capturas del LCD ----
+\newcounter{pantalla}[chapter]
+\renewcommand{\thepantalla}{\thechapter.\arabic{pantalla}}
+\newcommand{\captura}[2]{%
+  \par\smallskip\refstepcounter{pantalla}%
+  \begin{center}\begin{minipage}{0.64\linewidth}\centering
+  \setlength{\fboxsep}{5pt}\setlength{\fboxrule}{3pt}%
+  \fcolorbox{grisoscuro}{lcdfondo}{\includegraphics[width=0.94\linewidth]{#1}}\par\smallskip
+  {\small{\fEtiqueta\color{rojo}PANTALLA \thepantalla}\quad\fMedia #2}
+  \end{minipage}\end{center}\smallskip}
+
+% ---- Titulos ----
+\titleformat{\chapter}[block]{\fEtiqueta\huge}
+  {\colorbox{rojo}{\color{white}\enspace\thechapter\enspace}}{0.6em}{\MakeUppercase}
+  [\vspace{2pt}{\color{naranja}\titlerule[2pt]}]
+\titlespacing*{\chapter}{0pt}{-18pt}{14pt}
+\titleformat{\section}{\fEtiqueta\Large\color{tinta}}{\color{rojo}\thesection}{0.7em}{\MakeUppercase}
+\titleformat{\subsection}{\fTitulo\large\color{grisoscuro}}{\color{naranja}\thesubsection}{0.6em}{}
+
+% ---- Indice: sitio para numeros de dos cifras ----
+\makeatletter
+\patchcmd{\l@chapter}{1.5em}{2.1em}{}{}
+\renewcommand*\l@section{\@dottedtocline{1}{2.1em}{2.9em}}
+\renewcommand*\l@subsection{\@dottedtocline{2}{5em}{3.6em}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\fMedia\small\color{grismedio}MK2 GROOVEBOX}
+\fancyhead[R]{\fMedia\small\color{grismedio}\nouppercase{\leftmark}}
+\fancyfoot[R]{\colorbox{grisoscuro}{\color{white}\fEtiqueta\small\ \thepage\ }}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[R]{\colorbox{grisoscuro}{\color{white}\fEtiqueta\small\ \thepage\ }}\renewcommand{\headrulewidth}{0pt}}
+
+\hypersetup{pdftitle={MK2 Groovebox - Manual de usuario},pdfauthor={Timbless}}
+
+\begin{document}
+
+% ---- Portada ----
+\begin{titlepage}
+\begin{tikzpicture}[remember picture,overlay]
+  \fill[grisfondo] (current page.south west) rectangle (current page.north east);
+  \fill[rojo] ($(current page.north west)+(0,-42mm)$) rectangle ($(current page.north east)+(0,-54mm)$);
+  \fill[naranja] ($(current page.north west)+(0,-56mm)$) rectangle ($(current page.north east)+(0,-59mm)$);
+\end{tikzpicture}
+\vspace*{2mm}
+% Icono de la app (mismas medidas que docs/img/icono.svg, redibujado aqui).
+\hfill\begin{tikzpicture}[x=0.62mm,y=-0.62mm]
+  \fill[iconofondo,rounded corners=4mm] (22,22) rectangle (86,86);
+  \foreach \r in {0,...,3} \foreach \c in {0,...,3} {
+    \pgfmathtruncatemacro{\encendido}{(\r==0) || (\c==1) || (\c==2) ? 1 : 0}
+    \ifnum\encendido=1 \def\sombra{iconorojosombra}\def\cara{iconorojo}\else \def\sombra{iconogrissombra}\def\cara{iconogris}\fi
+    \fill[\sombra,rounded corners=1.1mm] ({29.7+12.8*\c},{30.8+12.8*\r}) rectangle ++(10.2,10.2);
+    \fill[\cara,rounded corners=1.1mm] ({29.7+12.8*\c},{29.7+12.8*\r}) rectangle ++(10.2,10.2);
+  }
+\end{tikzpicture}\par
+\vspace*{6mm}
+
+{\fEtiqueta\fontsize{56}{60}\selectfont MK2\par}
+{\fEtiqueta\fontsize{56}{60}\selectfont GROOVEBOX\par}
+\vspace{6mm}
+{\fMedia\LARGE SAMPLER Y SECUENCIADOR PARA ANDROID\par}
+{\fMedia\large Para usar con el controlador Akai MPC Studio MK2\par}
+\vspace{14mm}
+\begin{center}
+\setlength{\fboxsep}{6pt}\setlength{\fboxrule}{5pt}%
+\fcolorbox{grisoscuro}{lcdfondo}{\includegraphics[width=0.66\linewidth]{lcd_arranque.png}}
+\end{center}
+\vfill
+{\fEtiqueta\Large MANUAL DE USUARIO\par}
+{\fMedia Versión de la app 0.2.0. Proyecto no oficial, sin afiliación con el fabricante del controlador.\par}
+\end{titlepage}
+
+\input{cap/00-aviso}
+\tableofcontents
+
+\input{cap/01-antes}
+\input{cap/02-instalacion}
+\input{cap/03-panel}
+\input{cap/04-conceptos}
+\input{cap/05-tutorial}
+\input{cap/06-samplear}
+\input{cap/07-cortar}
+\input{cap/08-pad}
+\input{cap/09-secuencias}
+\input{cap/10-song}
+\input{cap/11-mezcla}
+\input{cap/12-guardar}
+\input{cap/13-problemas}
+
+\appendix
+\input{cap/a-botones}
+\input{cap/b-modos}
+\input{cap/c-campos}
+\input{cap/d-glosario}
+\input{cap/e-creditos}
+
+\end{document}

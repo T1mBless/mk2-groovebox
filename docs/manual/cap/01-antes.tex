@@ -1,0 +1,57 @@
+\chapter{Antes de empezar}
+
+\begin{logras}
+Saber si tu equipo sirve, qué necesitas conectar y en qué estado está la aplicación.
+\end{logras}
+
+MK2 Groovebox convierte una tablet Android y un MPC Studio MK2 en una caja de ritmos con sampler: cargas o grabas
+sonidos, los cortas, los tocas en los pads, grabas secuencias, las encadenas en una canción, mezclas y exportas a WAV.
+El controlador maneja la mayor parte del trabajo; la tablet hace de pantalla grande y de panel de edición.
+
+\section{Qué hace falta}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{36mm}X@{}}
+\toprule
+SISTEMA & Android 10 o posterior (API 29).\\
+PROCESADOR & 64 bits ARM (\texttt{arm64-v8a}). La app no se instala en otros.\\
+PANTALLA & Pensada para tablet en horizontal (diseño de referencia de 1280 x 800).\\
+CONTROLADOR & Akai MPC Studio MK2, por USB. La tablet debe admitir USB host (OTG).\\
+CABLE & El cable USB del controlador y, si la tablet solo tiene USB-C, el adaptador que corresponda.\\
+AUDIO & Los altavoces de la tablet o auriculares. Para medir lo que tocas, mejor con cable.\\
+\bottomrule
+\end{tabularx}
+
+\section{Qué no hace falta}
+
+\begin{itemize}
+  \item Ordenador, software de escritorio ni cuenta de usuario.
+  \item Conexión a Internet: la app no pide permiso de red.
+  \item Ser usuario root.
+  \item El controlador, para probar: los pads de la tablet suenan sin él. Eso sí, este manual supone que lo tienes.
+\end{itemize}
+
+\section{Dónde se ha probado}
+
+La combinación probada es una tablet \textbf{Lenovo Tab M11} (modelo TB330FU, Android 15) con el MPC Studio MK2.
+\textbf{Otras tablets, teléfonos y versiones de Android no están probados.} Pueden funcionar, pero la latencia, la
+detección USB y el comportamiento en segundo plano dependen de cada aparato.
+
+\begin{estado}
+\textbf{STRETCH}, \textbf{bifurcar} una secuencia, \textbf{doblar} su longitud y \textbf{Compartir} desde otra app son
+funciones recientes. Tienen pruebas automáticas del núcleo cuando corresponde, pero \textbf{no están validadas en el
+hardware real}. Guarda el proyecto antes de apoyarte en ellas.
+\end{estado}
+
+\section{Permisos que pide}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{42mm}X@{}}
+\toprule
+MICRÓFONO & Samplear desde el micrófono o una entrada USB (REC IN). Sin él, la fuente RESAMPLE sigue funcionando.\\
+NOTIFICACIONES & Mostrar el aviso ``MK2 Groovebox activa'', con la acción \emph{Detener}.\\
+SERVICIO EN PRIMER PLANO & Seguir sonando y atendiendo al controlador al cambiar de app. Con la variante de
+micrófono, grabar mientras tanto.\\
+\bottomrule
+\end{tabularx}
+
+La app no pide acceso a todo el almacenamiento: para leer tus carpetas usa el selector del sistema, y tú autorizas
+cada carpeta.

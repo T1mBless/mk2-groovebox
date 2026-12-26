@@ -1,0 +1,70 @@
+\chapter{Instalación y conexión}
+
+\begin{logras}
+La app instalada, el controlador reconocido y el primer sonido.
+\end{logras}
+
+\section{Instalar el APK}
+
+\begin{enumerate}
+  \item En la tablet, abre la página de \emph{Releases} del repositorio y descarga el archivo \texttt{.apk} de la
+        versión más reciente.
+  \item Abre el archivo descargado. Android pedirá que permitas instalar apps desde ese origen (el navegador o el
+        gestor de archivos): acéptalo.
+  \item Pulsa \emph{Instalar}. Es posible que el sistema avise de que no conoce al desarrollador: el APK no viene de
+        una tienda y está firmado con una clave de desarrollo.
+  \item Abre \textbf{MK2 Groovebox}. Permite las notificaciones si te las pide.
+\end{enumerate}
+
+\begin{aviso}
+\textbf{Desinstalar la app borra tus proyectos, grabaciones importadas y exportaciones}, porque se guardan en su
+carpeta privada. Actualizar instalando encima los conserva. Si Android rechaza una actualización porque la firma no
+coincide, no desinstales sin haber copiado antes lo que quieras conservar.
+\end{aviso}
+
+\section{Conectar el controlador}
+
+\begin{center}
+\begin{tikzpicture}[caja/.style={draw=grisoscuro,line width=1.2pt,fill=grisfondo,minimum height=18mm,align=center,font=\fEtiqueta}]
+  \node[caja,minimum width=44mm] (t) {TABLET ANDROID\\{\fMedia\small USB host}};
+  \node[caja,minimum width=44mm,right=38mm of t] (c) {MPC STUDIO MK2\\{\fMedia\small pads, botones, LCD}};
+  \draw[line width=2pt,rojo,{Latex}-{Latex}] (t) -- node[above,font=\fMedia\small,color=tinta]{cable USB} (c);
+\end{tikzpicture}
+\end{center}
+
+\begin{enumerate}
+  \item Conecta el controlador a la tablet. Recibe la alimentación por el mismo cable.
+  \item Con la app abierta, lo detecta sola. La luz \lcd{MK2} de la cabecera de la tablet lo indica y el LCD del controlador
+        muestra la pantalla de arranque. Cualquier botón o pad la salta.
+  \item Golpea un pad. La primera vez, el banco A trae un kit de prueba sintetizado (bombo, caja, hi-hats, bajo).
+\end{enumerate}
+
+\section{Si el controlador no responde}
+
+El controlador presenta más de un puerto. La app elige el llamado \emph{Public}; si tu tablet no lo nombra así, abre
+\tecla{DIAG} en la cabecera y usa \emph{Detectar puerto tocando un pad}: toca un pad y la app recuerda el puerto.
+
+Si desenchufas el controlador, el audio sigue; al volver a enchufarlo debería reconectarse solo en unos segundos.
+
+\section{La pantalla de la tablet}
+
+La tablet no aparece en capturas en este manual. Su disposición es esta:
+
+\begin{center}
+\begin{tikzpicture}[zona/.style={draw=grisoscuro,line width=0.8pt,align=center,font=\fEtiqueta\small,minimum width=120mm}]
+  \node[zona,fill=grisoscuro,text=white,minimum height=9mm] (a) {CABECERA: proyecto, MODOS, audio y CPU, STRIP, MK2, DIAG};
+  \node[zona,fill=grisfondo,minimum height=9mm,below=1mm of a] (b) {MODOS: PADS  SAMPLE  SEQ  BROWSE  MIXER  FX  REC IN  PGM};
+  \node[zona,fill=lcdfondo,minimum height=30mm,below=1mm of b] (c) {CONTENIDO DEL MODO\\(pantalla tipo LCD, listas, rejillas y pads)};
+  \node[zona,fill=grisfondo,minimum height=9mm,below=1mm of c] (d) {TECLAS DE PÁGINA, TECLAS RÁPIDAS Y TRANSPORTE};
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+  \item La tablet muestra el mismo modo que el controlador: si cambias de página en uno, cambia en el otro.
+  \item Tocar un campo le da el foco; arrastrar en vertical lo ajusta (con dos dedos, fino) y el doble toque vuelve al
+        valor por defecto.
+  \item Mantener pulsada la pantalla LCD abre el menú de color (verde, ámbar o azul) y de sensibilidad de los pads
+        táctiles.
+  \item La tecla \tecla{MODOS} abre el mapa completo de modos.
+  \item El asterisco junto al nombre del proyecto indica cambios sin guardar.
+\end{itemize}

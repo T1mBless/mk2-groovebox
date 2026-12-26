@@ -1,0 +1,33 @@
+\chapter{Conceptos}
+
+\begin{logras}
+El vocabulario mínimo para entender el resto del manual.
+\end{logras}
+
+\begin{center}
+\begin{tikzpicture}[b/.style={draw=grisoscuro,line width=1pt,fill=grisfondo,align=center,font=\fEtiqueta\small,minimum width=30mm,minimum height=12mm},
+  f/.style={-{Latex},line width=1.2pt,rojo}]
+  \node[b] (pad) {PAD\\{\fMedia un sonido}};
+  \node[b,right=9mm of pad] (ban) {BANCO\\{\fMedia 16 pads}};
+  \node[b,right=9mm of ban] (all) {8 BANCOS\\{\fMedia A a H, 128 pads}};
+  \node[b,below=12mm of pad] (ev) {GOLPES\\{\fMedia grabados}};
+  \node[b,right=9mm of ev] (seq) {SECUENCIA\\{\fMedia hasta 32 compases}};
+  \node[b,right=9mm of seq] (song) {SONG\\{\fMedia orden de secuencias}};
+  \node[b,below=12mm of seq,minimum width=110mm] (pro) {PROYECTO: sonidos, ajustes de pads, secuencias, song, mezcla y efectos};
+  \draw[f] (pad) -- (ban); \draw[f] (ban) -- (all); \draw[f] (pad) -- (ev); \draw[f] (ev) -- (seq); \draw[f] (seq) -- (song);
+\end{tikzpicture}
+\end{center}
+
+\begin{description}[style=nextline,font=\fEtiqueta\color{rojo}]
+  \item[PAD] Una posición que suena. Tiene su sample y sus ajustes: volumen, afinación, envolvente, filtro, etc.
+  Se nombra con banco y número: \lcd{A01}, \lcd{C14}.
+  \item[SAMPLE] El audio. Varios pads pueden apuntar al mismo sample, cada uno con su inicio y su fin.
+  \item[BANCO] Grupo de 16 pads. Hay 8, de A a H.
+  \item[PROGRAMA] El conjunto de pads de un banco, como destino de mezcla y de efectos. En la página FX aparece como
+  \lcd{PGM}.
+  \item[PROGRAM (modo)] La página donde se editan los parámetros de un pad. Mismo nombre, pero es la pantalla de edición.
+  \item[SECUENCIA] Un bucle de golpes. Hay 16. Longitudes de 1, 2, 4, 8, 16 o 32 compases de 4/4.
+  \item[SONG] Una lista de hasta 64 pasos; cada paso es una secuencia repetida de 1 a 16 veces.
+  \item[PROYECTO] Todo lo anterior junto. Se llama \lcd{PROJ\_001}, \lcd{PROJ\_002}, y así sucesivamente.
+  \item[POLIFONÍA] Suenan hasta 32 voces a la vez.
+\end{description}

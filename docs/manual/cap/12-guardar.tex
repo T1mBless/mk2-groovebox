@@ -1,0 +1,46 @@
+\chapter{Guardar, abrir, exportar y ajustes}
+
+\begin{logras}
+No perder trabajo y sacar tu música como WAV.
+\end{logras}
+
+\section{Guardar}
+\begin{itemize}
+  \item \tecla{SHIFT} + \tecla{MAIN} desde cualquier página, y confirmar con el jog. También \tecla{SHIFT} +
+        \tecla{BROWSE} fuera de BROWSE, o \tecla{GUARDAR} en la tablet.
+  \item La app autoguarda cada minuto si hay cambios y el transporte está parado, al detener, al pasar a segundo plano
+        y al pulsar \emph{Detener} en la notificación. Ese respaldo aparece como \lcd{SESION ANTERIOR}.
+\end{itemize}
+
+\section{Abrir y empezar de cero}
+\begin{enumerate}
+  \item Pulsa \tecla{BROWSE} y cambia de raíz con \tecla{$+$} \tecla{$-$} hasta \lcd{PROYECTOS}.
+  \item Elige el proyecto, pulsa el jog y confirma.
+\end{enumerate}
+Proyecto nuevo: \tecla{SHIFT} + \tecla{MODE} + \pad{1} (o \tecla{NUEVO}). Si hay cambios sin guardar, pide confirmación.
+
+\section{Exportar a WAV}
+\begin{enumerate}
+  \item En SEQ EDIT (una secuencia, con \campo{ExLoops} vueltas) o en SONG (la canción), usa \campo{Export} o
+        \tecla{EXPORTAR} en la tablet.
+  \item Espera a que termine. La tablet muestra el progreso y la ruta.
+\end{enumerate}
+El WAV es de 32 bits en coma flotante, con dos segundos extra de cola. Queda en la carpeta \texttt{exports} de la app
+(\path{Android/data/dev.mk2.groovebox/files/exports}). Según la versión de Android, puede que necesites copiarlo desde
+un ordenador conectado por USB.
+
+\section{Segundo plano y apagado}
+La app sigue sonando y respondiendo al controlador aunque cambies de app. Para apagarla del todo, usa \emph{Detener} en
+la notificación.
+
+\section{Ajustes}
+
+\tecla{MODE} + \pad{16} muestra los créditos.
+
+\captura{lcd_ajustes}{AJUSTES en el controlador.}
+
+En la tablet, \tecla{DIAG} reúne: conexión y puertos del controlador, datos de audio, carga del procesador y prueba de
+estrés, brillo de reposo de los LEDs, prueba de LEDs, recarga de kit y \tecla{ACERCA DE}, donde se ve la versión.
+
+Para usar un kit propio al arrancar, copia hasta 16 archivos WAV en la carpeta \texttt{kit} de la app y pulsa
+\emph{Recargar kit}: ocupan el banco A.

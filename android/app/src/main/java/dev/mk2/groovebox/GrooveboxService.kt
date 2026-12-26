@@ -162,7 +162,7 @@ class GrooveboxService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("MK2 Groovebox activa")
             .setContentText("Motor de audio y MIDI en marcha")
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_stat_groovebox)
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Detener", stop).build())

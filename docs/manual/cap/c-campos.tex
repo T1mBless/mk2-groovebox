@@ -1,0 +1,28 @@
+\chapter{Campos por página}
+
+Nombres tal como los usa la app. En el controlador algunas páginas los abrevian.
+
+\begin{longtable}{@{}>{\fEtiqueta}p{28mm}p{124mm}@{}}
+\toprule
+\textnormal{\fEtiqueta PÁGINA} & \textnormal{\fEtiqueta CAMPOS}\\
+\midrule
+\endhead
+MAIN & Tempo, Loop, Tc (rejilla), Swing, Click, Vol (general), Pad, 16L, Scale, Root, Oct, Mach, Seq\\
+SAMPLE & Pad, Start, End, Chop; según el método: Link, Snap, Pads, Count, Sens, Bars; Slice, Zoom, Dest, AMode, Choke,
+Apply, Crop, Undo; en TRIM, además Stretch y SLen\\
+REC IN & Src, Dev, Gain, Ch, Mode, Thresh, Len, CountIn, Monitor, MonVol, Dest, Trim, Norm, Rec, Undo\\
+PROGRAM & Pad, Sample, Len, Tune, Vol, Pan, Mode, Poly, Choke, Atk, Dec, Sus, Rel, Start, End, VelSens, FType, Cutoff,
+Reso, FEnv, FDecay, Mach, BkWhat, BkTune, BkMach, BkFilt, BkTrim, BkEnv, BkNorm, BAKE, Qual, Unbake, Stretch, SLen\\
+SEQ EDIT & Seq, Len, Bar, Grid, Copy, Clear, Export, ExLoops, x2\\
+STEP & Pad, Bar, Grid, SVel, SVMode (\lcd{FIX} fuerza fija, \lcd{HIT} la del golpe), Len\\
+NEXT SEQ & Seq\\
+SONG & Step, SSeq, Reps, Insert, Delete, SongMode, SongLoop, Export\\
+MIXER & Ch, Vol, Pan, envíos A a D, EqBand, EqType, EqFrq, EqGain, EqQ, BandOn, EqOn, Mute, Solo, Spring, Throw\\
+FX & Loc, Idx, Slot, Type, parámetros (o Band y Out en GEQ), Page, Mix, Ret / Vol\\
+BEAT FX & Quant, Latch, Wet, Len\\
+MACHINE & Mach, Rate, Bits, Interp, AA, OutLP, OutQ, Drive, Res, Dither\\
+AJUSTES & Acerca\\
+\bottomrule
+\end{longtable}
+
+No todos los campos se muestran a la vez: dependen del método o del tipo de efecto elegido.

@@ -1,0 +1,82 @@
+\chapter{El pad: parámetros, STRETCH y BAKE}
+
+\begin{logras}
+Que cada sonido se comporte como quieres y encaje con el tempo.
+\end{logras}
+
+\section{Editar un pad (PROGRAM)}
+
+Pulsa \tecla{PROGRAM SELECT} o \tecla{MODE} + \pad{5}. La página edita el último pad tocado.
+
+\captura{lcd_program}{PROGRAM: la lista se desplaza siguiendo el foco.}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{34mm}X@{}}
+\toprule
+Tune, Vol, Pan & Afinación ($\pm$24 semitonos), volumen ($-60$ a $+12$ dB) y panorama.\\
+Mode & \lcd{ONESHOT} suena entero; \lcd{NOTEON} suena mientras mantienes el pad.\\
+Poly & \lcd{MONO}: un golpe nuevo corta al anterior del mismo pad.\\
+Choke & Grupo 1 a 8: los pads del mismo grupo se cortan entre sí (hi-hat abierto y cerrado).\\
+Atk, Dec, Sus, Rel & Envolvente de volumen.\\
+Start, End & Región del sample que suena.\\
+VelSens & Cuánto influye la fuerza del golpe.\\
+FType, Cutoff, Reso & Filtro: \lcd{OFF}, \lcd{LP}, \lcd{HP} o \lcd{BP}.\\
+FEnv, FDecay & Envolvente del filtro.\\
+Mach & Carácter de sampler del pad: el global o uno propio.\\
+\bottomrule
+\end{tabularx}
+
+\subsection{Atajos}
+\begin{itemize}
+  \item Mantén \tecla{TUNE} y gira el jog (o usa el strip) para afinar.
+  \item Mantén \tecla{COPY}, toca el pad de origen y luego el de destino para copiarlo.
+\end{itemize}
+
+\section{STRETCH: ajustar un sonido a los compases}
+
+STRETCH hace que la región del pad dure un número exacto de compases al tempo del proyecto. Se activa en los campos
+\campo{Stretch} y \campo{SLen} de PROGRAM, o de SAMPLE en TRIM.
+
+\captura{lcd_program_stretch}{STRETCH en BEATS: un cuarto de compás, con la proporción aplicada.}
+
+\begin{tabularx}{\linewidth}{@{}>{\fEtiqueta}p{22mm}X@{}}
+\toprule
+OFF & Suena como es.\\
+TAPE & Cambia la velocidad, como una cinta: el tono también cambia.\\
+BEATS & Mantiene el tono y respeta los ataques. Para batería y percusión.\\
+SMOOTH & Mantiene el tono. Para material sostenido.\\
+\bottomrule
+\end{tabularx}
+
+\begin{enumerate}
+  \item Elige el modo en \campo{Stretch}. El largo arranca en el más cercano a la duración natural.
+  \item En \campo{SLen} elige 1/4, 1/2, 1, 2, 3, 4, 6, 8 o 16 compases.
+  \item Lee la proporción junto al largo, por ejemplo \lcd{x1.25}.
+\end{enumerate}
+
+Mensajes junto a \campo{SLen}: \lcd{...} calculando (mientras tanto suena el original); \lcd{RANGE} la proporción sale
+de 0.25 a 4; \lcd{>90S} el resultado pasaría de 90 segundos (BEATS y SMOOTH); \lcd{MEM} no hay memoria.
+
+La afinación se aplica por encima y cambia también la duración.
+
+\section{BAKE: fijar los ajustes en el audio}
+
+BAKE genera un audio nuevo que ya incluye los ajustes elegidos, y deja esos ajustes en neutro para que suene igual.
+
+\begin{enumerate}
+  \item En PROGRAM, baja hasta \campo{BkWhat} y elige qué hornear, o usa \campo{BkTune}, \campo{BkMach},
+        \campo{BkFilt}, \campo{BkTrim}, \campo{BkEnv} y \campo{BkNorm} uno a uno.
+  \item Con el foco en \campo{BAKE}, pulsa el jog y confirma.
+  \item Para volver atrás, usa \campo{Unbake}.
+\end{enumerate}
+
+\campo{Qual} hornea con un carácter concreto: \lcd{HI-FI}, \lcd{STD}, \lcd{LONG} o \lcd{LO-FI}, de más a menos fiel.
+Si el pad tiene STRETCH activo y válido, el estirado queda incluido.
+
+\section{Máquina de muestreo (MACHINE)}
+
+\tecla{MODE} + \pad{13} elige el carácter global del sonido.
+
+\captura{lcd_machine}{MACHINE: preajuste y sus parámetros.}
+
+Preajustes: \lcd{CLEAN}, \lcd{12/26}, \lcd{12/40}, \lcd{16/44W}, \lcd{LOFI32}, \lcd{LOFI16}, \lcd{LOFI8} y
+\lcd{CUSTOM}. En \lcd{CUSTOM} ajustas frecuencia, bits, interpolación, filtros y saturación.
